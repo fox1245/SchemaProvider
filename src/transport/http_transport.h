@@ -146,7 +146,7 @@ enum class FailureKind : std::uint8_t {
   Truncated,        // abnormal end of the body (no normal close)
   Protocol,         // malformed HTTP / HTTP/2 / HTTP/3, or unsupported requested protocol
   ResendRefused,    // libcurl wanted to resend on a fresh connection; refused
-  ResponseTooLarge, // response head exceeded max_head_bytes
+  ResponseTooLarge, // response head or trailers exceeded max_head_bytes / max_trailer_bytes
   CallbackError,    // a user callback threw
   Misuse,           // contract violation by the caller (for example join() on an I/O thread)
   ConnectTimeout,   // connect_timeout expired before the connection (TCP and TLS) was established
@@ -166,6 +166,8 @@ struct Result {
   std::chrono::steady_clock::duration elapsed{};
   // The SHA-256 (lower-case hex) of a file body's slice, once it was read whole.
   std::string upload_sha256;
+  // Response trailers delivered after the body (names lower-cased; bounded by TransportOptions::max_trailer_bytes).
+  std::vector<Header> trailers;
 };
 
 struct Callbacks {
@@ -178,6 +180,9 @@ struct Callbacks {
   std::function<bool(std::string_view)> on_body;
   // Exactly once. Required.
   std::function<void(const Result&)> on_done;
+  // Response trailers received after the body, invoked at most once before on_done on normal
+  // completion when non-empty. May be empty.
+  std::function<void(const std::vector<Header>&)> on_trailers;
 };
 
 // Blocking name lookup used by the transport's resolver pool: returns numeric addresses in
@@ -231,6 +236,8 @@ struct TransportOptions {
   std::chrono::milliseconds connect_timeout{0};
   std::chrono::milliseconds first_byte_timeout{0};
   std::chrono::milliseconds idle_timeout{0};
+  // Maximum total trailer block bytes accepted after the response head; 0 rejects all trailers.
+  std::size_t max_trailer_bytes = config_defaults::defaults_max_head_bytes;
 };
 
 struct RuntimeInfo {

@@ -73,8 +73,9 @@ class HostStream {
 // The host's HTTP. `start` sends one request and reports its response through `callbacks`, with the contract of
 // transport/http_transport.h:
 //  * `on_head` once, with the status and the headers (names lower-cased); `on_body` for each chunk, in order, cut
-//    anywhere; `on_done` exactly once, last, with the outcome. A response is `Completed` only if the body ended
-//    normally; a stream that broke is `Failed`.
+//    anywhere; optional `on_trailers` at most once after the body when trailers arrived (also copied into
+//    `Result::trailers`; hosts without trailer access leave both empty); `on_done` exactly once, last, with the
+//    outcome. A response is `Completed` only if the body ended normally; a stream that broke is `Failed`.
 //  * No callback runs before `start` returns, and none runs from inside another: a host delivers each from a turn of
 //    its own loop (the executor is the natural place to post them), so that a completion is never delivered inline.
 //  * `on_body` returning false means "not consumed": stop reading, keep the chunk, and offer it again after
