@@ -83,6 +83,10 @@ if(SP_EXTERNAL_YYJSON)
   install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Findyyjson.cmake"
     DESTINATION "${SP_INSTALL_CMAKE_DIR}")
 endif()
+if(SP_BUILD_GRPC_NGHTTP2_VAL)
+  install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Findnghttp2.cmake"
+    DESTINATION "${SP_INSTALL_CMAKE_DIR}")
+endif()
 if(SP_SODIUM)
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/FindSodium.cmake"
     DESTINATION "${SP_INSTALL_CMAKE_DIR}")

@@ -1,7 +1,11 @@
 // Convenience factory linking SchemaProvider::transport so SchemaProvider::grpc remains libcurl-free.
 #include "grpc/client.h"
 #include "runtime/host.h"
+#include "sp/build_config.h"
 #include "transport/http_transport.h"
+#if SP_BUILD_GRPC_NGHTTP2
+#include "transport/h2_transport.h"
+#endif
 
 namespace sp::grpc {
 namespace {
@@ -42,7 +46,11 @@ std::shared_ptr<GrpcClient> make_client(ValidatedGrpcDescriptor descriptor,
         std::min(transport_options.max_trailer_bytes, options.limits.max_trailer_bytes);
   }
   auto host = std::make_shared<CurlHostTransport>(std::move(transport_options));
-  return std::make_shared<GrpcClient>(std::move(descriptor), std::move(options), std::move(host));
+  std::shared_ptr<transport::H2StreamTransport> h2;
+#if SP_BUILD_GRPC_NGHTTP2
+  h2 = transport::make_h2_stream_transport();
+#endif
+  return std::make_shared<GrpcClient>(std::move(descriptor), std::move(options), std::move(host), std::move(h2));
 }
 
 }  // namespace sp::grpc
