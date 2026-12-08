@@ -289,14 +289,18 @@ class H2Core : public std::enable_shared_from_this<H2Core> {
     io_thread_ = std::thread([self = shared_from_this()]() {
       detail::mark_io_thread();
       self->ioc_.run();
+      std::lock_guard<std::mutex> lk(self->lifecycle_mu_);
+      self->io_stopped_ = true;
     });
   }
 
   void shutdown() noexcept {
-    const bool first = !shutting_down_.exchange(true);
-    if (first) {
-      asio::post(ioc_, [self = shared_from_this()]() { self->close_all_on_io(); });
-      work_guard_.reset();
+    {
+      std::lock_guard<std::mutex> lk(lifecycle_mu_);
+      if (!shutting_down_.exchange(true)) {
+        asio::post(ioc_, [self = shared_from_this()]() { self->close_all_on_io(); });
+        work_guard_.reset();
+      }
     }
     std::lock_guard<std::mutex> jlk(join_mu_);
     if (!io_thread_.joinable()) return;
@@ -309,141 +313,151 @@ class H2Core : public std::enable_shared_from_this<H2Core> {
     }
   }
 
-  void begin_stream(const std::shared_ptr<StreamState>& st, std::string immediate_err) {
-    asio::post(ioc_, [self = shared_from_this(), st, err = std::move(immediate_err)]() mutable {
-      if (self->shutting_down_.load(std::memory_order_relaxed)) {
-        self->finish_stream(st, Status::Cancelled, FailureKind::None, 0, false, "transport shutting down");
-        return;
-      }
-      if (!err.empty()) {
-        self->finish_stream(st, Status::Failed, FailureKind::Misuse, 0, false, std::move(err));
-        return;
-      }
-      self->arm_timers(st);
-      if (st->done) return;
+  template <typename Fn>
+  bool post_if_running(Fn&& fn) noexcept {
+    std::lock_guard<std::mutex> lk(lifecycle_mu_);
+    if (shutting_down_.load(std::memory_order_acquire) || io_stopped_) {
+      return false;
+    }
+    try {
+      asio::post(ioc_, std::forward<Fn>(fn));
+      return true;
+    } catch (...) {
+      return false;
+    }
+  }
 
-      const ConnKey key{st->parsed.tls, st->parsed.host, st->parsed.port, st->req.ca_file};
-      std::shared_ptr<H2Conn> target_conn;
-      auto pit = self->pool_.find(key);
-      if (pit != self->pool_.end()) {
-        auto& vec = pit->second;
-        for (auto& c : vec) {
-          if (!c->closed && !c->draining &&
-              c->active_streams.size() + c->waiting_streams.size() < c->max_concurrent_streams) {
-            target_conn = c;
-            break;
-          }
+  void begin_stream(const std::shared_ptr<StreamState>& st, std::string immediate_err) {
+    const bool posted = post_if_running([self = shared_from_this(), st, err = std::move(immediate_err)]() mutable {
+            if (self->shutting_down_.load(std::memory_order_relaxed)) {
+              self->finish_stream(st, Status::Cancelled, FailureKind::None, 0, false, "transport shutting down");
+              return;
+            }
+            if (!err.empty()) {
+              self->finish_stream(st, Status::Failed, FailureKind::Misuse, 0, false, std::move(err));
+              return;
+            }
+            self->arm_timers(st);
+            if (st->done) return;
+
+            const ConnKey key{st->parsed.tls, st->parsed.host, st->parsed.port, st->req.ca_file};
+            std::shared_ptr<H2Conn> target_conn;
+            auto pit = self->pool_.find(key);
+            if (pit != self->pool_.end()) {
+              auto& vec = pit->second;
+              for (auto& c : vec) {
+                if (!c->closed && !c->draining &&
+                    c->active_streams.size() + c->waiting_streams.size() < c->max_concurrent_streams) {
+                  target_conn = c;
+                  break;
+                }
+              }
+            }
+            if (!target_conn) {
+              target_conn = std::make_shared<H2Conn>(self, key, self->ioc_);
+              const std::uint32_t win = static_cast<std::uint32_t>(
+                  std::min<std::size_t>(st->req.initial_stream_window_bytes, 16u * 1024u * 1024u));
+              target_conn->initial_stream_window_bytes = std::max<std::uint32_t>(win, 16384u);
+              self->pool_[key].push_back(target_conn);
+              self->all_conns_.erase(
+                  std::remove_if(self->all_conns_.begin(), self->all_conns_.end(),
+                                 [](const std::weak_ptr<H2Conn>& w) { return w.expired(); }),
+                  self->all_conns_.end());
+              self->all_conns_.push_back(target_conn);
+              target_conn->waiting_streams.push_back(st);
+              st->conn = target_conn;
+              self->start_connect(target_conn);
+              return;
+            }
+
+            st->conn = target_conn;
+            if (target_conn->connected) {
+              self->submit_stream_on_conn(target_conn, st);
+            } else {
+              target_conn->waiting_streams.push_back(st);
+            }
+          });
+    if (!posted) {
+      finish_stream(st, Status::Cancelled, FailureKind::None, 0, false, "transport shutting down");
+    }
+  }
+
+  void notify_send_ready(const std::shared_ptr<StreamState>& st) noexcept {
+    post_if_running([self = shared_from_this(), st]() {
+      auto conn = st->conn;
+      if (st->done || !conn || conn->closed || !conn->session || st->stream_id <= 0) return;
+      bool need_resume = false;
+      {
+        std::lock_guard lk(st->send_mu);
+        if (st->send_deferred) {
+          st->send_deferred = false;
+          need_resume = true;
         }
       }
-      if (!target_conn) {
-        target_conn = std::make_shared<H2Conn>(self, key, self->ioc_);
-        const std::uint32_t win = static_cast<std::uint32_t>(
-            std::min<std::size_t>(st->req.initial_stream_window_bytes, 16u * 1024u * 1024u));
-        target_conn->initial_stream_window_bytes = std::max<std::uint32_t>(win, 16384u);
-        self->pool_[key].push_back(target_conn);
-        self->all_conns_.erase(
-            std::remove_if(self->all_conns_.begin(), self->all_conns_.end(),
-                           [](const std::weak_ptr<H2Conn>& w) { return w.expired(); }),
-            self->all_conns_.end());
-        self->all_conns_.push_back(target_conn);
-        target_conn->waiting_streams.push_back(st);
-        st->conn = target_conn;
-        self->start_connect(target_conn);
-        return;
-      }
-
-      st->conn = target_conn;
-      if (target_conn->connected) {
-        self->submit_stream_on_conn(target_conn, st);
-      } else {
-        target_conn->waiting_streams.push_back(st);
+      if (need_resume) {
+        nghttp2_session_resume_data(conn->session, st->stream_id);
+        self->do_write(conn);
       }
     });
   }
 
-  void notify_send_ready(const std::shared_ptr<StreamState>& st) noexcept {
-    try {
-      asio::post(ioc_, [self = shared_from_this(), st]() {
-        auto conn = st->conn;
-        if (st->done || !conn || conn->closed || !conn->session || st->stream_id <= 0) return;
-        bool need_resume = false;
-        {
-          std::lock_guard lk(st->send_mu);
-          if (st->send_deferred) {
-            st->send_deferred = false;
-            need_resume = true;
-          }
-        }
-        if (need_resume) {
-          nghttp2_session_resume_data(conn->session, st->stream_id);
-          self->do_write(conn);
-        }
-      });
-    } catch (...) {
-    }
-  }
-
   void resume_stream(const std::shared_ptr<StreamState>& st) noexcept {
-    try {
-      asio::post(ioc_, [self = shared_from_this(), st]() {
-        if (st->done) return;
-        st->recv_paused = false;
-        while (!st->pending_recv.empty() && !st->done && !st->recv_paused) {
-          std::string front = std::move(st->pending_recv.front());
-          bool keep = true;
-          if (st->cb.on_data) {
-            try {
-              keep = st->cb.on_data(std::string_view(front));
-            } catch (...) {
-              st->callback_threw = true;
-              st->pending_recv.pop_front();
-              self->abort_stream(st, NGHTTP2_CANCEL, Status::Failed, FailureKind::CallbackError,
-                                 "on_data callback threw exception");
-              return;
-            }
-          }
-          if (!keep) {
-            st->pending_recv.front() = std::move(front);
-            st->recv_paused = true;
+    post_if_running([self = shared_from_this(), st]() {
+      if (st->done) return;
+      st->recv_paused = false;
+      while (!st->pending_recv.empty() && !st->done && !st->recv_paused) {
+        std::string front = std::move(st->pending_recv.front());
+        bool keep = true;
+        if (st->cb.on_data) {
+          try {
+            keep = st->cb.on_data(std::string_view(front));
+          } catch (...) {
+            st->callback_threw = true;
+            st->pending_recv.pop_front();
+            self->abort_stream(st, NGHTTP2_CANCEL, Status::Failed, FailureKind::CallbackError,
+                               "on_data callback threw exception");
             return;
           }
-          st->pending_recv.pop_front();
-          auto conn = st->conn;
-          if (conn && conn->session && st->stream_id > 0) {
-            nghttp2_session_consume(conn->session, st->stream_id, front.size());
-          }
         }
-        if (auto conn = st->conn; conn && conn->session) self->do_write(conn);
+        if (!keep) {
+          st->pending_recv.front() = std::move(front);
+          st->recv_paused = true;
+          return;
+        }
+        st->pending_recv.pop_front();
+        auto conn = st->conn;
+        if (conn && conn->session && st->stream_id > 0) {
+          nghttp2_session_consume(conn->session, st->stream_id, front.size());
+        }
+      }
+      if (auto conn = st->conn; conn && conn->session) self->do_write(conn);
 
-        if (!st->recv_paused && st->pending_recv.empty() && !st->done) {
-          if (st->has_pending_trailers) {
-            st->has_pending_trailers = false;
-            self->deliver_trailers(st);
-            if (st->done) return;
-          }
-          if (st->deferred_close) {
-            st->deferred_close = false;
-            if (st->size_overflow) {
-              self->finish_stream(st, Status::Failed, FailureKind::ResponseTooLarge, 0, false,
-                                  "HTTP/2 response headers/trailers exceeded bound");
-            } else {
-              self->finish_stream(st, Status::Completed, FailureKind::None, st->deferred_close_code, false, {});
-            }
-          }
+      if (!st->recv_paused && st->pending_recv.empty() && !st->done) {
+        if (st->has_pending_trailers) {
+          st->has_pending_trailers = false;
+          self->deliver_trailers(st);
+          if (st->done) return;
         }
-      });
-    } catch (...) {
-    }
+        if (st->deferred_close) {
+          st->deferred_close = false;
+          auto done_conn = st->conn;
+          if (st->size_overflow) {
+            self->finish_stream(st, Status::Failed, FailureKind::ResponseTooLarge, 0, false,
+                                "HTTP/2 response headers/trailers exceeded bound");
+          } else {
+            self->finish_stream(st, Status::Completed, FailureKind::None, st->deferred_close_code, false, {});
+          }
+          self->drain_waiting(done_conn);
+        }
+      }
+    });
   }
 
   void cancel_stream(const std::shared_ptr<StreamState>& st) noexcept {
-    try {
-      asio::post(ioc_, [self = shared_from_this(), st]() {
-        if (st->done) return;
-        self->abort_stream(st, NGHTTP2_CANCEL, Status::Cancelled, FailureKind::None, "cancelled");
-      });
-    } catch (...) {
-    }
+    post_if_running([self = shared_from_this(), st]() {
+      if (st->done) return;
+      self->abort_stream(st, NGHTTP2_CANCEL, Status::Cancelled, FailureKind::None, "cancelled");
+    });
   }
 
  private:
@@ -451,6 +465,8 @@ class H2Core : public std::enable_shared_from_this<H2Core> {
   asio::executor_work_guard<asio::io_context::executor_type> work_guard_;
   std::thread io_thread_;
   std::mutex join_mu_;
+  std::mutex lifecycle_mu_;
+  bool io_stopped_ = false;
   std::atomic<bool> shutting_down_{false};
   std::map<ConnKey, std::vector<std::shared_ptr<H2Conn>>> pool_;
   std::vector<std::weak_ptr<H2Conn>> all_conns_;
@@ -532,6 +548,11 @@ class H2Core : public std::enable_shared_from_this<H2Core> {
       st->send_queue_bytes = 0;
     }
     auto conn = std::move(st->conn);
+    std::size_t discarded_unconsumed = 0;
+    for (const auto& chunk : st->pending_recv) {
+      discarded_unconsumed += chunk.size();
+    }
+    st->pending_recv.clear();
     const std::int32_t sid = st->stream_id;
     if (conn) {
       auto& waiters = conn->waiting_streams;
@@ -553,12 +574,19 @@ class H2Core : public std::enable_shared_from_this<H2Core> {
     auto cb = std::move(st->cb);
     st->cb = H2StreamCallbacks{};
 
-    if (send_rst && conn && conn->session && sid > 0 && !conn->closed) {
-      nghttp2_session_set_stream_user_data(conn->session, sid, nullptr);
-      nghttp2_submit_rst_stream(conn->session, NGHTTP2_FLAG_NONE, sid, rst_code);
-      if (!conn->in_recv && !conn->in_send) {
+    if (conn && conn->session && !conn->closed) {
+      if (discarded_unconsumed > 0) {
+        nghttp2_session_consume_connection(conn->session, discarded_unconsumed);
+      }
+      if (sid > 0) {
+        nghttp2_session_set_stream_user_data(conn->session, sid, nullptr);
+      }
+      if (send_rst && sid > 0) {
+        nghttp2_submit_rst_stream(conn->session, NGHTTP2_FLAG_NONE, sid, rst_code);
+      }
+      if (!conn->in_recv && !conn->in_send && (send_rst || discarded_unconsumed > 0)) {
         do_write(conn);
-        drain_waiting(conn);
+        if (send_rst) drain_waiting(conn);
       }
     } else if (conn && conn->session && sid > 0) {
       nghttp2_session_set_stream_user_data(conn->session, sid, nullptr);
@@ -1174,6 +1202,7 @@ class H2Core : public std::enable_shared_from_this<H2Core> {
         keep = st->cb.on_data(chunk);
       } catch (...) {
         st->callback_threw = true;
+        nghttp2_session_consume_connection(session, len);
         core->abort_stream(st, NGHTTP2_CANCEL, Status::Failed, FailureKind::CallbackError,
                            "on_data callback threw exception");
         return 0;

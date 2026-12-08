@@ -1061,6 +1061,10 @@ std::shared_ptr<H2CallSharedState> open_h2_stream_common(
     return fail_immediate(make_local_failure(sp::ErrorKind::InvalidConfig, StatusCode::InvalidArgument,
                                              "invalid or non-HTTPS non-loopback base_url"));
   }
+  if (options.base_url.starts_with("http://") && !options.allow_cleartext_h2_loopback) {
+    return fail_immediate(make_local_failure(sp::ErrorKind::InvalidConfig, StatusCode::InvalidArgument,
+                                             "cleartext h2c disabled by ClientOptions::allow_cleartext_h2_loopback"));
+  }
   const MethodDef* method = descriptor.find_method(method_path);
   if (!method) {
     return fail_immediate(make_local_failure(sp::ErrorKind::Unsupported, StatusCode::Unimplemented,

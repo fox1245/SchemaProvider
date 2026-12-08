@@ -57,6 +57,13 @@ bool req_bool(Value obj, std::string_view key, std::string_view pointer) {
 
 std::int64_t req_int(Value obj, std::string_view key, std::string_view pointer) {
   const Value v = obj.get(key);
+  if (v.is_uint()) {
+    const std::uint64_t uv = v.as_uint();
+    if (uv > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      fail(std::string(pointer) + "/" + std::string(key), "signed 64-bit integer");
+    }
+    return static_cast<std::int64_t>(uv);
+  }
   if (!v.is_int()) fail(std::string(pointer) + "/" + std::string(key), "integer");
   return v.as_int();
 }
