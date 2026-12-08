@@ -9,6 +9,15 @@
 // capability::HostArchiveCustody) and 0 when it was built without it (SP_WITH_SODIUM=OFF, or AUTO without libsodium).
 #define SP_BUILD_SODIUM @SP_BUILD_SODIUM@
 
+// SP_BUILD_GRPC is 1 when sp_grpc was built (SP_BUILD_GRPC=ON) and 0 otherwise.
+#define SP_BUILD_GRPC @SP_BUILD_GRPC_VAL@
+
+// SP_BUILD_GRPC_ZLIB is 1 when sp_grpc was built with zlib gzip compression (SP_GRPC_ZLIB) and 0 otherwise.
+#define SP_BUILD_GRPC_ZLIB @SP_BUILD_GRPC_ZLIB_VAL@
+
+// SP_BUILD_GRPC_NGHTTP2 is 1 when sp_transport includes full-duplex HTTP/2 Client/Bidi-Stream via libnghttp2.
+#define SP_BUILD_GRPC_NGHTTP2 @SP_BUILD_GRPC_NGHTTP2_VAL@
+
 // Sentinel. Asio is header-only: its classes and inline code differ between ASIO_DISABLE_THREADS and a threaded
 // build, so two translation units of one program that disagree violate the one-definition rule and nothing
 // diagnoses it. Every SchemaProvider header reaches this one (through core/value.h), and a translation unit whose
