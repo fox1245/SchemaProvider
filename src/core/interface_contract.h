@@ -121,12 +121,16 @@ inline constexpr std::uint64_t ProviderFileShape = 1ULL << 28;
 // before the members has a smaller CatalogueEntry and SourceReport, which a consumer built with this header would read
 // past, so it lacks this bit and a require_interface_contract call with RequiredProvider refuses it.
 inline constexpr std::uint64_t GatewayEndpointRows = 1ULL << 29;
+// transport::Result carries `trailers`, transport::Callbacks carries `on_trailers`, and transport::TransportOptions
+// carries `max_trailer_bytes`. A library built before the members has smaller transport structs, which a consumer
+// built with this header would read past, so it lacks this bit and require_interface_contract refuses it.
+inline constexpr std::uint64_t ResponseTrailers = 1ULL << 30;
 inline constexpr std::uint64_t RequiredProvider = TypedRuntime | PreparedAdmission |
     NullableUsage | All5Native | TrustedArchive | OrderedWireEvents | NativeSocketRuntime |
     RetainedJsonSize | CompleteAttemptEvidence | OpenRouterRoutingMaxPrice | ErrorReason | PolicyAdmittedExtensions |
     CompletionSecret | PartCacheMarks | ServedByUpstream | TransportConnectionCache | ModelControlFacts | TypedToolChoice |
     RealtimeRuntimeDefaults | ChatVoiceId | PricedExtensions | EndpointTierAndPin | RealtimeResponseBound | CachedAudioPrice | DecisionAssets | ProviderFileShape |
-    GatewayEndpointRows;
+    GatewayEndpointRows | ResponseTrailers;
 }
 InterfaceContract core_interface_contract() noexcept;
 std::uint32_t codec_interface_revision() noexcept;

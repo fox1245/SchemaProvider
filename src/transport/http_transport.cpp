@@ -339,6 +339,7 @@ struct OperationState {
         req(std::move(request)),
         cb(std::move(callbacks)),
         max_head_bytes(options.max_head_bytes),
+        max_trailer_bytes(options.max_trailer_bytes),
         started(std::chrono::steady_clock::now()),
         connect_bound(effective_bound(req.connect_timeout, options.connect_timeout, started, req.deadline)),
         first_byte_bound(effective_bound(req.first_byte_timeout, options.first_byte_timeout, started, req.deadline)),
@@ -357,6 +358,7 @@ struct OperationState {
   HttpRequest req;
   Callbacks cb;
   const std::size_t max_head_bytes;
+  const std::size_t max_trailer_bytes;
   const std::chrono::steady_clock::time_point started;
   // Set by Transport::start; used only on the strand while the operation is active.
   TransportCore* core = nullptr;
@@ -400,7 +402,10 @@ struct OperationState {
   bool response_seen = false;  // monotonic: some response status line arrived
   bool head_delivered = false;
   bool head_overflow = false;
+  bool trailer_overflow = false;
   std::size_t head_bytes = 0;
+  std::size_t trailer_bytes = 0;
+  std::vector<Header> trailers;
   std::uint32_t prereq_count = 0;
   bool resend_refused = false;
   bool first_write_reused = false;
@@ -924,7 +929,33 @@ std::size_t OperationState::header_cb(char* buf, std::size_t size, std::size_t n
   const std::size_t len = size * n;
   op->note_activity();
   op->note_response_started();  // any response header line means the peer answered
-  if (op->head_delivered) return len;  // trailers: not interpreted
+  if (op->head_delivered) {
+    // Trailing header block (HTTP/2 trailers or HTTP/1.1 chunked trailers), bounded separately.
+    if (op->trailer_overflow) return 0;
+    const bool continuation = len > 0 && (buf[0] == ' ' || buf[0] == '\t');
+    std::string_view line = trim(std::string_view(buf, len));
+    if (line.empty()) return len;
+    if (len > op->max_trailer_bytes || op->trailer_bytes > op->max_trailer_bytes - len) {
+      op->trailer_overflow = true;
+      return 0;
+    }
+    op->trailer_bytes += len;
+    if (!continuation && line.substr(0, 5) == "HTTP/") return len;
+    if (continuation) {
+      if (!op->trailers.empty()) {
+        std::string& value = op->trailers.back().value;
+        if (!value.empty()) value += ' ';
+        value.append(line);
+      }
+      return len;
+    }
+    const auto colon = line.find(':');
+    if (colon == std::string_view::npos) return len;
+    const auto name = trim(line.substr(0, colon));
+    if (name.empty()) return len;
+    op->trailers.push_back(Header{lower(name), std::string(trim(line.substr(colon + 1)))});
+    return len;
+  }
   op->head_bytes += len;
   if (op->head_bytes > op->max_head_bytes) {
     op->head_overflow = true;
@@ -1341,6 +1372,19 @@ void TransportCore::finish(std::shared_ptr<OperationState> op, Status status, Fa
   note_resume(*op);
   active.erase(op.get());
 
+  if (status == Status::Completed && !op->trailers.empty()) {
+    r.trailers = std::move(op->trailers);
+    if (op->cb.on_trailers) {
+      try {
+        op->cb.on_trailers(r.trailers);
+      } catch (...) {
+        r.status = Status::Failed;
+        r.failure = FailureKind::CallbackError;
+        r.detail = "a callback threw";
+      }
+    }
+  }
+
   {
     std::lock_guard lock(op->mu);
     op->result = r;
@@ -1415,6 +1459,8 @@ void TransportCore::complete_from_curl(const std::shared_ptr<OperationState>& op
   if (code == CURLE_OK) {
     if (!op->head_delivered) {
       finish(op, Status::Failed, FailureKind::Protocol, code, "response ended without a head");
+    } else if (op->trailer_overflow) {
+      finish(op, Status::Failed, FailureKind::ResponseTooLarge, code, "response trailers too large");
     } else if (op->req.http_version == HttpVersion::Http3Only && op->head.version != ResponseVersion::Http3) {
       finish(op, Status::Failed, FailureKind::Protocol, CURLE_UNSUPPORTED_PROTOCOL,
              "HTTP/3-only exchange did not negotiate HTTP/3");
@@ -1434,12 +1480,14 @@ void TransportCore::complete_from_curl(const std::shared_ptr<OperationState>& op
       break;
     case CURLE_WRITE_ERROR:
       if (op->callback_threw) kind = FailureKind::CallbackError;
-      else if (op->head_overflow) kind = FailureKind::ResponseTooLarge;
+      else if (op->head_overflow || op->trailer_overflow) kind = FailureKind::ResponseTooLarge;
       else kind = FailureKind::Receive;
       break;
     // Older libcurl reports its header-line bound as OOM; 8.6+ uses TOO_LARGE.
 #if LIBCURL_VERSION_NUM >= 0x080600
     case CURLE_TOO_LARGE:
+      kind = op->head_started ? FailureKind::ResponseTooLarge : FailureKind::Other;
+      break;
 #endif
     case CURLE_OUT_OF_MEMORY:
       kind = (op->head_started && !op->head_delivered) ? FailureKind::ResponseTooLarge : FailureKind::Other;
@@ -1474,7 +1522,10 @@ void TransportCore::complete_from_curl(const std::shared_ptr<OperationState>& op
     case CURLE_UNSUPPORTED_PROTOCOL: kind = FailureKind::Protocol; break;
     default: break;
   }
-  finish(op, Status::Failed, kind, code, kind == FailureKind::UploadSource ? "upload source changed" : curl_easy_strerror(code));
+  const char* msg = kind == FailureKind::UploadSource
+                        ? "upload source changed"
+                        : (op->trailer_overflow ? "response trailers too large" : curl_easy_strerror(code));
+  finish(op, Status::Failed, kind, code, msg);
 }
 
 void TransportCore::check_multi_info() {

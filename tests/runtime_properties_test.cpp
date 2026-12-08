@@ -84,6 +84,7 @@ void interface_contract_capabilities() {
   static_assert((RequiredProvider & DecisionAssets) == DecisionAssets);
   static_assert((RequiredProvider & ProviderFileShape) == ProviderFileShape);
   static_assert((RequiredProvider & GatewayEndpointRows) == GatewayEndpointRows);
+  static_assert((RequiredProvider & ResponseTrailers) == ResponseTrailers);
   static_assert((RequiredProvider & EndpointCostBounds) == 0);
   const auto linked = sp::runtime::interface_contract();
   require(linked.revision == sp::EXPECTED_INTERFACE_REVISION, "linked interface revision differs");
@@ -105,6 +106,7 @@ void interface_contract_capabilities() {
   require((sp::core_interface_contract().capabilities & DecisionAssets) != 0, "core omits decisions::Request::assets");
   require((sp::core_interface_contract().capabilities & ProviderFileShape) != 0, "core omits files::File::shape and the file size and name facts");
   require((sp::core_interface_contract().capabilities & GatewayEndpointRows) != 0, "core omits CatalogueEntry::endpoints");
+  require((sp::core_interface_contract().capabilities & ResponseTrailers) != 0, "core omits transport response trailers");
   require((linked.capabilities & EndpointCostBounds) != 0, "the runtime omits endpoint cost bounds");
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, OpenRouterRoutingMaxPrice);
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, ErrorReason);
@@ -123,6 +125,7 @@ void interface_contract_capabilities() {
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, DecisionAssets);
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, ProviderFileShape);
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, GatewayEndpointRows);
+  sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, ResponseTrailers);
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, EndpointCostBounds);
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, RequiredProvider);
   constexpr std::uint64_t ungranted = 1ULL << 63;
@@ -857,7 +860,7 @@ void raw_io_misuse(Peer& peer) {
     [&](const sp::transport::ResponseHead&) {
       joined = operation.join();
       completed = client.complete(request(nested));
-    }, {}, [](const sp::transport::Result&) {}
+    }, {}, [](const sp::transport::Result&) {}, {}
   });
   require(transfer.join().status == sp::transport::Status::Completed, "unrelated raw transfer failed");
   failure(joined, sp::ErrorKind::Misuse); failure(completed, sp::ErrorKind::Misuse);
