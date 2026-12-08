@@ -31,7 +31,13 @@ void write_all(const Handle&, std::string_view) { throw Rejected{}; }
 std::string read_all(const Handle&, size_t) { throw Rejected{}; }
 void seal_file(const Handle&) { throw Rejected{}; }
 void sync(const Handle&) { throw Rejected{}; }
-void check_capacity(const Handle&, size_t, uint64_t, size_t) { throw Rejected{}; }
+CapacityWatch::~CapacityWatch() = default;
+void CapacityWatch::reset() noexcept {}
+bool CapacityWatch::is_armed() const noexcept { return false; }
+bool CapacityWatch::ensure_armed(const Handle&) noexcept { return false; }
+bool CapacityWatch::drain_expect_empty() noexcept { return false; }
+bool CapacityWatch::drain_expect_only_save(std::string_view, std::string_view) noexcept { return false; }
+CapacityUsage measure_capacity(const Handle&, size_t, uint64_t) { throw Rejected{}; }
 void publish(const Handle&, const Handle&, const std::string&, const std::string&) { throw Rejected{}; }
 void finish_publication(const Handle&, const Handle&) { throw Rejected{}; }
 void remove_staging(const Handle&, const Handle&, const std::string&) noexcept {}

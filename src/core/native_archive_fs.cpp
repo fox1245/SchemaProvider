@@ -22,6 +22,7 @@
 #include <winternl.h>
 #else
 #include <cerrno>
+#include <cstdio>
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -29,6 +30,7 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <linux/fs.h>
+#include <sys/inotify.h>
 #include <sys/syscall.h>
 #elif defined(__APPLE__)
 #include <stdio.h>
@@ -412,9 +414,164 @@ void sync(const Handle& handle) {
 #endif
 #endif
 }
-void check_capacity(const Handle& root, size_t max_records, uint64_t max_bytes, size_t additional_bytes) {
-  uint64_t bytes = 0; size_t records = 0;
-  const auto account = [&](uint64_t size) { require(++records < max_records && size <= max_bytes - bytes); bytes += size; };
+CapacityWatch::~CapacityWatch() { reset(); }
+void CapacityWatch::reset() noexcept {
+#if defined(__linux__)
+  if (fd_ >= 0) {
+    if (wd_ >= 0) (void)::inotify_rm_watch(fd_, wd_);
+    ::close(fd_);
+  }
+  fd_ = -1;
+  wd_ = -1;
+#endif
+}
+bool CapacityWatch::is_armed() const noexcept {
+#if defined(__linux__)
+  return fd_ >= 0 && wd_ >= 0;
+#else
+  return false;
+#endif
+}
+bool CapacityWatch::ensure_armed(const Handle& root) noexcept {
+#if defined(__linux__)
+  if (is_armed()) return true;
+  reset();
+  if (root.get() < 0) return false;
+  const int fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  if (fd < 0) return false;
+  char proc_path[32]{};
+  const int n = std::snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", root.get());
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof(proc_path)) {
+    ::close(fd);
+    return false;
+  }
+  constexpr uint32_t kMask = IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF |
+      IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB | IN_MODIFY | IN_CLOSE_WRITE |
+      IN_EXCL_UNLINK | IN_ONLYDIR;
+  const int wd = ::inotify_add_watch(fd, proc_path, kMask);
+  if (wd < 0) {
+    ::close(fd);
+    return false;
+  }
+  fd_ = fd;
+  wd_ = wd;
+  return true;
+#else
+  (void)root;
+  return false;
+#endif
+}
+bool CapacityWatch::drain_expect_empty() noexcept {
+#if defined(__linux__)
+  if (!is_armed()) return false;
+  alignas(struct inotify_event) unsigned char buffer[4096]{};
+  bool empty = true;
+  while (true) {
+    const auto n = ::read(fd_, buffer, sizeof(buffer));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return empty;
+      reset();
+      return false;
+    }
+    if (n == 0) {
+      reset();
+      return false;
+    }
+    empty = false;
+    size_t offset = 0;
+    const auto total = static_cast<size_t>(n);
+    while (offset + sizeof(struct inotify_event) <= total) {
+      struct inotify_event ev{};
+      std::memcpy(&ev, buffer + offset, sizeof(ev));
+      if ((ev.mask & (IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF)) != 0) {
+        reset();
+        return false;
+      }
+      if (ev.len > total - offset - sizeof(ev)) {
+        reset();
+        return false;
+      }
+      offset += sizeof(ev) + ev.len;
+    }
+  }
+#else
+  return false;
+#endif
+}
+bool CapacityWatch::drain_expect_only_save(std::string_view temporary, std::string_view filename) noexcept {
+#if defined(__linux__)
+  if (!is_armed()) return false;
+  alignas(struct inotify_event) unsigned char buffer[4096]{};
+  constexpr uint32_t kTeardown = IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF;
+  constexpr uint32_t kTempAllowed = IN_CREATE | IN_MODIFY | IN_ATTRIB | IN_MOVED_FROM | IN_CLOSE_WRITE;
+  constexpr uint32_t kFinalAllowed = IN_MOVED_TO | IN_CLOSE_WRITE;
+  bool clean = true;
+  bool teardown = false;
+  while (true) {
+    const auto n = ::read(fd_, buffer, sizeof(buffer));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+      reset();
+      return false;
+    }
+    if (n == 0) {
+      reset();
+      return false;
+    }
+    size_t offset = 0;
+    const auto total = static_cast<size_t>(n);
+    while (offset + sizeof(struct inotify_event) <= total) {
+      struct inotify_event ev{};
+      std::memcpy(&ev, buffer + offset, sizeof(ev));
+      if (ev.len > total - offset - sizeof(ev)) {
+        reset();
+        return false;
+      }
+      if ((ev.mask & kTeardown) != 0) {
+        clean = false;
+        teardown = true;
+      }
+      if ((ev.mask & (IN_Q_OVERFLOW | IN_ISDIR)) != 0 || ev.wd != wd_ || ev.len == 0) {
+        clean = false;
+      } else {
+        const char* raw_name = reinterpret_cast<const char*>(buffer + offset + sizeof(ev));
+        const size_t name_len = ::strnlen(raw_name, ev.len);
+        const std::string_view name(raw_name, name_len);
+        if (name == temporary) {
+          if ((ev.mask & ~kTempAllowed) != 0) clean = false;
+        } else if (name == filename) {
+          if ((ev.mask & ~kFinalAllowed) != 0) clean = false;
+        } else {
+          clean = false;
+        }
+      }
+      offset += sizeof(ev) + ev.len;
+    }
+    if (offset != total) {
+      reset();
+      return false;
+    }
+  }
+  if (teardown) {
+    reset();
+    return false;
+  }
+  return clean && is_armed();
+#else
+  (void)temporary;
+  (void)filename;
+  return false;
+#endif
+}
+CapacityUsage measure_capacity(const Handle& root, size_t max_records, uint64_t max_bytes) {
+  CapacityUsage usage{};
+  const auto account = [&](uint64_t size) {
+    require(usage.records < max_records && size <= max_bytes - usage.bytes);
+    ++usage.records;
+    usage.bytes += size;
+  };
 #ifdef _WIN32
   auto scan = reopen_directory(root, FILE_GENERIC_READ | FILE_TRAVERSE);
   alignas(FILE_ID_BOTH_DIR_INFO) std::array<unsigned char, 65536> buffer{}; bool restart = true;
@@ -445,7 +602,8 @@ void check_capacity(const Handle& root, size_t max_records, uint64_t max_bytes, 
   }
 #else
   const int fd = ::openat(root.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW); require(fd >= 0);
-  std::unique_ptr<DIR, decltype(&::closedir)> entries(::fdopendir(fd), ::closedir); if (!entries) { ::close(fd); throw Rejected{}; }
+  struct DirCloser { void operator()(DIR* p) const noexcept { if (p) ::closedir(p); } };
+  std::unique_ptr<DIR, DirCloser> entries(::fdopendir(fd)); if (!entries) { ::close(fd); throw Rejected{}; }
   errno = 0;
   while (auto* entry = ::readdir(entries.get())) {
     if (std::strcmp(entry->d_name, ".") == 0 || std::strcmp(entry->d_name, "..") == 0) continue;
@@ -455,7 +613,7 @@ void check_capacity(const Handle& root, size_t max_records, uint64_t max_bytes, 
   }
   require(errno == 0);
 #endif
-  require(additional_bytes <= max_bytes - bytes);
+  return usage;
 }
 void publish(const Handle& root, const Handle& staged, const std::string& temporary, const std::string& name) {
 #ifdef _WIN32

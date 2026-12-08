@@ -151,6 +151,10 @@ struct NativeArchive::State {
   Fd root, key_fd;
   Status root_identity{}, key_identity{};
   mutable std::mutex save_mutex;
+  mutable CapacityWatch capacity_watch;
+  mutable CapacityUsage cached_capacity{};
+  mutable Status capacity_root_status{};
+  mutable bool capacity_valid = false;
   Digest key{};
   bool host_custody = false;
   Digest store_id{};
@@ -389,8 +393,33 @@ NativeArchive::Saved NativeArchive::save(const std::vector<Message>& messages,st
       sync(state_->root);state_->verify();return reference;
     }
     // Capacity is durable, not renewed by reopening the archive. Interrupted
-    // staging records also count until the host investigates them.
-    check_capacity(state_->root,state_->limits.max_records,state_->limits.max_store_bytes,w.data.size());
+    // staging records also count until the host investigates them. On Linux an
+    // inode-pinned inotify watch validates that root stayed untouched since
+    // the last full scan or self-published save, avoiding O(N^2) rescans.
+    CapacityUsage usage{};
+    bool watch_ready = false;
+    if (state_->capacity_valid && state_->capacity_watch.drain_expect_empty() &&
+        unchanged(state_->capacity_root_status, status(state_->root))) {
+      usage = state_->cached_capacity;
+      watch_ready = true;
+    } else {
+      state_->capacity_valid = false;
+      const bool armed = state_->capacity_watch.ensure_armed(state_->root);
+      if (armed) (void)state_->capacity_watch.drain_expect_empty();
+      const auto root_before = status(state_->root);
+      usage = measure_capacity(state_->root, state_->limits.max_records, state_->limits.max_store_bytes);
+      if (armed && state_->capacity_watch.drain_expect_empty() &&
+          unchanged(root_before, status(state_->root))) {
+        state_->cached_capacity = usage;
+        state_->capacity_root_status = root_before;
+        state_->capacity_valid = true;
+        watch_ready = true;
+      }
+    }
+    require(usage.records < state_->limits.max_records && w.data.size() <= state_->limits.max_store_bytes - usage.bytes);
+    // Invalidate before touching staging files so any interrupted or failed save
+    // forces a fresh full scan on the next attempt.
+    state_->capacity_valid = false;
     // Stage under an unpredictable private name, then atomically publish without
     // overwrite. An interrupted write can never expose a partial archive record.
     Digest random{};require(crypto::random_bytes(random.data(),random.size()));const auto temporary=".pending-"+hex(random);
@@ -399,7 +428,14 @@ NativeArchive::Saved NativeArchive::save(const std::vector<Message>& messages,st
       private_file(fd,false);write_all(fd,w.data);seal_file(fd);sync(fd);
       // Each platform publishes with a genuine atomic no-replace rename.
       publish(state_->root,fd,temporary,filename);published=true;
-      finish_publication(state_->root,fd);state_->verify();return reference;
+      finish_publication(state_->root,fd);state_->verify();
+      fd = Handle{};
+      if (watch_ready && state_->capacity_watch.drain_expect_only_save(temporary, filename)) {
+        state_->cached_capacity = CapacityUsage{usage.records + 1, usage.bytes + w.data.size()};
+        state_->capacity_root_status = status(state_->root);
+        state_->capacity_valid = true;
+      }
+      return reference;
     }catch(...) {if(!published)remove_staging(state_->root,fd,temporary);throw;}
   }catch(const Rejected&){return error();}
 }

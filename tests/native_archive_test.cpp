@@ -375,6 +375,134 @@ void identity_tamper_permissions_and_bounds() {
   CHECK(std::holds_alternative<Error>(NativeArchive::open(limited.directory(),limited.key(),"limited",d,limits)));
   Fixture weak;CHECK(::chmod(weak.root.c_str(),0755)==0);CHECK(std::holds_alternative<Error>(NativeArchive::provision(weak.directory(),weak.key(),"owner",d)));
 }
+void capacity_cache_invalidation_and_concurrency() {
+  const auto d = desc();
+  // Exact max_store_bytes boundary, external tamper/foreign/orphan/.pending invalidation, and dual handles.
+  {
+    Fixture f;
+    NativeArchiveLimits probe_limits;
+    auto probe = admitted(NativeArchive::provision(f.directory(), f.key(), "probe", d, probe_limits));
+    const std::string p0 = "rec-0-" + std::string(2500, 'a');
+    const std::string p1 = "rec-1-" + std::string(2500, 'b');
+    const std::string p2 = "rec-2-" + std::string(2500, 'c');
+    const auto r0 = saved(probe->save({user(p0)}));
+    const auto rec_size = std::filesystem::file_size(f.directory() + "/" + r0.substr(6));
+    probe.reset();
+
+    Fixture lim;
+    NativeArchiveLimits limits;
+    limits.max_records = 5;
+    limits.max_bytes = 4096;
+    limits.max_store_bytes = static_cast<uint64_t>(rec_size * 2);
+    auto a = admitted(NativeArchive::provision(lim.directory(), lim.key(), "owner", d, limits));
+    const auto r1 = saved(a->save({user(p0)}));
+    const auto r2 = saved(a->save({user(p1)}));
+    // Re-saving an existing record succeeds even when full, while a new record refuses.
+    CHECK(saved(a->save({user(p1)})) == r2);
+    CHECK(std::holds_alternative<Error>(a->save({user(p2)})));
+    (void)r1;
+  }
+  {
+    Fixture f;
+    NativeArchiveLimits limits;
+    limits.max_records = 4;
+    auto a = admitted(NativeArchive::provision(f.directory(), f.key(), "owner", d, limits));
+    auto b = admitted(NativeArchive::open(f.directory(), f.key(), "owner", d, limits));
+    const auto r1 = saved(a->save({user("m1")}));
+    const auto p1 = f.directory() + "/" + r1.substr(6);
+    // Warm a's cache with another save.
+    const auto r2 = saved(a->save({user("m2")}));
+    (void)r2;
+
+    // External chmod 0644 on an existing sealed record forces rescan -> fail closed until restored.
+    CHECK(::chmod(p1.c_str(), 0644) == 0);
+    CHECK(std::holds_alternative<Error>(a->save({user("m3-fail")})));
+    CHECK(::chmod(p1.c_str(), 0400) == 0);
+
+    // Concurrent second handle writes rec #3 -> a's watch sees external change and accounts it.
+    const auto r3 = saved(b->save({user("m3-ok")}));
+    (void)r3;
+    const auto r4 = saved(a->save({user("m4-ok")}));
+    (void)r4;
+    CHECK(std::holds_alternative<Error>(a->save({user("m5-over")})));
+    CHECK(std::holds_alternative<Error>(b->save({user("m5-over-b")})));
+  }
+  {
+    Fixture f;
+    NativeArchiveLimits limits;
+    limits.max_records = 3;
+    auto a = admitted(NativeArchive::provision(f.directory(), f.key(), "owner", d, limits));
+    const auto r1 = saved(a->save({user("x1")}));
+    // Orphan .pending-* file consumes capacity on next save via rescan.
+    const auto pending = f.directory() + "/.pending-test";
+    const int pfd = ::open(pending.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    CHECK(pfd >= 0);
+    CHECK(::close(pfd) == 0);
+    const auto r2 = saved(a->save({user("x2")}));
+    (void)r2;
+    CHECK(std::holds_alternative<Error>(a->save({user("x3-blocked-by-pending")})));
+    // Foreign 0644 file rejects capacity rescan even when watch was warm.
+    CHECK(::unlink(pending.c_str()) == 0);
+    const auto r3 = saved(a->save({user("x3-ok")}));
+    (void)r3;
+    // Unlink an existing sealed record -> watch sees deletion and allows saving a replacement within max_records.
+    CHECK(::unlink((f.directory() + "/" + r1.substr(6)).c_str()) == 0);
+    const auto r4 = saved(a->save({user("x4-after-unlink")}));
+    (void)r4;
+  }
+  {
+    Fixture f;
+    NativeArchiveLimits limits;
+    limits.max_records = 4;
+    auto a = admitted(NativeArchive::provision(f.directory(), f.key(), "owner", d, limits));
+    (void)saved(a->save({user("f1")}));
+    const auto foreign = f.directory() + "/foreign-file";
+    const int ffd = ::open(foreign.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    CHECK(ffd >= 0);
+    CHECK(::close(ffd) == 0);
+    CHECK(std::holds_alternative<Error>(a->save({user("f2-blocked-by-0644")})));
+    CHECK(::unlink(foreign.c_str()) == 0);
+    (void)saved(a->save({user("f2-ok")}));
+  }
+  // Cross-process tight loop: two forked processes sharing an archive must never exceed max_records.
+  {
+    Fixture f;
+    NativeArchiveLimits limits;
+    limits.max_records = 40;
+    auto root_archive = admitted(NativeArchive::provision(f.directory(), f.key(), "fork-owner", d, limits));
+    root_archive.reset();
+    int pipe_fds[2]{-1, -1};
+    CHECK(::pipe(pipe_fds) == 0);
+    const auto run_worker = [&](const char* prefix) {
+      size_t ok_count = 0;
+      auto worker = admitted(NativeArchive::open(f.directory(), f.key(), "fork-owner", d, limits));
+      for (size_t i = 0; i < 30; ++i) {
+        auto res = worker->save({user(std::string(prefix) + std::to_string(i))});
+        if (std::holds_alternative<std::string>(res)) ++ok_count;
+      }
+      return ok_count;
+    };
+    const pid_t child = ::fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+      ::close(pipe_fds[0]);
+      size_t count = 0;
+      try { count = run_worker("child-"); } catch (...) { ::_exit(2); }
+      const auto wrote = ::write(pipe_fds[1], &count, sizeof(count));
+      ::close(pipe_fds[1]);
+      ::_exit(wrote == static_cast<ssize_t>(sizeof(count)) ? 0 : 3);
+    }
+    ::close(pipe_fds[1]);
+    const size_t parent_count = run_worker("parent-");
+    size_t child_count = 0;
+    const auto nread = ::read(pipe_fds[0], &child_count, sizeof(child_count));
+    ::close(pipe_fds[0]);
+    int status = 0;
+    CHECK(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(nread == static_cast<ssize_t>(sizeof(child_count)));
+    CHECK(parent_count + child_count == 40);
+  }
+}
 }
 // A tool result that carries an input block (#53) keeps it through a save and a load.
 void input_block_restart() {
@@ -407,6 +535,6 @@ int main(int argc,char** argv) {
     extended_tool_result_archive_bounds();
     compaction_root_restart();
     input_block_restart();
-    full_portable_and_native_roundtrip();responses_ordered_restart();chat_encrypted_legacy_to_canonical_restart();google_tool_loop_restart();deprivileged_decode_preserves_result_without_issuing_seals();diagnostic_documents_roundtrip_without_executable_upgrade();descriptor_semantics_are_archive_authority();admission_policy_edit_keeps_archive_replayable();process_restart(argv[0]);gemini_local_call_ids_across_processes(argv[0]);identity_tamper_permissions_and_bounds();std::cout<<"native archive behavioral tests passed\n";return 0;
+    full_portable_and_native_roundtrip();responses_ordered_restart();chat_encrypted_legacy_to_canonical_restart();google_tool_loop_restart();deprivileged_decode_preserves_result_without_issuing_seals();diagnostic_documents_roundtrip_without_executable_upgrade();descriptor_semantics_are_archive_authority();admission_policy_edit_keeps_archive_replayable();process_restart(argv[0]);gemini_local_call_ids_across_processes(argv[0]);identity_tamper_permissions_and_bounds();capacity_cache_invalidation_and_concurrency();std::cout<<"native archive behavioral tests passed\n";return 0;
   }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
