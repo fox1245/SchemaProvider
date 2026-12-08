@@ -4,6 +4,7 @@
 #include "transport/ws_frame.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -1352,18 +1353,26 @@ bool write_json_scalar(const ValidatedGrpcDescriptor& desc,
       if (!dp) return mismatch();
       const double d = *dp;
       if (!std::isfinite(d)) return append_checked(std::isnan(d) ? "\"NaN\"" : (d > 0 ? "\"Infinity\"" : "\"-Infinity\""));
-      char buf[64];
-      const auto res = std::to_chars(buf, buf + sizeof(buf), d);
-      return append_checked(std::string_view(buf, static_cast<std::size_t>(res.ptr - buf)));
+      std::array<char, 64> buf{};
+      const auto res = std::to_chars(buf.data(), buf.data() + buf.size(), d);
+      if (res.ec != std::errc{}) {
+        err = {CodecErrorCode::InvalidJson, "failed to format double"};
+        return false;
+      }
+      return append_checked(std::string_view(buf.data(), static_cast<std::size_t>(res.ptr - buf.data())));
     }
     case FieldType::Float: {
       const auto* fp = std::get_if<float>(&s);
       if (!fp) return mismatch();
       const float f = *fp;
       if (!std::isfinite(f)) return append_checked(std::isnan(f) ? "\"NaN\"" : (f > 0 ? "\"Infinity\"" : "\"-Infinity\""));
-      char buf[64];
-      const auto res = std::to_chars(buf, buf + sizeof(buf), f);
-      return append_checked(std::string_view(buf, static_cast<std::size_t>(res.ptr - buf)));
+      std::array<char, 64> buf{};
+      const auto res = std::to_chars(buf.data(), buf.data() + buf.size(), f);
+      if (res.ec != std::errc{}) {
+        err = {CodecErrorCode::InvalidJson, "failed to format float"};
+        return false;
+      }
+      return append_checked(std::string_view(buf.data(), static_cast<std::size_t>(res.ptr - buf.data())));
     }
     case FieldType::Int64:
     case FieldType::Sint64:
