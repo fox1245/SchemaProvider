@@ -732,12 +732,14 @@ std::optional<CodecError> decode_impl(const ValidatedGrpcDescriptor& desc,
 
 template <typename IntT>
 bool parse_exact_int(json::Value v, IntT& out) noexcept {
+  if (v.is_uint()) {
+    const std::uint64_t uv = v.as_uint();
+    if (uv > static_cast<std::uint64_t>(std::numeric_limits<IntT>::max())) return false;
+    out = static_cast<IntT>(uv);
+    return true;
+  }
   if (v.is_int()) {
     const std::int64_t iv = v.as_int();
-    if (iv < static_cast<std::int64_t>(std::numeric_limits<IntT>::min()) ||
-        (std::is_signed_v<IntT> && iv > static_cast<std::int64_t>(std::numeric_limits<IntT>::max()))) {
-      return false;
-    }
     if constexpr (std::is_unsigned_v<IntT>) {
       if (iv < 0) return false;
       const auto uv = static_cast<std::uint64_t>(iv);
@@ -745,15 +747,13 @@ bool parse_exact_int(json::Value v, IntT& out) noexcept {
       out = static_cast<IntT>(uv);
       return true;
     } else {
+      if (iv < static_cast<std::int64_t>(std::numeric_limits<IntT>::min()) ||
+          iv > static_cast<std::int64_t>(std::numeric_limits<IntT>::max())) {
+        return false;
+      }
       out = static_cast<IntT>(iv);
       return true;
     }
-  }
-  if (v.is_uint()) {
-    const std::uint64_t uv = v.as_uint();
-    if (uv > static_cast<std::uint64_t>(std::numeric_limits<IntT>::max())) return false;
-    out = static_cast<IntT>(uv);
-    return true;
   }
   if (v.is_string()) {
     const auto s = v.as_string();
@@ -948,6 +948,12 @@ bool parse_json_scalar(const ValidatedGrpcDescriptor& desc,
                        CodecError& err) {
   switch (fdef.type) {
     case FieldType::Double: {
+      if (v.is_string()) {
+        const auto s = v.as_string();
+        if (s == "NaN") { out = std::numeric_limits<double>::quiet_NaN(); return true; }
+        if (s == "Infinity") { out = std::numeric_limits<double>::infinity(); return true; }
+        if (s == "-Infinity") { out = -std::numeric_limits<double>::infinity(); return true; }
+      }
       if (!v.is_number()) {
         err = {CodecErrorCode::InvalidJson, "expected number for double"};
         return false;
@@ -961,6 +967,12 @@ bool parse_json_scalar(const ValidatedGrpcDescriptor& desc,
       return true;
     }
     case FieldType::Float: {
+      if (v.is_string()) {
+        const auto s = v.as_string();
+        if (s == "NaN") { out = std::numeric_limits<float>::quiet_NaN(); return true; }
+        if (s == "Infinity") { out = std::numeric_limits<float>::infinity(); return true; }
+        if (s == "-Infinity") { out = -std::numeric_limits<float>::infinity(); return true; }
+      }
       if (!v.is_number()) {
         err = {CodecErrorCode::InvalidJson, "expected number for float"};
         return false;
@@ -1182,36 +1194,48 @@ bool write_json_message(const ValidatedGrpcDescriptor& desc,
 
     const FieldValue& fv = it->second;
     if (fdef.cardinality == Cardinality::Singular) {
-      const auto& s = std::get<GrpcScalar>(fv);
-      if (!opts.emit_defaults && fdef.presence == Presence::Implicit && is_zero_default_scalar(fdef, s)) {
+      const auto* s = std::get_if<GrpcScalar>(&fv);
+      if (!s) {
+        err = {CodecErrorCode::TypeMismatch, "expected scalar FieldValue for singular field"};
+        return false;
+      }
+      if (!opts.emit_defaults && fdef.presence == Presence::Implicit && is_zero_default_scalar(fdef, *s)) {
         continue;
       }
       if (!write_key(key_name)) {
         if (w.overflow()) err = {CodecErrorCode::ResourceLimit, "max_json_bytes exceeded"};
         return false;
       }
-      if (!write_json_scalar(desc, fdef, s, opts, depth, max_depth, w, err)) return false;
+      if (!write_json_scalar(desc, fdef, *s, opts, depth, max_depth, w, err)) return false;
     } else if (fdef.cardinality == Cardinality::Repeated) {
-      const auto& vec = std::get<std::vector<GrpcScalar>>(fv);
-      if (vec.empty() && !opts.emit_defaults) continue;
+      const auto* vec = std::get_if<std::vector<GrpcScalar>>(&fv);
+      if (!vec) {
+        err = {CodecErrorCode::TypeMismatch, "expected vector<GrpcScalar> for repeated field"};
+        return false;
+      }
+      if (vec->empty() && !opts.emit_defaults) continue;
       if (!write_key(key_name) || !w.append_char('[')) {
         if (w.overflow()) err = {CodecErrorCode::ResourceLimit, "max_json_bytes exceeded"};
         return false;
       }
-      for (std::size_t i = 0; i < vec.size(); ++i) {
+      for (std::size_t i = 0; i < vec->size(); ++i) {
         if (i > 0 && !w.append_char(',')) {
           err = {CodecErrorCode::ResourceLimit, "max_json_bytes exceeded"};
           return false;
         }
-        if (!write_json_scalar(desc, fdef, vec[i], opts, depth, max_depth, w, err)) return false;
+        if (!write_json_scalar(desc, fdef, (*vec)[i], opts, depth, max_depth, w, err)) return false;
       }
       if (!w.append_char(']')) {
         err = {CodecErrorCode::ResourceLimit, "max_json_bytes exceeded"};
         return false;
       }
     } else {
-      const auto& entries = std::get<std::vector<MapEntry>>(fv);
-      if (entries.empty() && !opts.emit_defaults) continue;
+      const auto* entries = std::get_if<std::vector<MapEntry>>(&fv);
+      if (!entries) {
+        err = {CodecErrorCode::TypeMismatch, "expected vector<MapEntry> for map field"};
+        return false;
+      }
+      if (entries->empty() && !opts.emit_defaults) continue;
       const MessageDef* entry_def = desc.message_def(static_cast<std::size_t>(fdef.type_index));
       const FieldDef* key_def = entry_def ? entry_def->find_field_by_number(1) : nullptr;
       const FieldDef* val_def = entry_def ? entry_def->find_field_by_number(2) : nullptr;
@@ -1223,25 +1247,60 @@ bool write_json_message(const ValidatedGrpcDescriptor& desc,
         if (w.overflow()) err = {CodecErrorCode::ResourceLimit, "max_json_bytes exceeded"};
         return false;
       }
-      for (std::size_t i = 0; i < entries.size(); ++i) {
+      for (std::size_t i = 0; i < entries->size(); ++i) {
         if (i > 0 && !w.append_char(',')) {
           err = {CodecErrorCode::ResourceLimit, "max_json_bytes exceeded"};
           return false;
         }
+        const auto& ek = (*entries)[i].key;
         std::string key_str;
+        auto mismatch_key = [&]() {
+          err = {CodecErrorCode::TypeMismatch, "map entry key variant mismatch"};
+          return false;
+        };
         switch (key_def->type) {
-          case FieldType::Bool: key_str = std::get<bool>(entries[i].key) ? "true" : "false"; break;
-          case FieldType::String: key_str = std::get<std::string>(entries[i].key); break;
+          case FieldType::Bool: {
+            const auto* p = std::get_if<bool>(&ek);
+            if (!p) return mismatch_key();
+            key_str = *p ? "true" : "false";
+            break;
+          }
+          case FieldType::String: {
+            const auto* p = std::get_if<std::string>(&ek);
+            if (!p) return mismatch_key();
+            key_str = *p;
+            break;
+          }
           case FieldType::Int32:
           case FieldType::Sint32:
-          case FieldType::Sfixed32: key_str = std::to_string(std::get<std::int32_t>(entries[i].key)); break;
+          case FieldType::Sfixed32: {
+            const auto* p = std::get_if<std::int32_t>(&ek);
+            if (!p) return mismatch_key();
+            key_str = std::to_string(*p);
+            break;
+          }
           case FieldType::Uint32:
-          case FieldType::Fixed32: key_str = std::to_string(std::get<std::uint32_t>(entries[i].key)); break;
+          case FieldType::Fixed32: {
+            const auto* p = std::get_if<std::uint32_t>(&ek);
+            if (!p) return mismatch_key();
+            key_str = std::to_string(*p);
+            break;
+          }
           case FieldType::Int64:
           case FieldType::Sint64:
-          case FieldType::Sfixed64: key_str = std::to_string(std::get<std::int64_t>(entries[i].key)); break;
+          case FieldType::Sfixed64: {
+            const auto* p = std::get_if<std::int64_t>(&ek);
+            if (!p) return mismatch_key();
+            key_str = std::to_string(*p);
+            break;
+          }
           case FieldType::Uint64:
-          case FieldType::Fixed64: key_str = std::to_string(std::get<std::uint64_t>(entries[i].key)); break;
+          case FieldType::Fixed64: {
+            const auto* p = std::get_if<std::uint64_t>(&ek);
+            if (!p) return mismatch_key();
+            key_str = std::to_string(*p);
+            break;
+          }
           default: err = {CodecErrorCode::TypeMismatch, "unsupported map key type"}; return false;
         }
         const std::string quoted = json::quote(key_str);
@@ -1253,7 +1312,7 @@ bool write_json_message(const ValidatedGrpcDescriptor& desc,
           err = {CodecErrorCode::ResourceLimit, "max_json_bytes exceeded"};
           return false;
         }
-        if (!write_json_scalar(desc, *val_def, entries[i].value, opts, depth + 1, max_depth, w, err)) return false;
+        if (!write_json_scalar(desc, *val_def, (*entries)[i].value, opts, depth + 1, max_depth, w, err)) return false;
       }
       if (!w.append_char('}')) {
         err = {CodecErrorCode::ResourceLimit, "max_json_bytes exceeded"};
@@ -1283,16 +1342,24 @@ bool write_json_scalar(const ValidatedGrpcDescriptor& desc,
     }
     return true;
   };
+  auto mismatch = [&]() {
+    err = {CodecErrorCode::TypeMismatch, "scalar variant does not match field schema type"};
+    return false;
+  };
   switch (fdef.type) {
     case FieldType::Double: {
-      const double d = std::get<double>(s);
+      const auto* dp = std::get_if<double>(&s);
+      if (!dp) return mismatch();
+      const double d = *dp;
       if (!std::isfinite(d)) return append_checked(std::isnan(d) ? "\"NaN\"" : (d > 0 ? "\"Infinity\"" : "\"-Infinity\""));
       char buf[64];
       const auto res = std::to_chars(buf, buf + sizeof(buf), d);
       return append_checked(std::string_view(buf, static_cast<std::size_t>(res.ptr - buf)));
     }
     case FieldType::Float: {
-      const float f = std::get<float>(s);
+      const auto* fp = std::get_if<float>(&s);
+      if (!fp) return mismatch();
+      const float f = *fp;
       if (!std::isfinite(f)) return append_checked(std::isnan(f) ? "\"NaN\"" : (f > 0 ? "\"Infinity\"" : "\"-Infinity\""));
       char buf[64];
       const auto res = std::to_chars(buf, buf + sizeof(buf), f);
@@ -1301,25 +1368,40 @@ bool write_json_scalar(const ValidatedGrpcDescriptor& desc,
     case FieldType::Int64:
     case FieldType::Sint64:
     case FieldType::Sfixed64: {
-      const std::string str = std::to_string(std::get<std::int64_t>(s));
+      const auto* vp = std::get_if<std::int64_t>(&s);
+      if (!vp) return mismatch();
+      const std::string str = std::to_string(*vp);
       return opts.int64_as_string ? append_checked("\"" + str + "\"") : append_checked(str);
     }
     case FieldType::Uint64:
     case FieldType::Fixed64: {
-      const std::string str = std::to_string(std::get<std::uint64_t>(s));
+      const auto* vp = std::get_if<std::uint64_t>(&s);
+      if (!vp) return mismatch();
+      const std::string str = std::to_string(*vp);
       return opts.int64_as_string ? append_checked("\"" + str + "\"") : append_checked(str);
     }
     case FieldType::Int32:
     case FieldType::Sint32:
-    case FieldType::Sfixed32:
-      return append_checked(std::to_string(std::get<std::int32_t>(s)));
+    case FieldType::Sfixed32: {
+      const auto* vp = std::get_if<std::int32_t>(&s);
+      if (!vp) return mismatch();
+      return append_checked(std::to_string(*vp));
+    }
     case FieldType::Uint32:
-    case FieldType::Fixed32:
-      return append_checked(std::to_string(std::get<std::uint32_t>(s)));
-    case FieldType::Bool:
-      return append_checked(std::get<bool>(s) ? "true" : "false");
+    case FieldType::Fixed32: {
+      const auto* vp = std::get_if<std::uint32_t>(&s);
+      if (!vp) return mismatch();
+      return append_checked(std::to_string(*vp));
+    }
+    case FieldType::Bool: {
+      const auto* vp = std::get_if<bool>(&s);
+      if (!vp) return mismatch();
+      return append_checked(*vp ? "true" : "false");
+    }
     case FieldType::String: {
-      const std::string quoted = json::quote(std::get<std::string>(s));
+      const auto* vp = std::get_if<std::string>(&s);
+      if (!vp) return mismatch();
+      const std::string quoted = json::quote(*vp);
       if (quoted.empty()) {
         err = {CodecErrorCode::InvalidUtf8, "invalid UTF-8 in string"};
         return false;
@@ -1327,7 +1409,9 @@ bool write_json_scalar(const ValidatedGrpcDescriptor& desc,
       return append_checked(quoted);
     }
     case FieldType::Bytes: {
-      const auto& bytes = std::get<GrpcBytes>(s).data;
+      const auto* bp = std::get_if<GrpcBytes>(&s);
+      if (!bp) return mismatch();
+      const auto& bytes = bp->data;
       std::string b64;
       // Standard padded base64 for ProtoJSON bytes
       static constexpr char kAlpha[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1345,7 +1429,9 @@ bool write_json_scalar(const ValidatedGrpcDescriptor& desc,
       return append_checked("\"" + b64 + "\"");
     }
     case FieldType::Enum: {
-      const std::int32_t num = std::get<GrpcEnumValue>(s).number;
+      const auto* ep = std::get_if<GrpcEnumValue>(&s);
+      if (!ep) return mismatch();
+      const std::int32_t num = ep->number;
       const EnumDef* edef = desc.enum_def(static_cast<std::size_t>(fdef.type_index));
       if (opts.enums_as_strings && edef) {
         if (const auto name = edef->find_name(num)) {
@@ -1354,9 +1440,12 @@ bool write_json_scalar(const ValidatedGrpcDescriptor& desc,
       }
       return append_checked(std::to_string(num));
     }
-    case FieldType::Message:
+    case FieldType::Message: {
+      const auto* mp = std::get_if<MessageBox>(&s);
+      if (!mp) return mismatch();
       return write_json_message(desc, static_cast<std::size_t>(fdef.type_index),
-                                std::get<MessageBox>(s).get(), opts, depth + 1, max_depth, w, err);
+                                mp->get(), opts, depth + 1, max_depth, w, err);
+    }
   }
   return false;
 }

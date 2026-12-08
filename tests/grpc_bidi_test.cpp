@@ -1,6 +1,7 @@
 // Full-duplex HTTP/2 Client-Stream & Bidi-Stream tests against grpc_peer.mjs (SP_GRPC_NGHTTP2).
 #include "grpc/client.h"
 #include "support/runtime_peer.h"
+#include "transport/h2_transport.h"
 
 #include <atomic>
 #include <chrono>
@@ -385,6 +386,39 @@ int main(int argc, char** argv) {
     auto wclient = make_client(desc, web);
     auto wcs = wclient->open_client_stream("/sp.interop.Echo/ClientStream", nullptr);
     CHECK(!wcs.valid());
+
+    ClientOptions no_h2c = opts;
+    no_h2c.allow_cleartext_h2_loopback = false;
+    auto noclient = make_client(desc, no_h2c);
+    bool no_h2c_called = false;
+    sp::ErrorKind no_h2c_kind = sp::ErrorKind::Transport;
+    auto nocs = noclient->open_client_stream(
+        "/sp.interop.Echo/ClientStream",
+        [&](const GrpcUnaryOutcome& o) {
+          no_h2c_called = true;
+          if (const auto* f = std::get_if<GrpcFailure>(&o)) no_h2c_kind = f->error.kind;
+        });
+    CHECK(!nocs.valid());
+    CHECK(no_h2c_called && no_h2c_kind == sp::ErrorKind::InvalidConfig);
+  }
+
+  // open_stream after H2StreamTransport::shutdown() still invokes on_done(Cancelled) immediately
+  {
+    auto tr = sp::transport::make_h2_stream_transport();
+    CHECK(tr != nullptr);
+    tr->shutdown();
+    std::atomic<bool> called{false};
+    sp::transport::Status got_status = sp::transport::Status::Failed;
+    sp::transport::H2StreamRequest req;
+    req.method = "POST";
+    req.url = "http://127.0.0.1:" + std::to_string(h2c_port) + "/sp.interop.Echo/BidiStream";
+    sp::transport::H2StreamCallbacks cb;
+    cb.on_done = [&](const sp::transport::H2StreamResult& res) {
+      got_status = res.status;
+      called.store(true);
+    };
+    auto h = tr->open_stream(std::move(req), std::move(cb));
+    CHECK(called.load() && got_status == sp::transport::Status::Cancelled);
   }
 
   std::fprintf(stderr, "grpc_bidi_test: %d failure(s)\n", failures);

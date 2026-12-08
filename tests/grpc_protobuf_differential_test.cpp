@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <variant>
 #include <vector>
@@ -252,6 +253,58 @@ void test_wire_corner_cases(const ValidatedGrpcDescriptor& desc, std::size_t msg
 
     // Unused helper touch
     (void)make_inner("x", {});
+  }
+
+  // 6. ProtoJSON uint64 > INT64_MAX unquoted numbers, non-finite floats, and TypeMismatch safety
+  {
+    const char* json_u64 = R"({"u64_val":18446744073709551615})";
+    auto p1 = sp::json::parse(json_u64);
+    CHECK(std::holds_alternative<sp::json::Document>(p1));
+    auto d1 = message_from_json(desc, msg_idx, std::get<sp::json::Document>(p1).root());
+    CHECK(std::holds_alternative<GrpcMessage>(d1));
+    if (std::holds_alternative<GrpcMessage>(d1)) {
+      const auto& gm = std::get<GrpcMessage>(d1);
+      CHECK(std::get<std::uint64_t>(std::get<GrpcScalar>(gm.fields.at(4u))) == UINT64_MAX);
+    }
+
+    const char* json_bad_i64 = R"({"i64_val":18446744073709551615})";
+    auto p2 = sp::json::parse(json_bad_i64);
+    CHECK(std::holds_alternative<sp::json::Document>(p2));
+    auto d2 = message_from_json(desc, msg_idx, std::get<sp::json::Document>(p2).root());
+    CHECK(std::holds_alternative<CodecError>(d2) &&
+          std::get<CodecError>(d2).code == CodecErrorCode::InvalidJson);
+
+    const char* json_bad_i32 = R"({"i32_val":18446744073709551615})";
+    auto p3 = sp::json::parse(json_bad_i32);
+    CHECK(std::holds_alternative<sp::json::Document>(p3));
+    auto d3 = message_from_json(desc, msg_idx, std::get<sp::json::Document>(p3).root());
+    CHECK(std::holds_alternative<CodecError>(d3) &&
+          std::get<CodecError>(d3).code == CodecErrorCode::InvalidJson);
+
+    GrpcMessage nf;
+    nf.fields.emplace(1u, GrpcScalar{-std::numeric_limits<double>::infinity()});
+    nf.fields.emplace(2u, GrpcScalar{std::numeric_limits<float>::quiet_NaN()});
+    auto nf_json = message_to_json(desc, msg_idx, nf);
+    CHECK(std::holds_alternative<std::string>(nf_json));
+    if (std::holds_alternative<std::string>(nf_json)) {
+      auto parsed = sp::json::parse(std::get<std::string>(nf_json));
+      CHECK(std::holds_alternative<sp::json::Document>(parsed));
+      auto rt = message_from_json(desc, msg_idx, std::get<sp::json::Document>(parsed).root());
+      CHECK(std::holds_alternative<GrpcMessage>(rt));
+      if (std::holds_alternative<GrpcMessage>(rt)) {
+        const auto& rtm = std::get<GrpcMessage>(rt);
+        const double rd = std::get<double>(std::get<GrpcScalar>(rtm.fields.at(1u)));
+        const float rf = std::get<float>(std::get<GrpcScalar>(rtm.fields.at(2u)));
+        CHECK(std::isinf(rd) && rd < 0.0);
+        CHECK(std::isnan(rf));
+      }
+    }
+
+    GrpcMessage bad_variant;
+    bad_variant.fields.emplace(4u, GrpcScalar{std::int64_t{42}});
+    auto bad_res = message_to_json(desc, msg_idx, bad_variant);
+    CHECK(std::holds_alternative<CodecError>(bad_res) &&
+          std::get<CodecError>(bad_res).code == CodecErrorCode::TypeMismatch);
   }
 }
 
