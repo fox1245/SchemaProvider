@@ -71,7 +71,30 @@ void write_all(const Handle& handle, std::string_view bytes);
 std::string read_all(const Handle& handle, size_t limit);
 void seal_file(const Handle& handle);
 void sync(const Handle& handle);
-void check_capacity(const Handle& root, size_t max_records, uint64_t max_bytes, size_t additional_bytes);
+struct CapacityUsage {
+  size_t records = 0;
+  uint64_t bytes = 0;
+};
+class CapacityWatch {
+ public:
+  CapacityWatch() noexcept = default;
+  ~CapacityWatch();
+  CapacityWatch(const CapacityWatch&) = delete;
+  CapacityWatch& operator=(const CapacityWatch&) = delete;
+  CapacityWatch(CapacityWatch&&) = delete;
+  CapacityWatch& operator=(CapacityWatch&&) = delete;
+  bool ensure_armed(const Handle& root) noexcept;
+  bool is_armed() const noexcept;
+  bool drain_expect_empty() noexcept;
+  bool drain_expect_only_save(std::string_view temporary, std::string_view filename) noexcept;
+  void reset() noexcept;
+ private:
+#if defined(__linux__)
+  int fd_ = -1;
+  int wd_ = -1;
+#endif
+};
+CapacityUsage measure_capacity(const Handle& root, size_t max_records, uint64_t max_bytes);
 void publish(const Handle& root, const Handle& staged, const std::string& temporary, const std::string& name);
 void finish_publication(const Handle& root, const Handle& staged);
 void remove_staging(const Handle& root, const Handle& staged, const std::string& name) noexcept;
