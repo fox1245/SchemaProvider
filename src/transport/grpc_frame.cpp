@@ -52,10 +52,21 @@ bool GrpcFramer::fail(GrpcFrameError error) {
 }
 
 bool GrpcFramer::feed(std::string_view bytes, const Sink& sink) {
+  std::size_t unused_consumed = 0;
+  return feed_impl(bytes, sink, true, unused_consumed);
+}
+
+bool GrpcFramer::feed_partial(std::string_view bytes, const Sink& sink, std::size_t& consumed) {
+  return feed_impl(bytes, sink, false, consumed);
+}
+
+bool GrpcFramer::feed_impl(std::string_view bytes, const Sink& sink, bool stop_on_pause, std::size_t& consumed) {
+  consumed = 0;
   if (feeding_) return fail(GrpcFrameError::Misuse);
   if (stopped_) return false;
   if (!sink) return fail(GrpcFrameError::Misuse);
 
+  const std::size_t initial_size = bytes.size();
   feeding_ = true;
   struct Guard {
     bool& flag;
@@ -101,7 +112,8 @@ bool GrpcFramer::feed(std::string_view bytes, const Sink& sink) {
           throw;
         }
         if (!keep_going) {
-          stopped_ = true;
+          consumed = initial_size - bytes.size();
+          if (stop_on_pause) stopped_ = true;
           return false;
         }
         continue;
@@ -131,11 +143,13 @@ bool GrpcFramer::feed(std::string_view bytes, const Sink& sink) {
       payload_.clear();
       if (payload_.capacity() > 65536u) std::string().swap(payload_);
       if (!keep_going) {
-        stopped_ = true;
+        consumed = initial_size - bytes.size();
+        if (stop_on_pause) stopped_ = true;
         return false;
       }
     }
   }
+  consumed = initial_size - bytes.size();
   return true;
 }
 

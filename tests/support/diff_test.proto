@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package sp.diff;
+
+import "diff_legacy.proto";
+
+enum OpenColor {
+  OPEN_COLOR_UNSPECIFIED = 0;
+  OPEN_COLOR_RED = 1;
+  OPEN_COLOR_BLUE = 2;
+}
+
+message Inner {
+  string label = 1;
+  repeated int32 vals = 2;
+}
+
+message FullRecord {
+  double d_val = 1;
+  float f_val = 2;
+  int64 i64_val = 3;
+  uint64 u64_val = 4;
+  int32 i32_val = 5;
+  fixed64 fx64_val = 6;
+  fixed32 fx32_val = 7;
+  bool flag = 8;
+  string str_val = 9;
+  Inner nested = 10;
+  bytes raw = 11;
+  uint32 u32_val = 12;
+  OpenColor color = 13;
+  sfixed32 sf32_val = 14;
+  sfixed64 sf64_val = 15;
+  sint32 si32_val = 16;
+  sint64 si64_val = 17;
+  optional string opt_str = 18;
+  repeated int32 packed_ints = 19;
+  repeated int32 unpacked_ints = 20 [packed = false];
+  map<string, Inner> child_map = 21;
+  oneof choice {
+    string choice_text = 22;
+    Inner choice_msg = 23;
+  }
+  .diff.legacy.LegacyItem legacy = 24;
+}

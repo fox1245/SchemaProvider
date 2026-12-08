@@ -1,0 +1,17 @@
+syntax = "proto2";
+
+package diff.legacy;
+
+enum ClosedKind {
+  CLOSED_DEFAULT = 0;
+  CLOSED_ONE = 1;
+  CLOSED_TWO = 2;
+}
+
+message LegacyItem {
+  required string required_id = 1;
+  optional ClosedKind kind = 2;
+  optional int32 code = 3 [default = 0];
+  repeated uint32 unpacked_u32 = 4;
+  repeated uint32 packed_u32 = 5 [packed = true];
+}

@@ -51,6 +51,9 @@ class GrpcFramer {
 
   // True while open; false once stopped (sink returned false, finish(), or error).
   bool feed(std::string_view bytes, const Sink& sink);
+  // Like feed(), but when sink returns false, leaves the framer open at the frame boundary so
+  // callers (such as CURL_WRITEFUNC_PAUSE replay handlers) can resume from bytes.substr(consumed).
+  bool feed_partial(std::string_view bytes, const Sink& sink, std::size_t& consumed);
   // True when stopped cleanly with no pending header/payload bytes; false sets Truncated (or Misuse).
   bool finish();
 
@@ -60,6 +63,7 @@ class GrpcFramer {
   std::size_t total_bytes() const noexcept { return total_bytes_; }
 
  private:
+  bool feed_impl(std::string_view bytes, const Sink& sink, bool stop_on_pause, std::size_t& consumed);
   bool fail(GrpcFrameError error);
 
   GrpcWireMode mode_;

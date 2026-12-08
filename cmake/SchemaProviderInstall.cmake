@@ -1,6 +1,9 @@
 set(SP_INSTALL_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/SchemaProvider")
 
 set(SP_INSTALL_TARGETS sp_core sp_json sp_descriptor sp_codecs sp_wire sp_runtime)
+if(SP_BUILD_GRPC)
+  list(APPEND SP_INSTALL_TARGETS sp_grpc)
+endif()
 if(SP_TRANSPORT)
   list(APPEND SP_INSTALL_TARGETS sp_transport)
 endif()
@@ -45,6 +48,14 @@ install(FILES
   "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/cost.h"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/policy.h"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/SchemaProvider/runtime")
+if(SP_BUILD_GRPC)
+  install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/grpc/descriptor.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/grpc/status.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/grpc/value.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/grpc/client.h"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/SchemaProvider/grpc")
+endif()
 if(SP_BUILD_JS_HOST)
   install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/js_host.h"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/SchemaProvider/runtime")

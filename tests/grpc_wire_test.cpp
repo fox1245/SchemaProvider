@@ -304,11 +304,65 @@ void test_protobuf_tlv() {
     CHECK(sw.error() == pb::TlvError::LimitExceeded);
   }
 }
+
+void test_grpc_framer_feed_partial() {
+  std::string stream;
+  CHECK(encode_grpc_frame("", false, 64, stream));
+  CHECK(encode_grpc_frame("alpha", false, 64, stream));
+  CHECK(encode_grpc_frame("beta", true, 64, stream));
+
+  GrpcFramer framer(GrpcWireMode::NativeGrpc, {64, 4096});
+  std::vector<std::pair<bool, std::string>> got;
+  std::size_t pos = 0;
+
+  // Pause immediately on the 0-length frame (index 0)
+  std::size_t consumed = 0;
+  bool ok = framer.feed_partial(std::string_view(stream).substr(pos),
+                                [&](const GrpcFrame& f) {
+                                  got.emplace_back(f.compressed, std::string(f.payload));
+                                  return false;
+                                },
+                                consumed);
+  CHECK(!ok);
+  CHECK(!framer.stopped());
+  CHECK(consumed == 5);
+  pos += consumed;
+
+  // Pause on second frame ("alpha")
+  consumed = 0;
+  ok = framer.feed_partial(std::string_view(stream).substr(pos),
+                           [&](const GrpcFrame& f) {
+                             got.emplace_back(f.compressed, std::string(f.payload));
+                             return false;
+                           },
+                           consumed);
+  CHECK(!ok);
+  CHECK(!framer.stopped());
+  CHECK(consumed == 10);
+  pos += consumed;
+
+  // Drain remaining frame ("beta")
+  consumed = 0;
+  ok = framer.feed_partial(std::string_view(stream).substr(pos),
+                           [&](const GrpcFrame& f) {
+                             got.emplace_back(f.compressed, std::string(f.payload));
+                             return true;
+                           },
+                           consumed);
+  CHECK(ok);
+  CHECK(pos + consumed == stream.size());
+  CHECK(framer.finish());
+  CHECK(got.size() == 3);
+  CHECK(!got[0].first && got[0].second.empty());
+  CHECK(!got[1].first && got[1].second == "alpha");
+  CHECK(got[2].first && got[2].second == "beta");
+}
 }  // namespace
 
 int main() {
   test_grpc_framer_partition_invariance();
   test_grpc_framer_errors_and_misuse();
+  test_grpc_framer_feed_partial();
   test_protobuf_tlv();
   std::fprintf(stderr, "grpc_wire_test: %d failure(s)\n", failures);
   return failures == 0 ? 0 : 1;
