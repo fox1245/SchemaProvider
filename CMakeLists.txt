@@ -372,7 +372,7 @@ target_link_libraries(sp_codecs PUBLIC sp_core sp_json sp_descriptor)
 
 # Wire types, SSE framing and the I/O-thread marker: everything the runtime client needs from the
 # transport without libcurl.
-add_library(sp_wire src/transport/sse_framer.cpp src/transport/ws_frame.cpp src/transport/io_thread.cpp)
+add_library(sp_wire src/transport/sse_framer.cpp src/transport/ws_frame.cpp src/transport/grpc_frame.cpp src/transport/protobuf_tlv.cpp src/transport/io_thread.cpp)
 target_compile_options(sp_wire PRIVATE ${SP_WARNING_OPTIONS})
 # The libcurl backend and the public Client constructor that uses it.
 if(SP_TRANSPORT)
@@ -598,6 +598,9 @@ if(SP_BUILD_TESTS)
   add_executable(sp_ws_frame_tests tests/ws_frame_test.cpp)
   target_link_libraries(sp_ws_frame_tests PRIVATE sp_wire)
   target_compile_options(sp_ws_frame_tests PRIVATE ${SP_WARNING_OPTIONS})
+  add_executable(sp_grpc_wire_tests tests/grpc_wire_test.cpp)
+  target_link_libraries(sp_grpc_wire_tests PRIVATE sp_wire)
+  target_compile_options(sp_grpc_wire_tests PRIVATE ${SP_WARNING_OPTIONS})
   add_executable(sp_realtime_session_tests tests/realtime_session_test.cpp)
   target_link_libraries(sp_realtime_session_tests PRIVATE sp_transport sp_codecs sp_descriptor sp_json)
   add_executable(sp_realtime_tunables_tests tests/realtime_tunables_test.cpp)
@@ -767,6 +770,7 @@ if(SP_BUILD_TESTS)
     set_tests_properties(transport_properties PROPERTIES TIMEOUT 300 ENVIRONMENT "SP_NODE=${SP_NODE};SP_OPENSSL=${SP_OPENSSL}")
   add_test(NAME sse_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_sse_tests>)
   add_test(NAME ws_frame_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_ws_frame_tests>)
+  add_test(NAME grpc_wire_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_grpc_wire_tests>)
   add_test(NAME realtime_tunables COMMAND ${sp_test_runner} $<TARGET_FILE:sp_realtime_tunables_tests>)
   add_test(NAME realtime_session_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_realtime_session_tests>
            ${SP_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/support/ws_server.mjs)
