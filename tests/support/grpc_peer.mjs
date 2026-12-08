@@ -156,12 +156,147 @@ function buildGrpcWebTrailerFrame(trailersObj) {
   return encodeLpm(Buffer.from(lines.join(''), 'utf8'), false, 0x80);
 }
 
-const stats = { requests: 0, last_seen_headers: {} };
+const stats = { requests: 0, connections: 0, last_seen_headers: {} };
+
+function decodeAllLpmFrames(buf) {
+  const msgs = [];
+  let pos = 0;
+  while (pos + 5 <= buf.length) {
+    const flag = buf.readUInt8(pos);
+    const len = buf.readUInt32BE(pos + 1);
+    if (pos + 5 + len > buf.length) break;
+    let slice = buf.subarray(pos + 5, pos + 5 + len);
+    if (flag === 1) slice = zlib.gunzipSync(slice);
+    msgs.push(slice);
+    pos += 5 + len;
+  }
+  return { msgs, rest: buf.subarray(pos) };
+}
 
 function handleH2Stream(stream, headers) {
   stats.requests += 1;
   stats.last_seen_headers = { ...headers };
   const path = headers[':path'] || '';
+  const caseHeader = headers['x-case'] || path;
+  const reqEncoding = headers['grpc-encoding'] || 'identity';
+
+  // Full-duplex streaming & early-response cases must NOT wait for client END_STREAM.
+  if (caseHeader === 'refused_stream') {
+    stream.on('error', () => {});
+    stream.close(http2.constants.NGHTTP2_REFUSED_STREAM);
+    return;
+  }
+
+  if (caseHeader === 'bidi_early_error') {
+    stream.on('error', () => {});
+    stream.respond({
+      ':status': 200,
+      'content-type': 'application/grpc',
+      'grpc-status': '7',
+      'grpc-message': 'early%20denied',
+    }, { endStream: true });
+    return;
+  }
+
+  if (caseHeader === 'bidi_early_trailers') {
+    stream.on('error', () => {});
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+    stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0', 'x-early': '1' }));
+    stream.end(encodeLpm(encodeEchoMsg('early-reply', 42)));
+    return;
+  }
+
+  if (caseHeader === 'goaway_drain') {
+    stream.on('error', () => {});
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+    stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+    try {
+      stream.session.goaway(0, stream.id);
+    } catch {}
+    let buf = Buffer.alloc(0);
+    stream.on('data', (c) => {
+      buf = Buffer.concat([buf, c]);
+    });
+    stream.on('end', () => {
+      const { msgs } = decodeAllLpmFrames(buf);
+      const first = msgs.length > 0 ? decodeEchoText(encodeLpm(msgs[0], false)) : '';
+      stream.end(encodeLpm(encodeEchoMsg(`drain:${first}`, msgs.length)));
+    });
+    return;
+  }
+
+  if (caseHeader === 'client_stream' || caseHeader === 'client_stream_zero' || caseHeader === 'client_stream_two' ||
+      caseHeader === '/sp.interop.Echo/ClientStream') {
+    stream.on('error', () => {});
+    let pending = Buffer.alloc(0);
+    const items = [];
+    stream.on('data', (c) => {
+      pending = Buffer.concat([pending, c]);
+      const res = decodeAllLpmFrames(pending);
+      pending = res.rest;
+      for (const m of res.msgs) {
+        items.push(decodeEchoText(encodeLpm(m, false)));
+      }
+    });
+    stream.on('end', () => {
+      if (stream.destroyed || stream.closed) return;
+      const useGzip = headers['x-compress-reply'] === 'gzip';
+      const head = { ':status': 200, 'content-type': 'application/grpc' };
+      if (useGzip) head['grpc-encoding'] = 'gzip';
+      stream.respond(head, { waitForTrailers: true });
+      stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+      if (caseHeader === 'client_stream_zero') {
+        stream.end();
+        return;
+      }
+      if (caseHeader === 'client_stream_two') {
+        stream.write(encodeLpm(encodeEchoMsg('c1', 1)));
+        stream.end(encodeLpm(encodeEchoMsg('c2', 2)));
+        return;
+      }
+      const msg = encodeEchoMsg(items.join(','), items.length);
+      const payload = useGzip ? zlib.gzipSync(msg) : msg;
+      stream.end(encodeLpm(payload, useGzip));
+    });
+    return;
+  }
+
+  if (caseHeader === 'bidi_stream' || caseHeader === 'bidi_burst' || caseHeader === '/sp.interop.Echo/BidiStream') {
+    stream.on('error', () => {});
+    const useGzip = headers['x-compress-reply'] === 'gzip';
+    const head = { ':status': 200, 'content-type': 'application/grpc' };
+    if (useGzip) head['grpc-encoding'] = 'gzip';
+    stream.respond(head, { waitForTrailers: true });
+    stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0', 'x-bidi': 'done' }));
+    let pending = Buffer.alloc(0);
+    stream.on('data', (c) => {
+      if (stream.destroyed || stream.closed) return;
+      pending = Buffer.concat([pending, c]);
+      const res = decodeAllLpmFrames(pending);
+      pending = res.rest;
+      for (const m of res.msgs) {
+        const text = decodeEchoText(encodeLpm(m, false));
+        if (caseHeader === 'bidi_burst') {
+          const bigText = 'B'.repeat(4096);
+          for (let i = 0; i < 40; ++i) {
+            stream.write(encodeLpm(encodeEchoMsg(`${text}#${i}:${bigText}`, i)));
+          }
+          stream.end();
+          return;
+        }
+        const reply = encodeEchoMsg(`pong:${text}`, m.length);
+        const outPayload = useGzip ? zlib.gzipSync(reply) : reply;
+        stream.write(encodeLpm(outPayload, useGzip));
+      }
+    });
+    stream.on('end', () => {
+      if (!stream.destroyed && !stream.closed && caseHeader !== 'bidi_burst') {
+        stream.end();
+      }
+    });
+    return;
+  }
+
   const chunks = [];
   stream.on('data', (chunk) => chunks.push(chunk));
   stream.on('error', () => {});
@@ -169,8 +304,6 @@ function handleH2Stream(stream, headers) {
     if (stream.destroyed || stream.closed) return;
     const body = Buffer.concat(chunks);
     const reqText = decodeEchoText(body);
-    const caseHeader = headers['x-case'] || path;
-    const reqEncoding = headers['grpc-encoding'] || 'identity';
 
     if (caseHeader === 'ok_unary' || caseHeader === '/sp.interop.Echo/Unary') {
       const respMsg = encodeEchoMsg(`echo:${reqText}`, reqEncoding === 'gzip' ? 7 : 1);
@@ -381,11 +514,13 @@ function handleH2Stream(stream, headers) {
 }
 
 const h2c = http2.createServer();
+h2c.on('session', () => { stats.connections += 1; });
 h2c.on('stream', handleH2Stream);
 h2c.on('sessionError', () => {});
 
 const creds = makeCert();
 const h2s = http2.createSecureServer({ key: creds.key, cert: creds.cert, allowHTTP1: false });
+h2s.on('session', () => { stats.connections += 1; });
 h2s.on('stream', handleH2Stream);
 h2s.on('sessionError', () => {});
 

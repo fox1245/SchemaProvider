@@ -1,11 +1,16 @@
 // Real gRPC C++ server loopback interop test (Stage 2a: Unary & ServerStream).
 #include "grpc/client.h"
 #include "interop.grpc.pb.h"
+#include "sp/build_config.h"
 
 #include <grpcpp/grpcpp.h>
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -54,7 +59,41 @@ class EchoServiceImpl final : public sp::interop::Echo::Service {
     }
     return grpc::Status::OK;
   }
+
+  grpc::Status ClientStream(grpc::ServerContext*,
+                            grpc::ServerReader<sp::interop::EchoRequest>* reader,
+                            sp::interop::EchoReply* resp) override {
+    sp::interop::EchoRequest req;
+    std::string joined;
+    int sum = 0;
+    while (reader->Read(&req)) {
+      if (!joined.empty()) joined += ",";
+      joined += req.message();
+      sum += req.count();
+    }
+    resp->set_message(joined);
+    resp->set_count(sum);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status BidiStream(
+      grpc::ServerContext*,
+      grpc::ServerReaderWriter<sp::interop::EchoReply, sp::interop::EchoRequest>* stream) override {
+    sp::interop::EchoRequest req;
+    while (stream->Read(&req)) {
+      sp::interop::EchoReply reply;
+      reply.set_message("echo:" + req.message());
+      reply.set_count(req.count() * 2);
+      if (!stream->Write(reply)) break;
+    }
+    return grpc::Status::OK;
+  }
 };
+
+std::string read_file_bytes(const std::filesystem::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
 
 GrpcMessage make_req(std::string text, std::int32_t count) {
   GrpcMessage m;
@@ -62,6 +101,63 @@ GrpcMessage make_req(std::string text, std::int32_t count) {
   m.fields.emplace(2u, GrpcScalar{count});
   return m;
 }
+
+#if SP_BUILD_GRPC_NGHTTP2
+void verify_duplex_interop(const ValidatedGrpcDescriptor& desc,
+                           const std::string& base_url,
+                           const std::string& ca_file) {
+  ClientOptions opts;
+  opts.base_url = base_url;
+  opts.ca_file = ca_file;
+  auto client = make_client(desc, opts);
+
+  // ClientStream
+  {
+    auto cs = client->open_client_stream("/sp.interop.Echo/ClientStream", nullptr);
+    CHECK(cs.valid());
+    CHECK(cs.send(make_req("x", 10)));
+    CHECK(cs.send(make_req("y", 20)));
+    CHECK(cs.half_close());
+    auto out = cs.join();
+    CHECK(std::holds_alternative<GrpcUnaryCompletion>(out));
+    if (const auto* ok = std::get_if<GrpcUnaryCompletion>(&out)) {
+      CHECK(std::get<std::string>(std::get<GrpcScalar>(ok->message.fields.at(1u))) == "x,y");
+      CHECK(std::get<std::int32_t>(std::get<GrpcScalar>(ok->message.fields.at(2u))) == 30);
+    }
+  }
+
+  // BidiStream ping-pong
+  {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::string> got;
+    BidiStreamCallbacks bcb;
+    bcb.on_message = [&](const GrpcMessage& m) {
+      std::lock_guard lk(mu);
+      got.push_back(std::get<std::string>(std::get<GrpcScalar>(m.fields.at(1u))));
+      cv.notify_all();
+      return true;
+    };
+    auto bs = client->open_bidi_stream("/sp.interop.Echo/BidiStream", std::move(bcb));
+    CHECK(bs.valid());
+    CHECK(bs.send(make_req("one", 1)));
+    {
+      std::unique_lock lk(mu);
+      cv.wait_for(lk, 5s, [&] { return got.size() >= 1; });
+    }
+    CHECK(got.size() == 1 && got[0] == "echo:one");
+    CHECK(bs.send(make_req("two", 2)));
+    {
+      std::unique_lock lk(mu);
+      cv.wait_for(lk, 5s, [&] { return got.size() >= 2; });
+    }
+    CHECK(bs.half_close());
+    auto out = bs.join();
+    CHECK(std::holds_alternative<GrpcStreamCompletion>(out));
+    CHECK(got == (std::vector<std::string>{"echo:one", "echo:two"}));
+  }
+}
+#endif
 
 }  // namespace
 
@@ -151,6 +247,36 @@ int main(int argc, char** argv) {
   }
 
   client.reset();
+#if SP_BUILD_GRPC_NGHTTP2
+  verify_duplex_interop(desc, opts.base_url, {});
+
+  // Ephemeral TLS server with SAN IP:127.0.0.1 for HTTPS ALPN h2 interop
+  const char* openssl_env = std::getenv("SP_OPENSSL");
+  const std::string openssl_bin = (openssl_env && openssl_env[0]) ? openssl_env : "openssl";
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "sp-grpc-cpp-interop-tls";
+  std::filesystem::create_directories(tmp_dir);
+  const auto key_path = tmp_dir / "key.pem";
+  const auto cert_path = tmp_dir / "cert.pem";
+  const std::string cmd = openssl_bin +
+                          " req -x509 -newkey rsa:2048 -keyout \"" + key_path.string() +
+                          "\" -out \"" + cert_path.string() +
+                          "\" -days 2 -nodes -subj /CN=127.0.0.1 -addext \"subjectAltName=IP:127.0.0.1,DNS:localhost\" >/dev/null 2>&1";
+  if (std::system(cmd.c_str()) == 0) {
+    grpc::SslServerCredentialsOptions ssl_opts;
+    ssl_opts.pem_key_cert_pairs.push_back({read_file_bytes(key_path), read_file_bytes(cert_path)});
+    grpc::ServerBuilder tls_builder;
+    int tls_port = 0;
+    tls_builder.AddListeningPort("127.0.0.1:0", grpc::SslServerCredentials(ssl_opts), &tls_port);
+    tls_builder.RegisterService(&service);
+    auto tls_server = tls_builder.BuildAndStart();
+    if (tls_server && tls_port > 0) {
+      verify_duplex_interop(desc, "https://127.0.0.1:" + std::to_string(tls_port), cert_path.string());
+      tls_server->Shutdown();
+    }
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+#endif
   server->Shutdown();
   std::fprintf(stderr, "grpc_cpp_interop_test: %d failure(s)\n", failures);
   return failures == 0 ? 0 : 1;
