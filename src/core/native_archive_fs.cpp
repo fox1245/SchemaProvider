@@ -464,7 +464,7 @@ bool CapacityWatch::ensure_armed(const Handle& root) noexcept {
 bool CapacityWatch::drain_expect_empty() noexcept {
 #if defined(__linux__)
   if (!is_armed()) return false;
-  alignas(struct inotify_event) unsigned char buffer[4096]{};
+  alignas(struct inotify_event) char buffer[4096]{};
   bool empty = true;
   while (true) {
     const auto n = ::read(fd_, buffer, sizeof(buffer));
@@ -483,7 +483,7 @@ bool CapacityWatch::drain_expect_empty() noexcept {
     const auto total = static_cast<size_t>(n);
     while (offset + sizeof(struct inotify_event) <= total) {
       struct inotify_event ev{};
-      std::memcpy(&ev, buffer + offset, sizeof(ev));
+      std::memcpy(&ev, &buffer[offset], sizeof(ev));
       if ((ev.mask & (IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF)) != 0) {
         reset();
         return false;
@@ -502,7 +502,7 @@ bool CapacityWatch::drain_expect_empty() noexcept {
 bool CapacityWatch::drain_expect_only_save(std::string_view temporary, std::string_view filename) noexcept {
 #if defined(__linux__)
   if (!is_armed()) return false;
-  alignas(struct inotify_event) unsigned char buffer[4096]{};
+  alignas(struct inotify_event) char buffer[4096]{};
   constexpr uint32_t kTeardown = IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF;
   constexpr uint32_t kTempAllowed = IN_CREATE | IN_MODIFY | IN_ATTRIB | IN_MOVED_FROM | IN_CLOSE_WRITE;
   constexpr uint32_t kFinalAllowed = IN_MOVED_TO | IN_CLOSE_WRITE;
@@ -524,7 +524,7 @@ bool CapacityWatch::drain_expect_only_save(std::string_view temporary, std::stri
     const auto total = static_cast<size_t>(n);
     while (offset + sizeof(struct inotify_event) <= total) {
       struct inotify_event ev{};
-      std::memcpy(&ev, buffer + offset, sizeof(ev));
+      std::memcpy(&ev, &buffer[offset], sizeof(ev));
       if (ev.len > total - offset - sizeof(ev)) {
         reset();
         return false;
@@ -536,7 +536,8 @@ bool CapacityWatch::drain_expect_only_save(std::string_view temporary, std::stri
       if ((ev.mask & (IN_Q_OVERFLOW | IN_ISDIR)) != 0 || ev.wd != wd_ || ev.len == 0) {
         clean = false;
       } else {
-        const char* raw_name = reinterpret_cast<const char*>(buffer + offset + sizeof(ev));
+        const size_t name_offset = offset + sizeof(ev);
+        const char* raw_name = &buffer[name_offset];
         const size_t name_len = ::strnlen(raw_name, ev.len);
         const std::string_view name(raw_name, name_len);
         if (name == temporary) {
