@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_set>
 
 namespace sp::descriptor {
@@ -303,7 +304,7 @@ class PolicyLoader {
         fail("", "configured policy depth limit");
       auto families=root.get("families"); if(!families.is_array() || families.size()!=5)fail("/families","all five typed families");
       for(auto v:families.elements()) {
-        closed(v,{"family","bindings","stop_reasons","defaults","required_output_cap","temperature_range","top_p_range","thinking_minimum","thinking_top_p_minimum","reasoning_efforts","reasoning_summaries","thinking_levels","service_tiers","header_versions","header_version","server_tools","openrouter_origins","media","openrouter_media"},"/families",{"temperature_forbidden_model_prefixes","temperature_forbidden_generations","max_completion_tokens_origins","unreplayable_parts","extensions","openrouter_plugins","openrouter_server_tools","betas","response_blocks","input_blocks","controls","standard_service_tiers","cache","auth","output_cap_maximum","thinking_budget_below_cap","thinking_budget_excludes_level","thinking_budget_excludes_temperature","routes","limits"});
+        closed(v,{"family","bindings","stop_reasons","defaults","required_output_cap","temperature_range","top_p_range","thinking_minimum","thinking_top_p_minimum","reasoning_efforts","reasoning_summaries","thinking_levels","service_tiers","header_versions","header_version","server_tools","openrouter_origins","media","openrouter_media"},"/families",{"routed_origins","temperature_forbidden_model_prefixes","temperature_forbidden_generations","max_completion_tokens_origins","unreplayable_parts","extensions","openrouter_plugins","openrouter_server_tools","betas","response_blocks","input_blocks","controls","standard_service_tiers","cache","auth","output_cap_maximum","thinking_budget_below_cap","thinking_budget_excludes_level","thinking_budget_excludes_temperature","routes","limits"});
         FamilyPolicy f; f.family=text(v.get("family"),"/families");
         if(f.family!="openai.chat" && f.family!="anthropic.messages" && f.family!="openai.responses" && f.family!="google.generate" && f.family!="google.interactions")fail("/families","typed family");
         if(policy->family(f.family))fail("/families","unique families");
@@ -327,6 +328,17 @@ class PolicyLoader {
           if (!valid_origin(route) || route.ends_with('/'))
             fail("/openrouter_origins", "canonical admitted origin without path");
           canonical_spelling(route, "/openrouter_origins");
+        }
+        // Optional: generic routed-gateway origins whose served model substitution resolves via ServedRelation::Routed
+        // without pulling in OpenRouter wire extensions, framing quirks, or route-ceiling pricing.
+        if (auto routed = v.get("routed_origins"); routed.valid()) {
+          const auto listed = strings(routed, "/routed_origins");
+          for (const auto& origin : listed) {
+            if (!valid_origin(origin) || origin.ends_with('/'))
+              fail("/routed_origins", "canonical admitted origin without path");
+            canonical_spelling(origin, "/routed_origins");
+          }
+          if (!listed.empty()) policy->routed_origins_.emplace_back(f.family, listed);
         }
         // Optional: origins whose API rejects max_tokens, so the output cap defaults to max_completion_tokens there.
         if (auto origins = v.get("max_completion_tokens_origins"); origins.valid()) {
@@ -1288,19 +1300,64 @@ class PolicyLoader {
         }
       }
     }
+    policy.catalogue_ = std::move(catalogue);
+    update_content_digest(policy);
+  }
+  static void update_content_digest(DescriptorPolicy& policy) {
     crypto::Sha256 hash;
     hash.update("sp.descriptor-policy.content.v2\n");
     hash.update(policy.pair_digest_);
-    hash.update(catalogue->digest());
+    hash.update(policy.catalogue_->digest());
     // What the policy takes from the embedded policy, so a pin covers it too. A policy that takes nothing keeps the
     // digest it had before.
     if (!policy.borrowed_.empty()) {
       hash.update("sp.descriptor-policy.borrowed.v1\n");
       hash.update(policy.borrowed_);
     }
+    if (!policy.auth_overlays_.empty()) {
+      hash.update("sp.descriptor-policy.auth-overlay.v1\n");
+      auto put = [&](std::string_view value) {
+        const auto size = std::to_string(value.size());
+        hash.update(size);
+        hash.update(":");
+        hash.update(value);
+      };
+      put(std::to_string(policy.auth_overlays_.size()));
+      for (const auto& rule : policy.auth_overlays_) {
+        put(rule.family);
+        put(rule.origin);
+        put(rule.scheme);
+      }
+    }
     const auto digest = hash.finish();
     policy.content_digest_.assign(reinterpret_cast<const char*>(digest.data()), digest.size());
-    policy.catalogue_ = std::move(catalogue);
+  }
+  static void apply_origin_auth(DescriptorPolicy& policy, const std::vector<OriginAuthRule>& rules) {
+    if (rules.size() > 64) fail("/auth", "array of at most 64 origin credential overrides");
+    for (const auto& rule : rules) {
+      if (!policy.family(rule.family)) fail("/auth/family", "declared family");
+      if (!credential_scheme(rule.scheme)) fail("/auth/scheme", credential_scheme_names());
+      if (rule.origin.empty() || !valid_origin(rule.origin) || rule.origin.ends_with('/'))
+        fail("/auth/origins", "canonical origins without path");
+      canonical_spelling(rule.origin, "/auth/origins");
+      auto auth_it = std::find_if(policy.auth_.begin(), policy.auth_.end(),
+                                  [&](const auto& entry) { return entry.first == rule.family; });
+      if (auth_it == policy.auth_.end() || auth_it->second.empty() || !auth_it->second.back().origins.empty())
+        fail("/auth", "a last fact for every origin");
+      auto& facts = auth_it->second;
+      for (const auto& earlier : facts)
+        if (contains(earlier.origins, rule.origin)) fail("/auth/origins", "each origin in one fact");
+      if (facts.size() >= 16) fail("/auth", "array of 1 to 16 credential facts");
+      facts.insert(std::prev(facts.end()), DescriptorPolicy::AuthFact{{rule.origin}, rule.scheme});
+      policy.auth_overlays_.push_back(rule);
+    }
+    if (!rules.empty()) {
+      std::sort(policy.auth_overlays_.begin(), policy.auth_overlays_.end(),
+                [](const OriginAuthRule& a, const OriginAuthRule& b) {
+                  return std::tie(a.family, a.origin, a.scheme) < std::tie(b.family, b.origin, b.scheme);
+                });
+      update_content_digest(policy);
+    }
   }
   // A family's `auth` facts: the scheme a chat call sends the key with at the listed origins, the first match winning,
   // and a last fact without origins for every other origin. Origins follow the rules of the cache facts.
@@ -1538,6 +1595,23 @@ PolicyResult DescriptorPolicy::with_catalogue(CatalogueSnapshot catalogue) const
     return PolicySnapshot(std::move(copy));
   } catch (ConfigError& error) { return std::move(error); }
 }
+PolicyResult DescriptorPolicy::with_origin_auth(std::string_view family, std::string_view origin, std::string_view scheme) const {
+  return with_origin_auth(std::vector<OriginAuthRule>{{std::string(family), std::string(origin), std::string(scheme)}});
+}
+PolicyResult DescriptorPolicy::with_origin_auth(const std::vector<OriginAuthRule>& rules) const {
+  try {
+    auto copy = std::shared_ptr<DescriptorPolicy>(new DescriptorPolicy(*this));
+    PolicyLoader::apply_origin_auth(*copy, rules);
+    return PolicySnapshot(std::move(copy));
+  } catch (ConfigError& error) { return std::move(error); }
+}
+bool DescriptorPolicy::routed_origin(std::string_view family_name, std::string_view origin) const noexcept {
+  const auto* family = this->family(family_name);
+  if (family && contains(family->openrouter_origins, origin)) return true;
+  for (const auto& [name, origins] : routed_origins_)
+    if (name == family_name && contains(origins, origin)) return true;
+  return false;
+}
 namespace {
 std::string lower_hex(std::string_view bytes) {
   static constexpr char hex[] = "0123456789abcdef";
@@ -1681,12 +1755,13 @@ ModelMatch model_match(const ValidatedDescriptor& d, std::string_view model) noe
 }
 const MediaPolicy& media_policy(const ValidatedDescriptor& d) noexcept {
   const auto& family = d.family_policy();
-  return family.openrouter_media && routed_gateway(d) ? *family.openrouter_media : family.media;
+  return family.openrouter_media && openrouter_gateway(d) ? *family.openrouter_media : family.media;
 }
 std::optional<CacheCapabilities> cache_capabilities(const ValidatedDescriptor& d, std::string_view model) noexcept {
   return d.policy()->cache_capabilities(d.family(), d.base_url(), model);
 }
-bool routed_gateway(const ValidatedDescriptor& d) noexcept { return contains(d.family_policy().openrouter_origins, d.base_url()); }
+bool routed_gateway(const ValidatedDescriptor& d) noexcept { return d.policy()->routed_origin(d.family(), d.base_url()); }
+bool openrouter_gateway(const ValidatedDescriptor& d) noexcept { return contains(d.family_policy().openrouter_origins, d.base_url()); }
 bool DescriptorPolicy::temperature_forbidden_by_generation(std::string_view, std::string_view) const noexcept { return false; }
 std::optional<bool> DescriptorPolicy::temperature_admitted(std::string_view family, std::string_view origin, std::string_view model) const noexcept {
   if (!catalogue_) return std::nullopt;

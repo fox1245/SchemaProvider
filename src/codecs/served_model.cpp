@@ -52,12 +52,12 @@ void observe(const descriptor::ValidatedDescriptor& descriptor, Accumulator& acc
 }
 
 std::string_view upstream_key(const descriptor::ValidatedDescriptor& descriptor) noexcept {
-  return descriptor::routed_gateway(descriptor) ? "provider" : std::string_view{};
+  return descriptor::openrouter_gateway(descriptor) ? "provider" : std::string_view{};
 }
 
 UpstreamSeen observe_upstream(const descriptor::ValidatedDescriptor& descriptor, json::Value object, std::string& held,
                               Accumulator& accumulator) {
-  if (!descriptor::routed_gateway(descriptor)) return UpstreamSeen::Fine;
+  if (!descriptor::openrouter_gateway(descriptor)) return UpstreamSeen::Fine;
   const auto member = object.get("provider");
   if (!member.valid() || member.is_null()) return UpstreamSeen::Fine;
   if (!member.is_string() || !usable(member.as_string())) return UpstreamSeen::Unusable;

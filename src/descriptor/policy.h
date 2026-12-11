@@ -273,6 +273,11 @@ struct FamilyPolicy {
   // Cache mark facts, most specific first (CacheFact). Empty when the policy states none.
   std::vector<CacheFact> cache;
 };
+struct OriginAuthRule {
+  std::string family;
+  std::string origin;
+  std::string scheme;
+};
 class DescriptorPolicy;
 using PolicySnapshot = std::shared_ptr<const DescriptorPolicy>;
 using PolicyResult = std::variant<PolicySnapshot, ConfigError>;
@@ -357,6 +362,15 @@ class DescriptorPolicy final {
   // the facts for a family has the embedded policy's. Empty for a family the policy does not have. A descriptor's
   // `connection.auth` wins over it (descriptor::auth_scheme). `origin` is compared byte for byte: pass its canonical spelling (descriptor::canonical_origin), as a descriptor's base_url() is.
   std::string_view auth_scheme(std::string_view family, std::string_view origin) const noexcept;
+  // This policy with additional origin-scoped credential scheme overrides layered over its current `auth` facts
+  // (before the catch-all fallback rule for the family). Each scheme must belong to `credential_scheme_names()`, each
+  // origin must be canonical without a path and not already scoped in that family, and per-family rule count stays
+  // bounded by the policy limit (16). The replay identity stays; the content digest changes deterministically.
+  PolicyResult with_origin_auth(std::string_view family, std::string_view origin, std::string_view scheme) const;
+  PolicyResult with_origin_auth(const std::vector<OriginAuthRule>& rules) const;
+  // Whether `origin` is admitted as a routed gateway for `family` (declared in either `openrouter_origins` or
+  // `routed_origins`). `origin` is compared byte for byte (canonical spelling).
+  bool routed_origin(std::string_view family, std::string_view origin) const noexcept;
   // A provider limit of `family`'s encoder in force, by name: `document_title_chars`, `mcp_servers` and
   // `container_skills` for Messages; `transcription_vocabulary`, `audio_sample_rate` and `audio_bit_rate` for
   // Generate; `transcription_vocabulary` for Interactions. The policy's own value, or the embedded policy's for a limit
@@ -454,6 +468,10 @@ class DescriptorPolicy final {
   std::vector<std::pair<Listing, std::vector<std::pair<std::string, std::string>>>> listing_tier_variants_;
   // The items fact of the endpoint fact at the same index of endpoints_ (batch_items).
   std::vector<std::optional<BatchItemsFact>> batch_items_;
+  // Generic routed-gateway origins (`routed_origins`) admitted for ServedRelation::Routed model substitution.
+  std::vector<std::pair<std::string, std::vector<std::string>>> routed_origins_;
+  // Sorted host-supplied `with_origin_auth` overrides folded into `content_digest_`.
+  std::vector<OriginAuthRule> auth_overlays_;
   static std::optional<reason::Reason> check(const FamilyPolicy&, const ValidationFacts&, const EffectiveChoices&,
                                              std::optional<std::uint64_t> limit, bool require_cap);
   friend std::optional<reason::Reason> choices_refusal(const ValidatedDescriptor&, std::string_view, const EffectiveChoices&);
@@ -516,11 +534,14 @@ std::string_view auth_scheme(const ValidatedDescriptor&) noexcept;
 // Whether `count` is above the limit `name` the descriptor's policy states for its family (DescriptorPolicy::limit).
 // False when the policy has no such limit.
 bool over_limit(const ValidatedDescriptor&, std::string_view name, std::uint64_t count) noexcept;
-// True when this descriptor targets an origin its family policy declares as a routing gateway
-// (openrouter_origins). Such a gateway may serve a different concrete model than the one requested.
+// True when this descriptor targets an origin admitted as a routed gateway (declared in either
+// `openrouter_origins` or `routed_origins`). Such a gateway may serve a different concrete model than requested.
 bool routed_gateway(const ValidatedDescriptor&) noexcept;
+// True when this descriptor targets an origin its family policy declares as an OpenRouter gateway
+// (`openrouter_origins`), enabling OpenRouter wire extensions, framing quirks, and route-ceiling pricing.
+bool openrouter_gateway(const ValidatedDescriptor&) noexcept;
 // True when the family can carry OpenRouter routing at all: it declares at least one routing origin
-// (`openrouter_origins`). routed_gateway says whether this descriptor's origin is one.
+// (`openrouter_origins`). openrouter_gateway says whether this descriptor's origin is one.
 bool family_admits_routing(const FamilyPolicy&) noexcept;
 // The catalogue unit a server tool's per-use fee is listed under: `tool:` and the tool's type.
 inline constexpr std::string_view tool_fee_prefix = "tool:";

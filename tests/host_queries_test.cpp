@@ -22,6 +22,7 @@
 #include "runtime/cost.h"
 #include "runtime/request_facts.h"
 #include "sp/config_defaults.h"
+#include "support/policy_edit.h"
 #include <algorithm>
 #include <iostream>
 #include <set>
@@ -1139,6 +1140,50 @@ void worst_case_route_ceiling() {
   auto direct = client_of(descriptor_of("openai.chat"));
   wc = bound(direct, chat_request("vendor/zz-flat", 100), 1000);
   CHECK(!wc.total && has(wc, pricing::UnboundedBy::RouteCeiling, "vendor/zz-flat"));
+  // A non-OpenRouter routed gateway (declared in routed_origins only) does not require OpenRouter route ceilings.
+  auto custom_gw_text = policy_edit::edited(
+      policy_text(), "openai.chat", "routed_origins", R"(["https://gateway.example"])");
+  {
+    auto parsed_gw = json::parse(custom_gw_text);
+    const auto root_gw = std::get<json::Document>(parsed_gw).root();
+    std::string eps = "[";
+    for (auto ep : root_gw.get("endpoints").elements()) {
+      if (eps.size() > 1) eps += ',';
+      if (ep.get("endpoint").as_string() == "embeddings" && ep.get("shape").as_string() == "openai") {
+        eps += R"({"billing":{"embed":"model"},"charge_on_accept":true,"endpoint":"embeddings","options":{"properties":{"user":{"max_length":256,"type":"string"}},"type":"object"},"origins":["https://api.openai.com","https://gateway.example"],"paths":{"embed":"/v1/embeddings"},"shape":"openai"})";
+      } else {
+        eps += ep.dump();
+      }
+    }
+    eps += ']';
+    custom_gw_text = policy_edit::edited(custom_gw_text, {}, "endpoints", eps);
+  }
+  const auto custom_gw_policy = load(custom_gw_text);
+  descriptor::presets::PresetOptions gw_options;
+  gw_options.id = "custom-gw";
+  gw_options.base_url = "https://gateway.example";
+  gw_options.policy = custom_gw_policy;
+  const auto custom_gw_loaded = descriptor::presets::try_openai_chat(gw_options);
+  CHECK(std::holds_alternative<descriptor::ValidatedDescriptor>(custom_gw_loaded));
+  const auto& custom_gw_d = std::get<descriptor::ValidatedDescriptor>(custom_gw_loaded);
+  CHECK(descriptor::routed_gateway(custom_gw_d) && !descriptor::openrouter_gateway(custom_gw_d));
+  auto custom_gw = client_of(custom_gw_d);
+  const auto gw_cat = catalogue_of(
+      R"({"version":1,"models":[)"
+      R"({"id":"vendor/zz-gw","input_limit":10000,"origins":["https://gateway.example"],"pricing":{"input":"0.000001","output":"0.000002"}},)"
+      R"({"id":"vendor/zz-gw-embed","input_limit":1000,"origins":["https://gateway.example"],"pricing":{"input":"0.000001"}}]})");
+  runtime::WorstCaseOptions gw_wc_opts;
+  gw_wc_opts.measured_input_tokens = 1000;
+  const auto gw_wc = runtime::worst_case_cost(prepared_ok(custom_gw, chat_request("vendor/zz-gw", 100)), *gw_cat, gw_wc_opts);
+  CHECK(gw_wc.total && gw_wc.total->nano_usd == 1000u * 1000u + 100u * 2000u && !gw_wc.route_ceiling &&
+        !has(gw_wc, pricing::UnboundedBy::RouteCeiling));
+  const auto gw_embed_call = custom_gw.prepare(embeddings::Request{"vendor/zz-gw-embed", {{"hello"}}});
+  const auto& gw_embed = gw_embed_call.prepared();
+  CHECK(!gw_embed.error() && !gw_embed.endpoint_facts().routed_gateway);
+  runtime::EndpointCostOptions gw_ep_opts;
+  gw_ep_opts.measured_input_tokens = 10;
+  const auto gw_eb = runtime::endpoint_worst_case_cost(gw_embed, *gw_cat, gw_ep_opts);
+  CHECK(gw_eb.total && !gw_eb.route_ceiling && gw_eb.unbounded.empty());
   // A listed per-request ceiling is pinned like the token ceilings and charged once. 0.0003 USD is 300000 nano-USD.
   auto fee = bound(gateway, chat_request("vendor/zz-requested", 100), 1000);
   CHECK(nano(fee) == 1000u * 2000u + 100u * 2000u + 300'000u);
@@ -1567,7 +1612,7 @@ void reports(const runtime::PreparedEndpoint<Outcome>& call, std::string_view en
   const auto& facts = prepared.endpoint_facts();
   const auto* d = prepared.descriptor();
   if (facts.endpoint != endpoint || facts.operation != operation || facts.billing != billing || facts.model != model ||
-      facts.family != d->family() || facts.origin != d->base_url() || facts.routed_gateway != descriptor::routed_gateway(*d) ||
+      facts.family != d->family() || facts.origin != d->base_url() || facts.routed_gateway != descriptor::openrouter_gateway(*d) ||
       facts.carried_tier != (billing == Billing::Carried ? "batch" : "") || facts.quantities.empty() == (billing == Billing::Model) ||
       (billing != Billing::Carried && (!facts.carried.empty() || !facts.input_file.empty())))
     throw std::runtime_error(label + " reports " + facts.endpoint + "/" + facts.operation + " " + std::string(to_string(facts.billing)) +

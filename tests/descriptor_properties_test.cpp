@@ -679,6 +679,7 @@ void replay_identity_covers_wire_facts_only() {
         with_member(root, "revision", std::to_string(root.get("revision").as_uint() + 1)),
         with_family_member("openai.chat", "temperature_range", "[0,1.5]"),
         with_family_member("openai.chat", "openrouter_origins", origins),
+        with_family_member("openai.chat", "routed_origins", R"(["https://gateway.example.test"])"),
         with_family_member("anthropic.messages", "defaults", anthropic_defaults),
         with_family_member("anthropic.messages", "header_versions", R"(["2023-06-01","2026-01-01"])"),
     };
@@ -687,6 +688,11 @@ void replay_identity_covers_wire_facts_only() {
         if (!policy) continue;
         CHECK(policy->identity() == builtin->identity());
         CHECK(policy->content_digest() != builtin->content_digest());
+    }
+    for (const auto* bad : {R"(["https://GATEWAY.example.test"])", R"(["https://gateway.example.test:443"])", R"(["https://gateway.example.test/v1"])"}) {
+        const auto rejected = load_policy(with_family_member("openai.chat", "routed_origins", bad), sp::config_defaults::codec_defaults_json);
+        const auto* error = std::get_if<ConfigError>(&rejected);
+        CHECK(error && error->pointer == "/routed_origins");
     }
     {
         auto catalogue = load_catalogue(R"({"version":1,"models":[{"id":"policy-test-added-model","output_limit":4096}]})");

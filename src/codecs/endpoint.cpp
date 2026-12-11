@@ -119,7 +119,7 @@ EndpointFacts call_facts(const descriptor::ValidatedDescriptor& descriptor, std:
   facts.family = std::string(descriptor.family());
   facts.origin = std::string(descriptor.base_url());
   facts.model = std::string(model);
-  facts.routed_gateway = descriptor::routed_gateway(descriptor);
+  facts.routed_gateway = descriptor::openrouter_gateway(descriptor);
   return facts;
 }
 std::vector<std::pair<std::string, std::string>> dimensions(

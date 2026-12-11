@@ -1785,6 +1785,39 @@ void typed_tool_choice() {
   auto changed = chat::encode(descriptor_value(), next, false);
   CHECK(std::holds_alternative<Error>(changed) && std::get<Error>(changed).kind == ErrorKind::ReplayIneligible);
 }
+void routed_origins_reject_openrouter_extensions() {
+  const auto policy_json = policy_edit::edited(config_defaults::descriptor_policy_json, "openai.chat", "routed_origins", R"(["https://gateway.example"])");
+  auto loaded_policy = descriptor::load_policy(policy_json, config_defaults::codec_defaults_json);
+  CHECK(std::holds_alternative<descriptor::PolicySnapshot>(loaded_policy));
+  const auto& policy = std::get<descriptor::PolicySnapshot>(loaded_policy);
+  auto loaded = descriptor::load(R"({"descriptor_version":1,"revision":1,"id":"generic-routed-chat","family":"openai.chat","connection":{"base_url":"https://gateway.example","paths":{"buffered":"/v1/chat/completions","streaming":"/v1/chat/completions"}}})", policy);
+  CHECK(std::holds_alternative<descriptor::ValidatedDescriptor>(loaded));
+  const auto& gw = std::get<descriptor::ValidatedDescriptor>(loaded);
+  CHECK(descriptor::routed_gateway(gw) && !descriptor::openrouter_gateway(gw));
+
+  chat::Request routed_req; routed_req.model = "fixture-model"; routed_req.messages.push_back({Role::User, "hello"});
+  auto enc = chat::encode(gw, routed_req, false);
+  CHECK(std::holds_alternative<chat::EncodedRequest>(enc));
+  Accumulator acc;
+  chat::Codec codec(gw, chat::Mode::Buffered, acc, {}, std::get<chat::EncodedRequest>(enc).context);
+  auto wire = body(R"({"role":"assistant","content":"ok"})");
+  const auto at = wire.find("fixture-model"); CHECK(at != std::string::npos);
+  wire.replace(at, 13, "gpt-4o-2024-08-06");
+  codec.buffered(wire, {});
+  CHECK(acc.outcome() && std::holds_alternative<Completion>(*acc.outcome()));
+  CHECK(std::get<Completion>(*acc.outcome()).model.relation == ServedRelation::Routed);
+
+  auto with_routing = routed_req;
+  with_routing.provider = OpenRouterRouting{};
+  with_routing.provider->zdr = true;
+  auto r1 = chat::encode(gw, with_routing, false);
+  CHECK(std::holds_alternative<Error>(r1) && std::get<Error>(r1).kind == ErrorKind::InvalidRequest);
+
+  auto with_plugins = routed_req;
+  with_plugins.plugins = {{"web", {}}};
+  auto r2 = chat::encode(gw, with_plugins, false);
+  CHECK(std::holds_alternative<Error>(r2) && std::get<Error>(r2).kind == ErrorKind::InvalidRequest);
+}
 int main() {
   try {
     idempotent_terminal_money_tail(); unlisted_usage_leaves_and_decimal_cost(); uncached_input_rule();
@@ -1794,7 +1827,7 @@ int main() {
     required_metadata_and_identity(); per_chunk_creation_clock(); omitted_open_finish_reason(); empty_text_delta_is_withheld(); failure_reasons(); finish_reasons_from_the_table(); failure_words_are_failures(); embedded_rows_survive_a_custom_policy(); required_usage_and_unknown_cache(); unindexed_tool_order_and_optional_function(); buffered_close_precedence();
     accumulator_interleaved_ordering(); accumulator_order_uniqueness_and_limits();
     tool_history_and_escaped_arguments(); one_tool_message_with_several_results(); output_cap_member_by_origin(); quoted_json_and_request_bounds();
-    gateway_request_controls(); gateway_max_price(); gateway_plugins_and_citations();
+    gateway_request_controls(); gateway_max_price(); gateway_plugins_and_citations(); routed_origins_reject_openrouter_extensions();
     served_by_upstream(); served_by_leaves_replay_identity();
     value_builders_and_projections(); simple_requests_all_families();
     typed_tool_choice();
