@@ -8,6 +8,21 @@ Scope: the cells and properties below cover the chat families and the artifacts 
 
 Current source scope is five typed buffered/SSE families, bounded prepare/start/complete lifecycle, owned nullable/raw outcomes, exact native binding and archive v3 custody, plus interface 4 controls, Responses cursor ownership and explicit Generate portable history. General sidecar fixture schema, constraints engine, generated support tables, SDK journal projection/kit, cross-origin equivalence and general Drop/Demote remain historical proposals. Generate's explicit imported-call sentinel is a narrow current path, not those historical treatments. WebSocket sessions have no chat cell; NeoGraph owns its outcome/checkpoint serializers.
 
+## 0.4.8 release record
+
+**Source.** The 0.4.8 release tree: interface revision 7, shared-library generation 7, with libsodium 1.0.22 (`SP_WITH_SODIUM=ON`). Every build below ran on git tree `cbb3bb2c07b91e4694964dee92e290f90d64982b`, the tree of the release commit that bumps the version; the commit that adds this record changes documents only. The native builds ran on Linux x86_64 with GCC 13.3.0, CMake 3.28.3, libcurl 8.5.0, OpenSSL 3.0.13, zlib 1.3, nghttp2 1.59.0 and Node 22.23.4, on 2026-12-11, with `SP_BUILD_GRPC=ON`, `SP_GRPC_ZLIB=ON`, `SP_GRPC_NGHTTP2=ON`, `SP_BUILD_TESTS=ON`, `SP_BUILD_CANARY=ON`, `SP_BUILD_RUNTIME_TESTS=ON` and `SP_BUILD_BENCHMARKS=OFF`. When `SODIUM_ROOT` is passed explicitly while `PKG_CONFIG_LIBDIR` is unset, `FindSodium.cmake` restores `PKG_CONFIG_LIBDIR` as an empty string (`""`), suppressing system pkg-config discovery of `protobuf`/`grpc++` so `grpc_protobuf_differential` and `grpc_cpp_interop` are omitted while `native_archive_custody` is added (93 registered entries). Under `SP_WITH_SODIUM=OFF`, `grpc_protobuf_differential` and `grpc_cpp_interop` are registered and `native_archive_custody` is omitted (94 registered entries).
+
+| Build | Result |
+|---|---|
+| Release (`SP_WITH_SODIUM=ON`) | 93 of 93 registered entries passed, none skipped, including `native_archive_custody`, `grpc_flattener`, `grpc_client`, `grpc_bidi` and `grpc_footprint_probe` |
+| Release, installed (`SP_WITH_SODIUM=ON`) | `cmake --install` staged libsodium's `LICENSE`; `tests/install_consumer` (`SchemaProvider 0.4.8 EXACT`) built against the installed package and 1 of 1 passed |
+| Release without libsodium (`SP_WITH_SODIUM=OFF`) | 94 of 94 registered entries passed, including `native_archive_custody_unavailable`, `grpc_protobuf_differential` and `grpc_cpp_interop`; `install_consumer` fails at `HostArchiveCustody` when libsodium is absent |
+| ASan+UBSan, RelWithDebInfo (`SP_WITH_SODIUM=ON`) | 92 passed, none failed out of 93; `native_archive_key_residue` skipped because its scan does not run under an instrumented allocator, as in earlier sanitizer cohorts. No AddressSanitizer, UndefinedBehaviorSanitizer or LeakSanitizer report |
+| TSan, RelWithDebInfo (`SP_WITH_SODIUM=ON`) | 92 passed, none failed out of 93 under the `setarch -R` runner; `native_archive_key_residue` skipped for the same reason. No ThreadSanitizer report |
+
+- **CI.** The project's CI passed on #243 (`sp_grpc` and HTTP/2 client/bidi streaming over `nghttp2`), direct `NativeArchive` Linux `inotify` capacity cache commits and the warranty/security policy update on `main`; macOS, installed-consumer, WebAssembly and CodeQL CI workflows run on the 0.4.8 pull request closing #247 and #248.
+- **Live / Not run here.** No live paid provider matrix, WebAssembly suite, macOS build, Windows build or HTTP/3 run was executed locally in this 0.4.8 release cohort; offline unit, codec, transport, runtime, `sp_grpc` loopback, routed-origin and per-origin auth overlay tests cover the changes on this tree.
+
 ## 0.4.7 release record
 
 **Source.** The 0.4.7 release tree: interface revision 7, shared-library generation 7, with libsodium 1.0.22 (`SP_WITH_SODIUM=ON`). Every build below and the live matrix ran on git tree `eefc479922b2efd01df0cd1e7933046d434af1fa`, the tree of the release commit that bumps the version; the commit that adds this record changes documents only. The native builds ran on Linux x86_64 (Ubuntu 24.04) with GCC 13.3, CMake 3.28, libcurl 8.5.0 and Node 24.19, on 2026-11-21, with `SP_BUILD_TESTS`, `SP_BUILD_CANARY` and `SP_BUILD_RUNTIME_TESTS` on and `SP_BUILD_BENCHMARKS` off (87 registered entries).
