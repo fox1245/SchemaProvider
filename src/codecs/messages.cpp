@@ -97,7 +97,7 @@ bool Codec::frame(std::string_view event, std::string_view data) {
   if (mode_ != Mode::Sse) return fail(ErrorKind::Misuse, reason::messages::stream_frame_unexpected);
   // A declared routing gateway appends one `[DONE]` sentinel after message_stop. Anything
   // else after message_stop, a repeated sentinel, or a sentinel elsewhere stays corrupt.
-  if (done_ && !sentinel_ && data == "[DONE]" && (event.empty() || event == "message" || event == "data") && descriptor::routed_gateway(descriptor_)) {
+  if (done_ && !sentinel_ && data == "[DONE]" && (event.empty() || event == "message" || event == "data") && descriptor::openrouter_gateway(descriptor_)) {
     sentinel_ = true; return true;
   }
   return document(data, event, true);

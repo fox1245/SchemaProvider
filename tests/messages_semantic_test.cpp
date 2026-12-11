@@ -1195,9 +1195,58 @@ void long_streams_are_one_part_per_block() {
     CHECK(std::get<Text>(parts[1]).value == std::string(chunks, 'x'));
   }
 }
+void routed_origins_decoupled_from_openrouter() {
+  const auto policy_json = policy_edit::edited(config_defaults::descriptor_policy_json, "anthropic.messages", "routed_origins", R"(["https://gateway.example"])");
+  auto loaded_policy = descriptor::load_policy(policy_json, config_defaults::codec_defaults_json);
+  CHECK(std::holds_alternative<descriptor::PolicySnapshot>(loaded_policy));
+  const auto& policy = std::get<descriptor::PolicySnapshot>(loaded_policy);
+  CHECK(policy->routed_origin("anthropic.messages", "https://gateway.example") && policy->routed_origin("anthropic.messages", "https://openrouter.ai"));
+  auto loaded = descriptor::load(R"({"descriptor_version":1,"revision":1,"id":"generic-routed-messages","family":"anthropic.messages","connection":{"base_url":"https://gateway.example","paths":{"buffered":"/v1/messages","streaming":"/v1/messages"}}})", policy);
+  CHECK(std::holds_alternative<descriptor::ValidatedDescriptor>(loaded));
+  const auto& gateway = std::get<descriptor::ValidatedDescriptor>(loaded);
+  CHECK(descriptor::routed_gateway(gateway) && !descriptor::openrouter_gateway(gateway));
+
+  messages::Request request; request.model = "claude-sonnet-4-6"; request.account_scope = "fixture-account";
+  request.messages.push_back(Message{"", Role::User, {Text{"Hello"}}});
+  auto encoded = messages::encode(gateway, request, false);
+  CHECK(std::holds_alternative<messages::EncodedRequest>(encoded));
+  const auto ctx = std::get<messages::EncodedRequest>(encoded).context;
+
+  const auto with_concrete_and_provider = [](std::string wire, std::string_view concrete) {
+    const auto at = wire.find("fixture-model"); CHECK(at != std::string::npos);
+    wire.replace(at, 13, concrete);
+    const auto head = wire.find(R"("type":"message",)"); CHECK(head != std::string::npos);
+    wire.insert(head, R"("provider":"Amazon Bedrock",)");
+    return wire;
+  };
+  Accumulator acc;
+  messages::Codec codec(gateway, messages::Mode::Buffered, acc, ctx);
+  codec.buffered(with_concrete_and_provider(body(R"([{"type":"text","text":"hi"}])"), "anthropic/claude-sonnet-4"), {});
+  CHECK(acc.outcome());
+  const auto& ok = completed(*acc.outcome());
+  CHECK(ok.model.relation == ServedRelation::Routed && ok.model.served == "anthropic/claude-sonnet-4");
+  CHECK(!ok.model.served_by.has_value() && codec.diagnostics().unknown_properties > 0);
+  auto replay = request; replay.messages.push_back(ok.messages[0]);
+  replay.messages.push_back(Message{"", Role::User, {Text{"again"}}});
+  CHECK(std::holds_alternative<messages::EncodedRequest>(messages::encode(gateway, replay, false)));
+
+  // OpenRouter-only trailing `[DONE]` framing stays rejected at a non-OpenRouter routed_origins origin.
+  auto stream_enc = messages::encode(gateway, request, true);
+  CHECK(std::holds_alternative<messages::EncodedRequest>(stream_enc));
+  Accumulator stream_acc;
+  messages::Codec stream_codec(gateway, messages::Mode::Sse, stream_acc, std::get<messages::EncodedRequest>(stream_enc).context);
+  auto start_wire = start().second;
+  const auto start_at = start_wire.find("fixture-model"); CHECK(start_at != std::string::npos);
+  start_wire.replace(start_at, 13, "anthropic/claude-sonnet-4");
+  const std::vector<Frame> frames{{"message_start", start_wire}, block(0, R"({"type":"text","text":"hi"})"), end(0), stop(), done, {"data", "[DONE]"}};
+  for (const auto& [event, data] : frames) if (!stream_codec.frame(event, data)) break;
+  stream_codec.finish({});
+  CHECK(stream_acc.outcome());
+  failed(*stream_acc.outcome(), ErrorKind::ProtocolCorrupt);
+}
 int main() {
   try {
-    routed_gateway_model(); openrouter_sentinel_and_cost(); served_by_upstream(); direct_dated_snapshot_alias(); served_model_is_recorded();
+    routed_gateway_model(); routed_origins_decoupled_from_openrouter(); openrouter_sentinel_and_cost(); served_by_upstream(); direct_dated_snapshot_alias(); served_model_is_recorded();
     owned_raw_observations(); raw_failure_evidence(); typeless_buffered_error();
     usage_binding_precedence();
     usage_detail_forward_compatibility(); toolset_metadata_shapes();

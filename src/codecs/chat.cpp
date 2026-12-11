@@ -268,7 +268,7 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
   // A declared OpenRouter origin sends the expiry first and then the final usage on a choice whose delta is empty and
   // whose finish_reason is null, with no usage-only frame. That chunk ends the semantic channel the same way.
   else if (streaming && choice_count == 1 && usage_value.is_object() && audio_.seen && audio_.expires_at && !stopped_ &&
-           tools_.empty() && descriptor::routed_gateway(descriptor_) && empty_choice(choices.at(0)))
+           tools_.empty() && descriptor::openrouter_gateway(descriptor_) && empty_choice(choices.at(0)))
     audio_usage_tail_ = true;
   return true;
 }
@@ -669,7 +669,7 @@ bool Codec::usage(json::Value value) {
     // A declared OpenRouter origin always reports prompt_tokens_details.cache_write_tokens, so
     // its absence there leaves the cache-write share unknown. OpenAI-shaped Chat origins have no
     // cache-write counter at all; an absent one is zero and a reported one is still subtracted.
-    const bool write_known = result.cache_write || !descriptor::routed_gateway(descriptor_);
+    const bool write_known = result.cache_write || !descriptor::openrouter_gateway(descriptor_);
     if (known_cached > result.input_total->value) conflict("input_uncached", "known cache subset exceeds input total");
     else if (result.cache_read && write_known)
       result.input_uncached = Count{result.input_total->value - known_cached, Evidence::Derived};

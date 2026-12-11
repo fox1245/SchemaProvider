@@ -101,7 +101,7 @@ pricing::WorstCase worst_case_cost(const PreparedRequest& prepared, const descri
   const auto& facts = prepared.facts();
   input.facts = &facts;
   input.service_tier = descriptor->policy()->billing_tier(input.family, facts.service_tier);
-  input.routed_gateway = descriptor::routed_gateway(*descriptor);
+  input.routed_gateway = descriptor::openrouter_gateway(*descriptor);
   input.output_tokens = prepared.max_output_tokens();
   input.measured_input_tokens = options.measured_input_tokens;
   input.invocations = prepared.model_invocation_limit();

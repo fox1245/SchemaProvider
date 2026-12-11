@@ -986,6 +986,73 @@ void one_header_per_name() {
     }
   }
 }
+void origin_auth_overlays() {
+  const auto builtin = descriptor::builtin_policy();
+  CHECK(builtin != nullptr);
+  const auto overlaid_res = builtin->with_origin_auth("anthropic.messages", "https://proxy.example.com", "bearer");
+  CHECK(std::holds_alternative<descriptor::PolicySnapshot>(overlaid_res));
+  const auto& overlaid = std::get<descriptor::PolicySnapshot>(overlaid_res);
+  CHECK(overlaid->auth_scheme("anthropic.messages", "https://proxy.example.com") == "bearer");
+  CHECK(overlaid->auth_scheme("anthropic.messages", "https://api.anthropic.com") == "x-api-key");
+  CHECK(overlaid->auth_scheme("anthropic.messages", custom) == "x-api-key");
+
+  const auto proxy_d = admitted(descriptor_json(families[2], "https://proxy.example.com"), overlaid);
+  const auto direct_d = admitted(descriptor_json(families[2], "https://api.anthropic.com"), overlaid);
+  const auto other_d = admitted(descriptor_json(families[2], custom), overlaid);
+  CHECK(proxy_d && sends_chat(*proxy_d, "bearer"));
+  CHECK(direct_d && sends_chat(*direct_d, "x-api-key"));
+  CHECK(other_d && sends_chat(*other_d, "x-api-key"));
+  const auto desc_override = admitted(descriptor_json(families[2], "https://proxy.example.com", R"(,"auth":"x-goog-api-key")"), overlaid);
+  CHECK(desc_override && sends_chat(*desc_override, "x-goog-api-key"));
+
+  CHECK(overlaid->identity_hex() == builtin->identity_hex());
+  CHECK(overlaid->content_digest_hex() != builtin->content_digest_hex());
+  const descriptor::OriginAuthRule rule_a{"anthropic.messages", "https://proxy.example.com", "bearer"};
+  const descriptor::OriginAuthRule rule_b{"openai.chat", "https://gateway.example.com", "x-api-key"};
+  const auto batch_ab = builtin->with_origin_auth({rule_a, rule_b});
+  const auto batch_ba = builtin->with_origin_auth({rule_b, rule_a});
+  const auto chained = overlaid->with_origin_auth(rule_b.family, rule_b.origin, rule_b.scheme);
+  CHECK(std::holds_alternative<descriptor::PolicySnapshot>(batch_ab) &&
+        std::holds_alternative<descriptor::PolicySnapshot>(batch_ba) &&
+        std::holds_alternative<descriptor::PolicySnapshot>(chained));
+  const auto& ab = std::get<descriptor::PolicySnapshot>(batch_ab);
+  const auto& ba = std::get<descriptor::PolicySnapshot>(batch_ba);
+  const auto& ch = std::get<descriptor::PolicySnapshot>(chained);
+  CHECK(ab->identity_hex() == builtin->identity_hex());
+  CHECK(ab->content_digest_hex() == ba->content_digest_hex() && ab->content_digest_hex() == ch->content_digest_hex());
+  CHECK(ab->auth_scheme("anthropic.messages", "https://proxy.example.com") == "bearer");
+  CHECK(ab->auth_scheme("openai.chat", "https://gateway.example.com") == "x-api-key");
+
+  const auto recat = overlaid->with_catalogue(descriptor::builtin_catalogue());
+  CHECK(std::holds_alternative<descriptor::PolicySnapshot>(recat));
+  CHECK(std::get<descriptor::PolicySnapshot>(recat)->auth_scheme("anthropic.messages", "https://proxy.example.com") == "bearer");
+  CHECK(std::get<descriptor::PolicySnapshot>(recat)->content_digest_hex() == overlaid->content_digest_hex());
+
+  const auto expect_err = [](const descriptor::PolicyResult& res, std::string_view pointer) {
+    const auto* error = std::get_if<descriptor::ConfigError>(&res);
+    CHECK(error && error->pointer == pointer);
+    if (error) clean(*error);
+  };
+  expect_err(builtin->with_origin_auth("no.such.family", "https://proxy.example.com", "bearer"), "/auth/family");
+  expect_err(builtin->with_origin_auth("anthropic.messages", "https://proxy.example.com", "Bearer"), "/auth/scheme");
+  expect_err(builtin->with_origin_auth("anthropic.messages", "https://proxy.example.com", "proxy-authorization"), "/auth/scheme");
+  for (const std::string_view bad : {"", "https://Proxy.example.com", "https://proxy.example.com:443", "https://proxy.example.com/", "https://proxy.example.com/v1"})
+    expect_err(builtin->with_origin_auth("anthropic.messages", bad, "bearer"), "/auth/origins");
+  const auto scoped = loaded_policy(edited("openai.chat", "auth", R"([{"origins":["https://openrouter.ai"],"scheme":"x-api-key"},{"scheme":"bearer"}])"));
+  CHECK(scoped != nullptr);
+  expect_err(scoped->with_origin_auth("openai.chat", "https://openrouter.ai", "bearer"), "/auth/origins");
+  expect_err(builtin->with_origin_auth({rule_a, {"anthropic.messages", "https://proxy.example.com", "x-goog-api-key"}}), "/auth/origins");
+  expect_err(overlaid->with_origin_auth("anthropic.messages", "https://proxy.example.com", "x-goog-api-key"), "/auth/origins");
+  const auto empty_overlay = builtin->with_origin_auth(std::vector<descriptor::OriginAuthRule>{});
+  CHECK(std::holds_alternative<descriptor::PolicySnapshot>(empty_overlay));
+  CHECK(std::get<descriptor::PolicySnapshot>(empty_overlay)->content_digest_hex() == builtin->content_digest_hex());
+  std::vector<descriptor::OriginAuthRule> over_batch_cap(65, rule_a);
+  expect_err(builtin->with_origin_auth(over_batch_cap), "/auth");
+  std::vector<descriptor::OriginAuthRule> too_many;
+  for (int i = 0; i < 16; ++i)
+    too_many.push_back({"anthropic.messages", "https://o" + std::to_string(i) + ".example.com", "bearer"});
+  expect_err(builtin->with_origin_auth(too_many), "/auth");
+}
 }  // namespace
 
 int main() {
@@ -1007,6 +1074,7 @@ int main() {
   one_header_per_name();
   origin_spellings();
   policy_origins_are_canonical();
+  origin_auth_overlays();
   if (failures) { std::fprintf(stderr, "%d credential checks failed\n", failures); return 1; }
   std::puts("credential headers passed");
   return 0;

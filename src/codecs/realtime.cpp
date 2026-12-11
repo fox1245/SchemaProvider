@@ -617,7 +617,7 @@ pricing::EndpointBound response_bound(const descriptor::ValidatedDescriptor& des
   if (!fact) return block(pricing::UnboundedBy::Unmodeled, "realtime", "the origin has no realtime fact");
   if (setup.extensions && (!fact->options || !setup.extensions->root().is_object() || descriptor::check_value(*fact->options, setup.extensions->root())))
     return block(pricing::UnboundedBy::Unmodeled, "extensions", "the origin's realtime fact does not admit the setup's extensions");
-  if (descriptor::routed_gateway(descriptor))
+  if (descriptor::openrouter_gateway(descriptor))
     return block(pricing::UnboundedBy::RouteCeiling, setup.model, "a realtime session at a routing gateway has no route ceiling to pin");
   if (setup.output.empty()) {
     const auto facts = transcription_facts(descriptor, setup);

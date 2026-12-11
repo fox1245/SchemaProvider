@@ -45,7 +45,7 @@ struct EndpointFacts {
   // The client's family and origin, and the model the request names: empty for a call that names none (a file, a
   // batch or a generation statistics read), the job's model for a poll and a download.
   std::string family, origin, model;
-  // The origin is a routing gateway (descriptor::routed_gateway).
+  // The origin is an OpenRouter routing gateway (descriptor::openrouter_gateway).
   bool routed_gateway = false;
   // The qualifier dimensions the call offers, sorted by key, and the quantities it bills: a prepared call that bills its
   // model states those of its request (images::endpoint_facts, ...), and any other call states none. Its dimensions
