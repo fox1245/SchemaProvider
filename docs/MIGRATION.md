@@ -23,7 +23,7 @@ Family C++ code now owns request structure, tool/native checks, stream correlati
 
 ## From interface 6 to 7
 
-Package 0.4.7 alpha carries interface revision 7 and shared-library generation 7 (`libsp_*.so.7`); CMake consumers select `SchemaProvider 0.4.7 EXACT`. Replace `<core/image.h>` with `<core/media.h>`, `sp::Image` with `sp::Media`, and `chat::InputMessage::images` with `media`. Construct an image with `Media::image(mime, shared_base64, detail)` rather than the old aggregate layout. Generic `Message::parts` still preserves caller order; its variant now holds `Media` at the former image index. No image-header/type/field alias is retained.
+Package 0.4.8 alpha carries interface revision 7 and shared-library generation 7 (`libsp_*.so.7`); CMake consumers select `SchemaProvider 0.4.8 EXACT`. Replace `<core/image.h>` with `<core/media.h>`, `sp::Image` with `sp::Media`, and `chat::InputMessage::images` with `media`. Construct an image with `Media::image(mime, shared_base64, detail)` rather than the old aggregate layout. Generic `Message::parts` still preserves caller order; its variant now holds `Media` at the former image index. No image-header/type/field alias is retained.
 
 `Media` distinguishes Image/Audio/Video/Document and Inline/Url/File, with MIME, shared immutable base64 or a provider reference, optional name, image detail, generated identity and audio transcript. Do not treat every media part as an image or dereference `data` for URL/file sources. Generated media may have an unknown (empty) MIME when the provider and request do not identify it; do not fabricate a format from the kind. An unsealed partial media part has no payload.
 
@@ -652,6 +652,13 @@ return provider.dispatch(std::move(prepared));
 `PreparedProviderRequest` is move-only. Its coroutine dispatch owns runtime/request state; a returned awaitable does not borrow the `Provider` or original request through later scheduling. `invoke` combines preparation and dispatch, while the two-phase path permits host validation and durable write-ahead admission. Graph/Program budgets, claims, checkpoint authority and tool execution remain host responsibilities. Preparation does not create those authorities.
 
 `ProviderOutcomeError` and its observer/budget-settlement subclasses retain the exact drained `sp::runtime::Result`. Handle delivery/persistence errors without discarding that result or reporting it as a successful projection. The SDK alone has no graph journal or financial settlement policy.
+
+### Package 0.4.8 additions
+
+- **Optional `SchemaProvider::grpc` component (`-DSP_BUILD_GRPC=ON`)**: Adds a schema-driven gRPC and gRPC-Web client driven by an offline `FileDescriptorSet` over `sp_transport` / `sp_js_host` (with optional `nghttp2` full-duplex client/bidirectional streaming when enabled).
+- **Linux `inotify` `NativeArchive` capacity cache**: Caches archive directory capacity on Linux with fail-closed fallback to full scans on watch setup or overflow.
+- **Generic `routed_origins` decoupled from `openrouter_origins`**: Declare non-OpenRouter routed proxies in a family's `routed_origins` array so `descriptor::routed_gateway(d)` and `DescriptorPolicy::routed_origin(...)` enable `ServedRelation::Routed`, while `descriptor::openrouter_gateway(d)` stays false so OpenRouter wire extensions, `[DONE]` framing quirks, `usage.cost` USD assumptions, and `RouteCeiling` pricing do not trigger.
+- **`DescriptorPolicy::with_origin_auth`**: Adds programmatic per-origin credential scheme overrides (`with_origin_auth(family, origin, scheme)` and batch `with_origin_auth(const std::vector<OriginAuthRule>&)`) without cloning the full `descriptor_policy` JSON, preserving `identity_hex()` and updating `content_digest_hex()` deterministically.
 
 ## Results and conversations
 
