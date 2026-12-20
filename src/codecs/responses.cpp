@@ -240,6 +240,9 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
   if (!streaming) {
     if (!emit(ResponseEnvelope{wire})) return false;
     if (context_->responses_lifecycle() == static_cast<std::uint8_t>(responses::Lifecycle::Delete)) {
+      auto error = root.get("error");
+      if (error.valid() && !error.is_null() && !error.is_object()) return fail(ErrorKind::ProtocolCorrupt, reason::responses::response_error_invalid);
+      if (error.is_object()) return fail(ErrorKind::RemoteFailure, reason::responses::remote_error_response);
       auto deleted = root.get("deleted");
       if (!deleted.is_bool() || !deleted.as_bool()) return fail(ErrorKind::ProtocolCorrupt, reason::responses::delete_unconfirmed);
       if (root.get("id").is_string() && !root.get("id").as_string().empty()) generation_ = std::string(root.get("id").as_string());
@@ -710,8 +713,10 @@ bool Codec::done_item(json::Value v, uint64_t position, bool streaming) {
   // Hosted/unknown items have provider-defined evolving payload fields. Their
   // identity and terminal status are checked; retain each full wire observation
   // and the final opaque snapshot without inventing field-level semantics.
+  if (item.added && is_video_call(item.type) && client_video_call(item.added->root()) != client_video_call(v))
+    return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_done_identity_mismatch);
   if (item.added && !item_is_opaque(v) &&
-      !initial_metadata(item.added->root(), v, {"status", "content", "summary", "arguments", "encrypted_content", "output", "error", "code", "results", "action", "actions", "pending_safety_checks", "tools", "execution", "file_id", "video_id", "start_seconds", "end_seconds", "modalities", "frames", "compression"})) return false;
+      !initial_metadata(item.added->root(), v, {"status", "content", "summary", "arguments", "encrypted_content", "output", "error", "code", "results", "action", "actions", "pending_safety_checks", "tools", "file_id", "video_id", "start_seconds", "end_seconds", "modalities", "frames", "compression"})) return false;
   if (item.added) {
     auto previous = item.added->root().get("status"), next = v.get("status");
     if (previous.is_string() && (previous.as_string() == "completed" || previous.as_string() == "incomplete" || previous.as_string() == "failed") &&

@@ -21,7 +21,7 @@ struct Member {
 // One table for the route ceiling and the rows. `image_token` does not say which side it bills, so it counts on both.
 inline constexpr Member members[]{
     {"prompt", Input, true},          {"input_cache_read", Input, false},   {"input_cache_write", Input, false},
-    {"input_cache_write_1h", Input, false}, {"audio", Input, false},      {"input_audio_cache", Input, false},
+    {"input_cache_write_1h", Input, false}, {"input_cache_write_12h", Input, false}, {"audio", Input, false},      {"input_audio_cache", Input, false},
     {"image_token", Input, false},     {"completion", Output, true},          {"internal_reasoning", Output, false},
     {"audio_output", Output, false},   {"image_output", Output, false},       {"image_token", Output, false},
     {"request", Request, false}};

@@ -33,6 +33,10 @@ std::variant<Encoded, Error> encode(const descriptor::ValidatedDescriptor& descr
   struct Wire { std::string body, model; std::vector<std::pair<std::string, std::string>> headers; };
   auto wire = std::visit([&](const auto& typed) -> std::variant<Wire, Error> {
     using T = std::decay_t<decltype(typed)>;
+    if constexpr (std::is_same_v<T, responses::Request>) {
+      if (typed.lifecycle != responses::Lifecycle::Create)
+        return reason::error(ErrorKind::InvalidRequest, reason::responses_request::lifecycle_request_invalid);
+    }
     auto encoded = [&] {
       if constexpr (std::is_same_v<T, chat::Request>) return chat::encode(descriptor, typed, false);
       else if constexpr (std::is_same_v<T, messages::Request>) return messages::encode(descriptor, typed, false);

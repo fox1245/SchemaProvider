@@ -76,6 +76,14 @@ void requests() {
   CHECK(std::holds_alternative<Error>(batches::jsonl(openai_responses(), {{"o 1", responses_item("x")}})));
   CHECK(std::holds_alternative<Error>(batches::jsonl(openai_responses(), {{"o-1", responses_item("x")}, {"o-1", responses_item("y")}})));
   CHECK(std::holds_alternative<Error>(batches::jsonl(anthropic(), {{"a-1", messages::Request::simple("claude-haiku-4-5", "x", 16)}})));
+  {
+    auto non_create = responses_item("x");
+    non_create.lifecycle = responses::Lifecycle::Get;
+    non_create.response_id = "resp_1";
+    non_create.messages.clear();
+    CHECK(std::holds_alternative<Error>(batches::jsonl(openai_responses(), {{"o-1", non_create}})));
+    CHECK(std::holds_alternative<Error>(batches::encode(descriptor::presets::openrouter_responses(), batches::Submit{{{"o-1", non_create}}})));
+  }
   const auto submit = encoded(openai_chat(), batches::Submit{{}, "file-9suwM1zJjY9fNVs7mT5dpw", "/v1/responses"});
   CHECK(submit.path == "/v1/batches" && submit.charge_on_accept &&
         submit.body == R"({"input_file_id":"file-9suwM1zJjY9fNVs7mT5dpw","endpoint":"/v1/responses","completion_window":"24h"})");
