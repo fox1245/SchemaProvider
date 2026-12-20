@@ -23,7 +23,7 @@ Family C++ code now owns request structure, tool/native checks, stream correlati
 
 ## From interface 6 to 7
 
-Package 0.4.8 alpha carries interface revision 7 and shared-library generation 7 (`libsp_*.so.7`); CMake consumers select `SchemaProvider 0.4.8 EXACT`. Replace `<core/image.h>` with `<core/media.h>`, `sp::Image` with `sp::Media`, and `chat::InputMessage::images` with `media`. Construct an image with `Media::image(mime, shared_base64, detail)` rather than the old aggregate layout. Generic `Message::parts` still preserves caller order; its variant now holds `Media` at the former image index. No image-header/type/field alias is retained.
+Package 0.4.9 alpha carries interface revision 7 and shared-library generation 7 (`libsp_*.so.7`); CMake consumers select `SchemaProvider 0.4.9 EXACT`. Replace `<core/image.h>` with `<core/media.h>`, `sp::Image` with `sp::Media`, and `chat::InputMessage::images` with `media`. Construct an image with `Media::image(mime, shared_base64, detail)` rather than the old aggregate layout. Generic `Message::parts` still preserves caller order; its variant now holds `Media` at the former image index. No image-header/type/field alias is retained.
 
 `Media` distinguishes Image/Audio/Video/Document and Inline/Url/File, with MIME, shared immutable base64 or a provider reference, optional name, image detail, generated identity and audio transcript. Do not treat every media part as an image or dereference `data` for URL/file sources. Generated media may have an unknown (empty) MIME when the provider and request do not identify it; do not fabricate a format from the kind. An unsealed partial media part has no payload.
 
@@ -659,6 +659,11 @@ return provider.dispatch(std::move(prepared));
 - **Linux `inotify` `NativeArchive` capacity cache**: Caches archive directory capacity on Linux with fail-closed fallback to full scans on watch setup or overflow.
 - **Generic `routed_origins` decoupled from `openrouter_origins`**: Declare non-OpenRouter routed proxies in a family's `routed_origins` array so `descriptor::routed_gateway(d)` and `DescriptorPolicy::routed_origin(...)` enable `ServedRelation::Routed`, while `descriptor::openrouter_gateway(d)` stays false so OpenRouter wire extensions, `[DONE]` framing quirks, `usage.cost` USD assumptions, and `RouteCeiling` pricing do not trigger.
 - **`DescriptorPolicy::with_origin_auth`**: Adds programmatic per-origin credential scheme overrides (`with_origin_auth(family, origin, scheme)` and batch `with_origin_auth(const std::vector<OriginAuthRule>&)`) without cloning the full `descriptor_policy` JSON, preserving `identity_hex()` and updating `content_digest_hex()` deterministically.
+
+### Package 0.4.9 additions
+
+- **OpenAI GPT-6, `max` reasoning effort, persistent reasoning, background lifecycle & direct audio/video (capability bit 31, `ResponsesPersistentAndLifecycle`)**: Adds `gpt-6`, `gpt-6-mini`, and `gpt-6-nano` to the builtin catalogue; `responses::ReasoningOptions::{persistent_deadline, context, mode}`; `responses::ClockTool` and `responses::VideoReadTool`; `responses::Request::{background, lifecycle, response_id}`; `sp::response_jobs` lifecycle polling/cancellation/deletion/compaction (`Poll`, `Cancel`, `Delete`, `Compact`); direct audio/video inputs on Responses; and `pricing::ModelPrice::cache_write_12h`.
+- **Gemini Live & Live Interactions full-duplex (`gemini-live-1`, `gemini-live-duplex-1`, capability bit 32, `LiveInteractionsDuplex`)**: Adds the `live_interactions` endpoint fact, `interactions::Request::{live, input_mode}`, `sp::auth_tokens` ephemeral token minting and revocation (`Create`/`Delete`, redacting raw tokens in `RawWire` via `token_sha256`), `GoogleLiveInteractionsCodec` over WebSocket, 3-lane `sp::realtime::Session` pacing (immediate control, fenced audio ring + `idle_keepalive_interval`, latest-wins `VideoFrame` per `stream_id`), `StatusUpdate` usage renewals, hybrid duration (`total_audio_seconds`, `total_audio_video_seconds`, `total_standby_seconds`) + token pricing, and `examples/gemini-live`.
 
 ## Results and conversations
 
