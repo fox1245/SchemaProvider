@@ -504,6 +504,7 @@ bool configuration_digest(const descriptor::ValidatedDescriptor& descriptor, con
   if (request.reasoning && (request.reasoning->persistent_deadline || request.reasoning->context || request.reasoning->mode)) {
     hash.text("sp.responses.reasoning_options.v1");
     optional_text(request.reasoning->persistent_deadline);
+    if (request.reasoning->persistent_deadline) optional_text(request.reasoning->summary);
     optional_text(request.reasoning->context);
     optional_text(request.reasoning->mode);
   }
@@ -767,6 +768,7 @@ NativeContext::NativeContext(const descriptor::ValidatedDescriptor& descriptor, 
   if (request.lifecycle != responses::Lifecycle::Create || !request_controls::extensions_replay_eligible(descriptor, request.extensions))
     replay_eligible_ = false;
   if (!valid_) return;
+  if (request.lifecycle != responses::Lifecycle::Create) return;
   configuration_ = prefix_;
   if (request.previous_response_id) {
     replay_eligible_ = false;

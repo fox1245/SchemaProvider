@@ -66,6 +66,11 @@ void requests() {
   }
   // A family the origin does not count.
   CHECK(std::get<Error>(tokens::encode(anthropic, tokens::Count{responses})).kind == ErrorKind::Unsupported);
+  auto non_create = responses;
+  non_create.lifecycle = responses::Lifecycle::Get;
+  non_create.response_id = "resp_1";
+  non_create.messages.clear();
+  CHECK(std::get<Error>(tokens::encode(openai, tokens::Count{non_create})).kind == ErrorKind::InvalidRequest);
   CHECK(std::get<Error>(tokens::encode(descriptor::presets::openai_chat(), tokens::Count{chat::Request::simple("gpt-5-nano", "x")})).kind == ErrorKind::Unsupported);
   CHECK(std::get<Error>(tokens::encode(descriptor::presets::openrouter_chat(), tokens::Count{chat::Request::simple("x/y", "x")})).kind == ErrorKind::Unsupported);
 }

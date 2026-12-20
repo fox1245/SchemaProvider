@@ -45,6 +45,10 @@ struct ItemWire {
 std::variant<ItemWire, Error> item_wire(const descriptor::ValidatedDescriptor& family, const Request& request) {
   return std::visit([&](const auto& typed) -> std::variant<ItemWire, Error> {
     using T = std::decay_t<decltype(typed)>;
+    if constexpr (std::is_same_v<T, responses::Request>) {
+      if (typed.lifecycle != responses::Lifecycle::Create)
+        return reason::error(ErrorKind::InvalidRequest, reason::responses_request::lifecycle_request_invalid);
+    }
     auto encoded = [&] {
       if constexpr (std::is_same_v<T, chat::Request>) return chat::encode(family, typed, false);
       else if constexpr (std::is_same_v<T, messages::Request>) return messages::encode(family, typed, false);

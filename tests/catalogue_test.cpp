@@ -1018,15 +1018,18 @@ void endpoints_listing_gives_rows() {
     // the units its tokens would otherwise be billed at: a variable cache read takes the prompt price with it.
     const auto variable = read(R"({"tag":"v","pricing":{"prompt":"0.000001","completion":"0.000002","input_cache_read":"-1"}},)"
                                R"({"tag":"w","pricing":{"prompt":"-0.5","completion":"0.000002","internal_reasoning":"0.000003"}},)"
-                               R"({"tag":"x","pricing":{"prompt":"0.000001","completion":"99999999999"}})");
-    CHECK(variable.refused.empty() && variable.rows.size() == 3 &&
+                               R"({"tag":"x","pricing":{"prompt":"0.000001","completion":"99999999999"}},)"
+                               R"({"tag":"y","pricing":{"prompt":"0.000001","completion":"0.000002","input_cache_write_12h":"-1"}})");
+    CHECK(variable.refused.empty() && variable.rows.size() == 4 &&
           variable.price_gaps == (std::vector<EndpointsListing::PriceGap>{{"v", "input_cache_read", "variable price at an endpoint"},
                                                                           {"w", "prompt", "variable price at an endpoint"},
-                                                                          {"x", "completion", "price at an endpoint is too large for the catalogue"}}));
-    if (variable.rows.size() == 3) {
+                                                                          {"x", "completion", "price at an endpoint is too large for the catalogue"},
+                                                                          {"y", "input_cache_write_12h", "variable price at an endpoint"}}));
+    if (variable.rows.size() == 4) {
         CHECK(variable.rows[0].pricing == (Prices{{"completion", "0.000002"}}));
         CHECK(variable.rows[1].pricing == (Prices{{"completion", "0.000002"}, {"internal_reasoning", "0.000003"}}));
         CHECK(variable.rows[2].pricing == (Prices{{"prompt", "0.000001"}}));
+        CHECK(variable.rows[3].pricing == (Prices{{"completion", "0.000002"}}));
         for (const auto& row : variable.rows)
             for (const auto& price : row.pricing) CHECK(price.second.front() != '-');
     }

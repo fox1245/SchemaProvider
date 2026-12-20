@@ -283,13 +283,18 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
   auto bad = [](const reason::Reason& message) -> EncodeResult { return reason::error(ErrorKind::InvalidRequest, message); };
   auto replay_bad = []() -> EncodeResult { return reason::error(ErrorKind::ReplayIneligible, reason::responses_request::native_replay_provenance_binding_or_content); };
   if (descriptor.family() != "openai.responses") return reason::error(ErrorKind::InvalidConfig, reason::responses_request::responses_encoder_requires_responses);
+  if (request.lifecycle != Lifecycle::Create && request.lifecycle != Lifecycle::Get &&
+      request.lifecycle != Lifecycle::Cancel && request.lifecycle != Lifecycle::Delete)
+    return bad(reason::responses_request::lifecycle_request_invalid);
   if (request.lifecycle != Lifecycle::Create) {
     if (!request.model.empty() || descriptor.model_routed()) {
       if (auto refusal = descriptor::route_refusal_reason(descriptor, request.model)) return bad(std::move(*refusal));
       if (auto refusal = descriptor::literal_route_refusal_reason(descriptor, request.model)) return reason::error(ErrorKind::InvalidConfig, *refusal);
     }
     if (!cursor_valid(request.response_id)) return bad(reason::responses_request::invalid_response_id);
-    if (!request.messages.empty() || streaming) return bad(reason::responses_request::lifecycle_request_invalid);
+    if (!request.messages.empty() || streaming || request.previous_response_id.has_value() ||
+        !request.previous_response_history.empty())
+      return bad(reason::responses_request::lifecycle_request_invalid);
     if (request.extensions) return bad(reason::responses_request::lifecycle_no_extensions);
     const auto effective = descriptor::effective_defaults(descriptor, request.model);
     auto context = std::shared_ptr<const NativeContext>(new NativeContext(descriptor, request, effective, false));
@@ -977,7 +982,13 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
               if (!tool_result->content_parts.empty()) return invalid(reason::responses_request::video_call_result_forbids_parts);
               std::optional<json::Document> parsed_output;
               auto parsed = json::parse(tool_result->content, {resources.request_bytes, resources.json_depth});
-              if (auto* doc = std::get_if<json::Document>(&parsed); doc && doc->root().is_object()) parsed_output = std::move(*doc);
+              if (const auto* parse_error = std::get_if<json::ParseError>(&parsed);
+                  parse_error && (parse_error->code == json::ParseCode::SizeExceeded ||
+                                  parse_error->code == json::ParseCode::DepthExceeded))
+                return limit_error();
+              if (auto* doc = std::get_if<json::Document>(&parsed);
+                  doc && (doc->root().is_object() || doc->root().is_array()))
+                parsed_output = std::move(*doc);
               separator();
               body.raw("{\"type\":").quoted(video_meta ? "video_metadata_call_output" : "video_read_call_output")
                   .raw(",\"call_id\":").quoted(tool_result->tool_use_id)

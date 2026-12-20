@@ -1501,6 +1501,9 @@ void persistent_and_lifecycle_contracts() {
     auto changed_mode = next;
     changed_mode.reasoning->mode = "standard";
     CHECK(refused(responses::encode(desc(), changed_mode, false)) == ErrorKind::ReplayIneligible);
+    auto changed_summary = next;
+    changed_summary.reasoning->summary = "concise";
+    CHECK(refused(responses::encode(desc(), changed_summary, false)) == ErrorKind::ReplayIneligible);
   }
   // 2. response.queued SSE event, queued -> in_progress -> completed, and incomplete deadline reasons.
   {
@@ -1587,6 +1590,22 @@ void persistent_and_lifecycle_contracts() {
     CHECK(refused(responses::encode(desc(), bad_id, false)) == ErrorKind::InvalidRequest);
     auto bad_stream = responses::encode(desc(), get, true);
     CHECK(refused(bad_stream) == ErrorKind::InvalidRequest);
+    auto bad_enum = get;
+    bad_enum.lifecycle = static_cast<responses::Lifecycle>(4);
+    CHECK(refused(responses::encode(desc(), bad_enum, false)) == ErrorKind::InvalidRequest);
+    auto bad_cursor = get;
+    bad_cursor.previous_response_id = "resp_prev";
+    CHECK(refused(responses::encode(desc(), bad_cursor, false)) == ErrorKind::InvalidRequest);
+    auto bad_hist = cancel;
+    bad_hist.previous_response_history.push_back(Message::assistant_text("x"));
+    CHECK(refused(responses::encode(desc(), bad_hist, false)) == ErrorKind::InvalidRequest);
+    for (const char* err_body : {R"({"error":{"message":"cannot delete"}})",
+                                 R"({"id":"resp_1","deleted":true,"error":{"message":"cannot delete"}})"}) {
+      Accumulator err_acc;
+      responses::Codec err_codec(desc(), responses::Mode::Buffered, err_acc, del_enc.context);
+      err_codec.buffered(err_body, {});
+      CHECK(err_acc.outcome() && failed(*err_acc.outcome(), ErrorKind::RemoteFailure).error.reason == "responses.remote.error_response");
+    }
   }
   // 4. video_read (server & client), input_video_reference, and prompt_cache_options/background_options extensions.
   {
@@ -1649,6 +1668,41 @@ void persistent_and_lifecycle_contracts() {
     const auto ext_wire = parse(encoded_ok(openai, ext).body);
     CHECK(ext_wire.root().get("prompt_cache_options").get("ttl").as_string() == "12h");
     CHECK(ext_wire.root().get("background_options").get("completion_window").as_string() == "2h");
+
+    // video_read_call_output preserves JSON arrays and rejects over-deep JSON cleanly instead of stringifying.
+    auto arr_next = cli;
+    arr_next.messages.push_back(ans.messages[0]);
+    arr_next.messages.push_back(Message{"", Role::Tool, {
+        ToolResult{"call_vm", R"({"duration_seconds":10})"},
+        ToolResult{"call_vr", R"([{"type":"text","text":"frame 1"}])"}}});
+    const auto arr_wire = parse(encoded_ok(desc(), arr_next).body);
+    CHECK(arr_wire.root().get("input").at(4).get("output").is_array());
+
+    auto deep_next = cli;
+    deep_next.messages.push_back(ans.messages[0]);
+    std::string deep(80, '[');
+    deep.append(80, ']');
+    deep_next.messages.push_back(Message{"", Role::Tool, {
+        ToolResult{"call_vm", R"({"duration_seconds":10})"},
+        ToolResult{"call_vr", deep}}});
+    CHECK(std::holds_alternative<Error>(responses::encode(desc(), deep_next, false)));
+
+    // SSE video_read_call cannot flip execution between output_item.added and output_item.done.
+    for (const auto& [added_exec, done_exec] : {std::pair{"client", "server"}, std::pair{"server", "client"}}) {
+      const std::string add_item = std::string(R"({"id":"vr_flip","call_id":"call_flip","status":"in_progress","execution":)") +
+                                   json::quote(added_exec) + R"(,"type":"video_read_call","video_id":"vid_local_1"})";
+      const std::string end_item = std::string(R"({"id":"vr_flip","call_id":"call_flip","status":"completed","execution":)") +
+                                   json::quote(done_exec) + R"(,"type":"video_read_call","video_id":"vid_local_1"})";
+      Accumulator sse_acc;
+      responses::Codec sse_codec(desc(), responses::Mode::Sse, sse_acc, cli_enc.context);
+      const std::vector<Frame> flip_frames{
+          created(), event("response.in_progress", ",\"response\":" + body("[]", "in_progress", "null")),
+          added(0, add_item), item_done(0, end_item)};
+      for (const auto& [name, data] : flip_frames)
+        if (!sse_codec.frame(name, data)) break;
+      sse_codec.finish();
+      CHECK(sse_acc.outcome() && failed(*sse_acc.outcome(), ErrorKind::ProtocolCorrupt).error.reason == "responses.item.done_identity_mismatch");
+    }
   }
 }
 int main() {
