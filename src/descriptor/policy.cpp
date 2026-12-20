@@ -806,8 +806,9 @@ class PolicyLoader {
           // steps go to the upload URL its start returns.
           if (endpoint == "files" && shape == "openai") return {"upload", "get", "list", "delete", "content", "start", "part", "complete", "cancel"};
           if (endpoint == "files" && shape == "google") return {"upload", "get", "list", "delete", "content", "start"};
-          // A realtime session (D8): the WebSocket path it connects to.
+          // A realtime session (D8): the WebSocket path it connects to, plus live_interactions ephemeral auth tokens.
           if (endpoint == "realtime" && (shape == "google" || shape == "openai")) return {"connect"};
+          if (endpoint == "live_interactions" && shape == "google") return {"connect", "create_auth_token", "delete_auth_token"};
           if (endpoint == "files" && (shape == "anthropic" || shape == "openrouter")) return {"upload", "get", "list", "delete", "content"};
           // Batches: OpenAI reads results from its files, Anthropic serves them itself.
           if (endpoint == "batches" && shape == "openai") return {"submit", "get", "cancel"};
@@ -836,7 +837,8 @@ class PolicyLoader {
                  (endpoint == "moderation" && operation == "check") || (endpoint == "speech" && operation == "speak") ||
                  (endpoint == "transcription" && (operation == "transcribe" || operation == "translate")) ||
                  (endpoint == "videos" && operation == "submit") || (endpoint == "tokens" && operation == "count") ||
-                 (endpoint == "realtime" && operation == "connect");
+                 (endpoint == "realtime" && operation == "connect") ||
+                 (endpoint == "live_interactions" && operation == "connect");
         };
         const auto admitted = [&](std::string_view endpoint, std::string_view operation, EndpointBilling value) {
           if (value == EndpointBilling::Model) return names_model(endpoint, operation);
@@ -991,9 +993,10 @@ class PolicyLoader {
             }
           }
           // A realtime session (D8) pins the formats of its audio and names the close codes that report a failure.
-          if (fact.endpoint != "realtime" && (e.get("audio").valid() || e.get("close_codes").valid()))
+          const bool is_realtime = fact.endpoint == "realtime" || fact.endpoint == "live_interactions";
+          if (!is_realtime && (e.get("audio").valid() || e.get("close_codes").valid()))
             fail("/endpoints", "audio formats and close codes on realtime endpoints only");
-          if (fact.endpoint != "realtime" && e.get("output_cap").valid()) fail("/endpoints/output_cap", "an output cap on realtime endpoints only");
+          if (!is_realtime && e.get("output_cap").valid()) fail("/endpoints/output_cap", "an output cap on realtime endpoints only");
           // The option that caps a response's output tokens: a property of `options` that admits an integer.
           if (const auto cap = e.get("output_cap"); cap.valid()) {
             fact.output_cap = text(cap, "/endpoints/output_cap");
@@ -1008,7 +1011,7 @@ class PolicyLoader {
                 !integer_schema(options->children[static_cast<std::size_t>(at - options->names.begin())]))
               fail("/endpoints/output_cap", "a property of options that admits an integer");
           }
-          if (fact.endpoint == "realtime") {
+          if (is_realtime) {
             const auto audio = e.get("audio");
             if (!audio.valid()) fail("/endpoints/audio", "the audio formats of a realtime endpoint");
             closed(audio, {"input", "output"}, "/endpoints/audio");

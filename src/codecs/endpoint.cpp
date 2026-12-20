@@ -1,4 +1,5 @@
 #include "codecs/endpoint.h"
+#include "codecs/auth_tokens.h"
 #include "codecs/batches.h"
 #include "codecs/decisions.h"
 #include "codecs/embeddings.h"
@@ -88,6 +89,10 @@ std::unique_ptr<Codec> make_codec(std::string_view name, const descriptor::Valid
   // A file's content and batch results are documents: a text or JSON body is the content, whatever type the provider gives it.
   if (name == "content.document") return std::make_unique<jobs::ContentCodec>(accumulator, limits, true);
   if (name == "generations") return std::make_unique<generations::Codec>(descriptor, accumulator, limits);
+  if (name == "auth_tokens.create")
+    return std::make_unique<auth_tokens::Codec>(descriptor, accumulator, auth_tokens::Codec::Kind::Create, std::move(requested), limits);
+  if (name == "auth_tokens.delete")
+    return std::make_unique<auth_tokens::Codec>(descriptor, accumulator, auth_tokens::Codec::Kind::Delete, std::move(requested), limits);
   if (name == "tokens") return std::make_unique<tokens::Codec>(descriptor, accumulator, limits);
   if (name == "batches") return std::make_unique<batches::Codec>(descriptor, accumulator, batches::Codec::Kind::Batch, std::move(requested), limits);
   if (name == "batches.delete") return std::make_unique<batches::Codec>(descriptor, accumulator, batches::Codec::Kind::Deleted, std::move(requested), limits);

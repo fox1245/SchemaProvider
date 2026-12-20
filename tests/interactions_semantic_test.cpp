@@ -715,9 +715,38 @@ void typed_tool_choice() {
   auto changed = interactions::encode(desc(), next, false);
   CHECK(std::holds_alternative<Error>(changed) && std::get<Error>(changed).kind == ErrorKind::ReplayIneligible);
 }
+void live_empty_input_and_idle_status() {
+  auto live = interactions::Request::live("fixture-model", "Live system", false);
+  live.input_mode = "immediate";
+  const auto enc_r = interactions::encode(desc(), live, false);
+  CHECK(std::holds_alternative<interactions::EncodedRequest>(enc_r));
+  const auto& enc = std::get<interactions::EncodedRequest>(enc_r);
+  CHECK(enc.context && !enc.context->replay_eligible());
+  const auto wire = parse(enc.body);
+  CHECK(wire.root().get("model").as_string() == "fixture-model");
+  CHECK(!wire.root().get("store").as_bool());
+  CHECK(wire.root().get("input_mode").as_string() == "immediate");
+  CHECK(wire.root().get("system_instruction").as_string() == "Live system");
+  CHECK(!wire.root().get("input").valid());
+
+  // Streaming empty-input creation is refused, invalid input_mode is refused, and lifecycle ops reject empty-input flags.
+  CHECK(std::get<Error>(interactions::encode(desc(), live, true)).reason == "request.interactions.empty_input_streaming_unsupported");
+  auto bad_mode = live; bad_mode.input_mode = "auto";
+  CHECK(std::get<Error>(interactions::encode(desc(), bad_mode, false)).reason == "request.interactions.invalid_input_mode");
+  auto bad_lifecycle = live; bad_lifecycle.lifecycle = interactions::Lifecycle::Get; bad_lifecycle.interaction_id = "int_1";
+  CHECK(std::get<Error>(interactions::encode(desc(), bad_lifecycle, false)).reason == "request.interactions.lifecycle_request_invalid");
+  auto bad_enum = request(); bad_enum.lifecycle = static_cast<interactions::Lifecycle>(7);
+  CHECK(std::get<Error>(interactions::encode(desc(), bad_enum, false)).reason == "request.interactions.lifecycle_request_invalid");
+
+  // Buffered `status: "idle"` maps to StopKind::Pending; streaming refuses it.
+  const auto idle = complete(buffered(resource("[]", "idle")));
+  CHECK(idle.stop.kind == StopKind::Pending && idle.stop.raw == "idle" && idle.messages.at(0).id == "i1");
+  CHECK(failure(stream({created(), end("[]", "idle")}), ErrorKind::Unsupported).error.reason ==
+        "interactions.terminal.status_unsupported");
+}
 int main() {
   try { served_model_is_recorded(); long_streams_are_one_part_per_step(); service_tool_steps(); service_request_controls(); background_and_lifecycle(); failure_reasons(); unknown_statuses_are_kept(); embedded_rows_survive_a_custom_policy(); creation_without_status_transcription(); raw_observation_ownership(); named_error_raw_ownership(); stateless_missing_resource_id(); missing_terminal_usage(); exact_steps_and_replay(); input_boundaries(); thinking_level_xhigh(); lifecycle_and_errors(); unknown_usage_and_signature(); modality_keyed_usage(); uncached_input_and_unmapped_counters();
-    typed_tool_choice();
+    typed_tool_choice(); live_empty_input_and_idle_status();
     std::cout << "Interactions semantic contracts passed\n"; return 0;
   } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

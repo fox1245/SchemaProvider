@@ -26,13 +26,26 @@ bool token(std::string_view value) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
   });
 }
+bool interaction_id_valid(std::string_view value) {
+  return !value.empty() && value.size() <= 256 && value != "." && value.find("..") == std::string_view::npos &&
+         std::all_of(value.begin(), value.end(), [](char c) {
+           return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == '-' || c == '=';
+         });
+}
+bool header_token_valid(std::string_view value) {
+  return !value.empty() && value.size() <= 64 && std::all_of(value.begin(), value.end(), [](unsigned char c) {
+    return c >= 0x21 && c < 0x7f && c != '"' && c != '\\';
+  });
+}
 std::string text_of(json::Value value) { return value.is_string() ? std::string(value.as_string()) : std::string(); }
 std::optional<Count> counter(json::Value value) {
   if (!value.is_uint()) return std::nullopt;
   return Count{value.as_uint(), Evidence::Reported};
 }
 const descriptor::EndpointFact* fact_of(const descriptor::ValidatedDescriptor& descriptor) {
-  return descriptor.policy()->endpoint("realtime", descriptor.base_url());
+  const std::string_view endpoint = descriptor.family() == "google.interactions" ? "live_interactions" : "realtime";
+  return descriptor.policy()->endpoint(endpoint, descriptor.base_url());
 }
 // The format of `formats` a setup names; the first when it names none.
 const descriptor::AudioFormatFact* format_of(const std::vector<descriptor::AudioFormatFact>& formats, std::string_view mime) {
@@ -62,6 +75,96 @@ Usage google_usage(json::Value usage) {
   // For pricing: the input's image tokens, which bill at their own rate (pricing::realtime_image_tokens).
   if (const auto image = value.extra.find("promptTokensDetails.IMAGE"); image != value.extra.end()) value.extra[std::string(pricing::realtime_image_tokens)] = image->second;
   value.stage = UsageStage::Final;
+  return value;
+}
+bool quote_into(std::string_view text, std::string& quoted) {
+  quoted = json::quote(text);
+  return !quoted.empty();
+}
+std::optional<Count> read_usage_count(json::Value node, std::string_view name, Usage& out) {
+  if (!node.valid() || node.is_null()) return std::nullopt;
+  if (node.is_uint()) return Count{node.as_uint(), Evidence::Reported};
+  out.quality = UsageQuality::Inconsistent;
+  out.conflicts.push_back({std::string(name), "usage counter must be a non-negative integer"});
+  return std::nullopt;
+}
+Usage interactions_usage(json::Value usage, bool final) {
+  Usage value;
+  value.input_total = read_usage_count(usage.get("total_input_tokens"), "total_input_tokens", value);
+  const auto response = read_usage_count(usage.get("total_output_tokens"), "total_output_tokens", value);
+  value.reasoning = read_usage_count(usage.get("total_thought_tokens"), "total_thought_tokens", value);
+  if (response && value.reasoning) {
+    if (value.reasoning->value <= std::numeric_limits<std::uint64_t>::max() - response->value) {
+      value.output_total = Count{response->value + value.reasoning->value, Evidence::Derived};
+    } else {
+      value.quality = UsageQuality::Inconsistent;
+      value.conflicts.push_back({"output_total", "usage arithmetic overflow"});
+    }
+  } else if (response) {
+    value.output_total = response;
+  } else if (value.reasoning) {
+    value.output_total = Count{value.reasoning->value, Evidence::Derived};
+  }
+  value.cache_read = read_usage_count(usage.get("total_cached_tokens"), "total_cached_tokens", value);
+  if (value.input_total && value.cache_read) {
+    if (value.cache_read->value > value.input_total->value) {
+      value.quality = UsageQuality::Inconsistent;
+      value.conflicts.push_back({"cache_read", "cached input exceeds input total"});
+    } else {
+      value.input_uncached = Count{value.input_total->value - value.cache_read->value, Evidence::Derived};
+    }
+  }
+  const auto tool = read_usage_count(usage.get("total_tool_use_tokens"), "total_tool_use_tokens", value);
+  if (tool && value.input_total && tool->value > value.input_total->value) {
+    value.quality = UsageQuality::Inconsistent;
+    value.conflicts.push_back({"total_tool_use_tokens", "tool-use prompt subset exceeds input"});
+  }
+  value.provider_reported_total = read_usage_count(usage.get("total_tokens"), "total_tokens", value);
+  if (value.input_total && value.output_total) {
+    if (value.output_total->value <= std::numeric_limits<std::uint64_t>::max() - value.input_total->value) {
+      value.total = Count{value.input_total->value + value.output_total->value, Evidence::Derived};
+    } else {
+      value.quality = UsageQuality::Inconsistent;
+      value.conflicts.push_back({"total", "usage arithmetic overflow"});
+    }
+  } else if (value.provider_reported_total) {
+    value.total = value.provider_reported_total;
+  }
+  if (value.total && value.provider_reported_total && value.total->value != value.provider_reported_total->value) {
+    value.quality = UsageQuality::Inconsistent;
+    value.conflicts.push_back({"total", "reported total disagrees with input plus responses plus thoughts"});
+  }
+  auto flatten = [&](auto& self, json::Value node, const std::string& path) -> void {
+    if (node.is_object()) {
+      for (auto member : node.members()) {
+        if (path.empty() && (member.key == "total_input_tokens" || member.key == "total_thought_tokens" ||
+                             member.key == "total_cached_tokens" || member.key == "total_tokens"))
+          continue;
+        self(self, member.value, path.empty() ? std::string(member.key) : path + "." + std::string(member.key));
+      }
+    } else if (node.is_array()) {
+      for (std::size_t i = 0; i < node.size(); ++i) {
+        const auto item = node.at(i), modality = item.get("modality");
+        if (!item.is_object() || !modality.is_string() || modality.as_string().empty()) {
+          self(self, item, path + "." + std::to_string(i));
+          continue;
+        }
+        const auto keyed = path + "." + std::string(modality.as_string());
+        if (value.extra.contains(keyed)) {
+          value.quality = UsageQuality::Inconsistent;
+          value.conflicts.push_back({keyed, "duplicate modality in usage breakdown"});
+          continue;
+        }
+        for (auto member : item.members())
+          if (member.key != "modality")
+            self(self, member.value, member.key == "tokens" ? keyed : keyed + "." + std::string(member.key));
+      }
+    } else if (node.is_number()) {
+      if (const auto count = read_usage_count(node, path, value)) value.extra.emplace(path, *count);
+    }
+  };
+  flatten(flatten, usage, {});
+  value.stage = final ? UsageStage::Final : UsageStage::Partial;
   return value;
 }
 // Every unsigned integer below `node` that has no typed place, by its dotted path (`input_token_details.audio_tokens`).
@@ -262,7 +365,9 @@ class GoogleCodec final : public FormatCodec {
     }
     // Google answers by itself.
     if (std::holds_alternative<Respond>(command)) return std::vector<Frame>{};
-    return unsupported(reason::realtime_request::cancel_unsupported);
+    if (std::holds_alternative<Cancel>(command)) return unsupported(reason::realtime_request::cancel_unsupported);
+    if (std::holds_alternative<VideoFrame>(command)) return unsupported(reason::realtime_request::video_unsupported);
+    return unsupported(reason::realtime_request::command_unsupported);
   }
   std::variant<std::vector<Event>, Error> decode(bool, std::string_view data) override {
     auto wire = document(data, limits_);
@@ -439,7 +544,9 @@ class OpenAICodec final : public FormatCodec {
                                             ",\"output\":" + json::quote(result->output ? result->output->root().dump() : std::string("{}")) + "}}"}};
     }
     if (std::holds_alternative<Respond>(command)) return std::vector<Frame>{{false, "{\"type\":\"response.create\"}"}};
-    return std::vector<Frame>{{false, "{\"type\":\"response.cancel\"}"}};
+    if (std::holds_alternative<Cancel>(command)) return std::vector<Frame>{{false, "{\"type\":\"response.cancel\"}"}};
+    if (std::holds_alternative<VideoFrame>(command)) return unsupported(reason::realtime_request::video_unsupported);
+    return unsupported(reason::realtime_request::command_unsupported);
   }
   std::variant<std::vector<Event>, Error> decode(bool, std::string_view data) override {
     auto wire = document(data, limits_);
@@ -547,22 +654,346 @@ class OpenAICodec final : public FormatCodec {
   // Each utterance's transcript so far, by item, while OpenAI streams it.
   std::map<std::string, std::string> partial_;
 };
+
+// Google Live Interactions (`/v1beta/interactions/live`): turnless full-duplex `event_type` messages with
+// optional `{"events":[...]}` batching. Reusable over WebSocket or host-supplied WebRTC DataChannels.
+class GoogleLiveInteractionsCodec final : public FormatCodec {
+ public:
+  GoogleLiveInteractionsCodec(const descriptor::ValidatedDescriptor& descriptor, const descriptor::EndpointFact& fact, SemanticLimits limits)
+      : FormatCodec(descriptor, fact, limits) {}
+  std::variant<std::vector<Frame>, Error> open(const Setup& setup) override {
+    if (auto error = choose(setup)) return *error;
+    if (setup.output.empty()) return bad(reason::realtime_request::transcription_setup_invalid);
+    if (setup.resume) return unsupported(reason::realtime_request::resume_unsupported);
+    if (setup.input_mode && *setup.input_mode != "immediate" && *setup.input_mode != "silent")
+      return bad(reason::realtime_request::input_mode_invalid);
+    if (setup.interaction_id) {
+      if (!interaction_id_valid(*setup.interaction_id)) return bad(reason::realtime_request::interaction_id_invalid);
+      std::string quoted_id;
+      if (!quote_into(*setup.interaction_id, quoted_id)) return bad(reason::realtime_request::interaction_id_invalid);
+      std::string out = "{\"event_type\":\"interaction.connect\",\"id\":" + quoted_id;
+      if (setup.connect_background) out += ",\"background\":true";
+      return std::vector<Frame>{{false, out + "}"}};
+    }
+    if (!token(setup.model)) return bad(reason::realtime_request::model_invalid);
+    const std::size_t limit = descriptor_.policy()->resources().request_bytes;
+    if (setup.voice.size() > 128 || setup.instructions.size() > limit)
+      return bad(reason::realtime_request::setup_bounds);
+    if (setup.previous_interaction_id && !interaction_id_valid(*setup.previous_interaction_id))
+      return bad(reason::realtime_request::interaction_id_invalid);
+    if (setup.thinking_level && !token(*setup.thinking_level)) return bad(reason::realtime_request::setup_bounds);
+    std::string quoted_inst, quoted_voice, quoted_mode, quoted_prev, quoted_model, quoted_think;
+    if (!quote_into(setup.model, quoted_model)) return bad(reason::realtime_request::model_invalid);
+    if (!setup.instructions.empty() && !quote_into(setup.instructions, quoted_inst))
+      return bad(reason::realtime_request::setup_bounds);
+    if (setup.input_mode && !quote_into(*setup.input_mode, quoted_mode))
+      return bad(reason::realtime_request::input_mode_invalid);
+    if (setup.previous_interaction_id && !quote_into(*setup.previous_interaction_id, quoted_prev))
+      return bad(reason::realtime_request::interaction_id_invalid);
+    if (!setup.voice.empty() && !quote_into(setup.voice, quoted_voice))
+      return bad(reason::realtime_request::setup_bounds);
+    if (setup.thinking_level && !quote_into(*setup.thinking_level, quoted_think))
+      return bad(reason::realtime_request::setup_bounds);
+    if (setup.extensions && !setup.extensions->root().is_object())
+      return bad(reason::realtime_request::options_invalid);
+    std::string out = "{\"event_type\":\"interaction.create\",\"model\":" + quoted_model +
+                      ",\"store\":" + (setup.store.value_or(false) ? "true" : "false");
+    if (!setup.instructions.empty()) out += ",\"system_instruction\":" + quoted_inst;
+    if (setup.input_mode) out += ",\"input_mode\":" + quoted_mode;
+    if (setup.previous_interaction_id) out += ",\"previous_interaction_id\":" + quoted_prev;
+    if (!setup.tools.empty()) {
+      if (auto err = append_tools(out, setup.tools, limit)) return *err;
+    }
+    std::string gen_cfg;
+    const auto add_gen = [&](std::string_view key, const std::string& val) {
+      if (!gen_cfg.empty()) gen_cfg += ',';
+      gen_cfg += json::quote(key) + ":" + val;
+    };
+    if (!setup.voice.empty()) add_gen("speech_config", "[{\"voice\":" + quoted_voice + "}]");
+    if (!setup.turn_detection || setup.standby_idle_timeout_seconds) {
+      std::string audio_cfg = "{";
+      if (!setup.turn_detection) audio_cfg += "\"vad_mode\":\"manual\"";
+      if (setup.standby_idle_timeout_seconds) {
+        if (audio_cfg.size() > 1) audio_cfg += ',';
+        audio_cfg += "\"standby_config\":{\"idle_timeout_seconds\":" + std::to_string(*setup.standby_idle_timeout_seconds) + "}";
+      }
+      add_gen("audio_config", audio_cfg + "}");
+    }
+    if (setup.thinking_level) add_gen("thinking_level", quoted_think);
+    if (setup.thinking_summaries) add_gen("thinking_summaries", json::quote(*setup.thinking_summaries ? "auto" : "none"));
+    if (setup.max_output_tokens) add_gen("max_output_tokens", std::to_string(*setup.max_output_tokens));
+    if (!gen_cfg.empty()) out += ",\"generation_config\":{" + gen_cfg + "}";
+    if (setup.extensions)
+      for (auto member : setup.extensions->root().members()) out += "," + json::quote(member.key) + ":" + member.value.dump();
+    return std::vector<Frame>{{false, out + "}"}};
+  }
+  std::variant<std::vector<Frame>, Error> encode(const Command& command) override {
+    if (const auto* audio = std::get_if<Audio>(&command))
+      return std::vector<Frame>{{false, "{\"event_type\":\"input.audio.append\",\"data\":\"" + base64_encode(audio->pcm) + "\"}"}};
+    if (std::holds_alternative<EndAudio>(command))
+      return std::vector<Frame>{{false, "{\"event_type\":\"input.audio.stop\"}"}};
+    if (std::holds_alternative<ActivityStart>(command))
+      return std::vector<Frame>{{false, "{\"event_type\":\"input.audio.activity_start\"}"}};
+    if (std::holds_alternative<ActivityEnd>(command))
+      return std::vector<Frame>{{false, "{\"event_type\":\"input.audio.activity_end\"}"}};
+    if (const auto* video = std::get_if<VideoFrame>(&command)) {
+      std::string qd, qm, qs;
+      if (video->data.empty() || !canonical_base64(video->data) || base64_decoded_size(video->data) == 0 ||
+          !video->mime_type.starts_with("image/") || !mime_syntax(video->mime_type) || !token(video->stream_id) ||
+          !quote_into(video->data, qd) || !quote_into(video->mime_type, qm) || !quote_into(video->stream_id, qs))
+        return bad(reason::realtime_request::video_frame_invalid);
+      return std::vector<Frame>{{false, "{\"event_type\":\"input.video.append\",\"data\":" + qd +
+                                        ",\"mime_type\":" + qm + ",\"stream_id\":" + qs + "}"}};
+    }
+    if (const auto* text = std::get_if<Text>(&command)) {
+      std::string qt;
+      if (text->text.size() > descriptor_.policy()->resources().request_bytes || !quote_into(text->text, qt))
+        return bad(reason::realtime_request::setup_bounds);
+      return std::vector<Frame>{{false, "{\"event_type\":\"input\",\"content\":[{\"type\":\"text\",\"text\":" + qt + "}]}"}};
+    }
+    if (const auto* result = std::get_if<ToolResult>(&command)) {
+      std::string qc, qn;
+      if (!token(result->call_id) || result->name.empty() || result->name.size() > 128 ||
+          !quote_into(result->call_id, qc) || !quote_into(result->name, qn) ||
+          (result->output && !result->output->root().valid()))
+        return bad(reason::realtime_request::tool_result_invalid);
+      return std::vector<Frame>{{false, "{\"event_type\":\"function_result\",\"call_id\":" + qc +
+                                        ",\"name\":" + qn +
+                                        ",\"result\":" + (result->output ? result->output->root().dump() : std::string("{}")) +
+                                        ",\"is_error\":" + (result->is_error ? "true}" : "false}")}};
+    }
+    if (const auto* update = std::get_if<UpdateConfig>(&command)) {
+      if (!update->instructions && !update->tools) return bad(reason::realtime_request::update_config_empty);
+      const std::size_t limit = descriptor_.policy()->resources().request_bytes;
+      std::string out = "{\"event_type\":\"interaction.update\"";
+      if (update->instructions) {
+        std::string qi;
+        if (update->instructions->size() > limit || !quote_into(*update->instructions, qi))
+          return bad(reason::realtime_request::setup_bounds);
+        out += ",\"system_instruction\":" + qi;
+      }
+      if (update->tools) {
+        if (auto err = append_tools(out, *update->tools, limit)) return *err;
+      }
+      return std::vector<Frame>{{false, out + "}"}};
+    }
+    if (std::holds_alternative<Complete>(command))
+      return std::vector<Frame>{{false, "{\"event_type\":\"interaction.complete\"}"}};
+    if (std::holds_alternative<Cancel>(command))
+      return std::vector<Frame>{{false, "{\"event_type\":\"interaction.cancel\"}"}};
+    if (std::holds_alternative<Disconnect>(command))
+      return std::vector<Frame>{{false, "{\"event_type\":\"interaction.disconnect\"}"}};
+    if (std::holds_alternative<Respond>(command)) return std::vector<Frame>{};
+    return unsupported(reason::realtime_request::command_unsupported);
+  }
+  std::variant<std::vector<Frame>, Error> encode_batch(const std::vector<Command>& commands) override {
+    std::vector<std::string> items;
+    items.reserve(commands.size());
+    for (const auto& command : commands) {
+      auto encoded = encode(command);
+      if (auto* error = std::get_if<Error>(&encoded)) return *error;
+      for (auto& frame : std::get<std::vector<Frame>>(encoded)) items.push_back(std::move(frame.data));
+    }
+    if (items.empty()) return std::vector<Frame>{};
+    if (items.size() == 1) return std::vector<Frame>{{false, std::move(items.front())}};
+    std::string out = "{\"events\":[";
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      if (i) out += ',';
+      out += items[i];
+    }
+    return std::vector<Frame>{{false, out + "]}"}};
+  }
+  std::variant<std::vector<Event>, Error> decode(bool, std::string_view data) override {
+    auto wire = document(data, limits_);
+    if (!wire || !wire->root().is_object()) return reject(ErrorKind::ProtocolCorrupt, reason::realtime::message_invalid);
+    const auto root = wire->root();
+    std::vector<json::Value> items;
+    bool batched = false;
+    if (const auto batch = root.get("events"); batch.valid()) {
+      if (!batch.is_array()) return reject(ErrorKind::ProtocolCorrupt, reason::realtime::message_invalid);
+      batched = true;
+      for (auto el : batch.elements()) items.push_back(el);
+    } else {
+      items.push_back(root);
+    }
+    std::vector<Event> events;
+    for (const auto item : items) {
+      if (!item.is_object() || !item.get("event_type").is_string() || item.get("event_type").as_string().empty())
+        return reject(ErrorKind::ProtocolCorrupt, reason::realtime::message_invalid);
+      const auto ev = item.get("event_type").as_string();
+      if (ev == "interaction.created" || ev == "interaction.connected") {
+        std::string id = text_of(item.get("interaction_id"));
+        if (id.empty()) id = text_of(item.get("interaction").get("id"));
+        if (!id.empty()) interaction_id_ = id;
+        if (const auto model = item.get("model"); model.is_string()) reported_ = std::string(model.as_string());
+        events.push_back(Ready{std::move(id)});
+      } else if (ev == "interaction.status_update") {
+        StatusUpdate update;
+        update.interaction_id = text_of(item.get("interaction_id"));
+        if (update.interaction_id.empty()) update.interaction_id = interaction_id_;
+        update.status = text_of(item.get("status"));
+        update.continuation_token = text_of(item.get("continuation_token"));
+        update.event_id = text_of(item.get("event_id"));
+        if (const auto usage = item.get("usage"); usage.is_object()) update.usage = interactions_usage(usage, false);
+        events.push_back(std::move(update));
+      } else if (ev == "interaction.requires_reconnection") {
+        std::string id = text_of(item.get("interaction_id"));
+        if (id.empty()) id = interaction_id_;
+        events.push_back(DrainNotice{duration_of(text_of(item.get("time_left"))), true, std::move(id),
+                                     text_of(item.get("continuation_token"))});
+      } else if (ev == "interaction.completed" || ev == "interaction.cancelled" || ev == "interaction.canceled") {
+        const auto inter = item.get("interaction");
+        StatusUpdate update;
+        update.interaction_id = text_of(item.get("interaction_id"));
+        if (update.interaction_id.empty() && inter.is_object()) update.interaction_id = text_of(inter.get("id"));
+        if (update.interaction_id.empty()) update.interaction_id = interaction_id_;
+        update.status = text_of(item.get("status"));
+        if (update.status.empty() && inter.is_object()) update.status = text_of(inter.get("status"));
+        if (update.status.empty()) update.status = ev == "interaction.completed" ? "completed" : "cancelled";
+        update.continuation_token = text_of(item.get("continuation_token"));
+        update.event_id = text_of(item.get("event_id"));
+        const auto usage = item.get("usage").is_object() ? item.get("usage") : (inter.is_object() ? inter.get("usage") : json::Value{});
+        if (usage.is_object()) update.usage = interactions_usage(usage, true);
+        update.terminal = true;
+        events.push_back(std::move(update));
+      } else if (ev == "error") {
+        const auto err = item.get("error");
+        Error value = reject(ErrorKind::RemoteFailure, reason::realtime::session_provider_error);
+        value.vendor_code = err.is_object() ? text_of(err.get("code")) : text_of(item.get("code"));
+        events.push_back(ProviderError{std::move(value)});
+      } else if (ev == "output.audio.start") {
+        const auto sid = text_of(item.get("stream_id"));
+        const auto mime = text_of(item.get("mime_type"));
+        if (!mime.empty()) stream_mimes_[sid] = mime;
+      } else if (ev == "output.audio.append") {
+        std::string pcm;
+        if (!base64_decode(text_of(item.get("data")), pcm))
+          return reject(ErrorKind::ProtocolCorrupt, reason::realtime::audio_not_base64);
+        auto sid = text_of(item.get("stream_id"));
+        std::string mime = text_of(item.get("mime_type"));
+        if (mime.empty()) {
+          const auto found = stream_mimes_.find(sid);
+          mime = found != stream_mimes_.end() ? found->second : output_.mime;
+        }
+        events.push_back(AudioDelta{std::move(pcm), std::move(mime), std::move(sid)});
+      } else if (ev == "output.audio.stop") {
+        stream_mimes_.erase(text_of(item.get("stream_id")));
+      } else if (ev == "output.interrupted") {
+        events.push_back(TurnAborted{});
+      } else if (ev == "output.transcript.start") {
+        const auto tid = text_of(item.get("transcript_id"));
+        const bool input = text_of(item.get("source")) == "user";
+        transcripts_[tid] = TranscriptStream{input, text_of(item.get("stream_id"))};
+      } else if (ev == "output.transcript.delta") {
+        const auto tid = text_of(item.get("transcript_id"));
+        TranscriptStream meta;
+        if (const auto found = transcripts_.find(tid); found != transcripts_.end()) meta = found->second;
+        if (const auto src = item.get("source"); src.is_string()) meta.input = src.as_string() == "user";
+        if (const auto sid = item.get("stream_id"); sid.is_string()) meta.stream_id = std::string(sid.as_string());
+        const auto text_val = item.get("text");
+        std::string text = text_val.is_string() ? std::string(text_val.as_string()) : std::string();
+        const bool partial = text_of(item.get("transcription_type")) == "interim";
+        const bool retract = text_val.is_string() && text.empty();
+        events.push_back(Transcript{meta.input, std::move(text), partial, tid, std::move(meta.stream_id), retract, false});
+      } else if (ev == "output.transcript.stop") {
+        const auto tid = text_of(item.get("transcript_id"));
+        TranscriptStream meta;
+        if (const auto found = transcripts_.find(tid); found != transcripts_.end()) {
+          meta = found->second;
+          transcripts_.erase(found);
+        }
+        events.push_back(Transcript{meta.input, {}, false, tid, std::move(meta.stream_id), false, true});
+      } else if (ev == "media.standby") {
+        events.push_back(MediaState{true, text_of(item.get("reason"))});
+      } else if (ev == "media.active") {
+        events.push_back(MediaState{false, text_of(item.get("reason"))});
+      } else if (ev == "function_call") {
+        std::string cid = text_of(item.get("call_id"));
+        if (cid.empty()) cid = text_of(item.get("id"));
+        const auto args = item.get("arguments");
+        auto doc = args.valid() ? document(args.is_string() ? args.as_string() : args.dump(), limits_) : document("{}", limits_);
+        events.push_back(ToolCallEvent{std::move(cid), text_of(item.get("name")), std::move(doc)});
+      } else if (ev == "step.delta") {
+        const auto d = item.get("delta");
+        if (d.is_object() && text_of(d.get("type")) == "text" && d.get("text").is_string())
+          events.push_back(TextDelta{std::string(d.get("text").as_string())});
+      } else if (ev == "step.start" || ev == "step.stop") {
+        // Recognised step lifecycle framing; content arrives in transcripts, audio, or step.delta.
+      } else {
+        events.push_back(Unmodelled{batched ? document(item.dump(), limits_) : wire});
+      }
+    }
+    return events;
+  }
+ private:
+  static std::optional<Error> append_tools(std::string& out, const std::vector<Tool>& tools, std::size_t limit) {
+    out += ",\"tools\":[";
+    for (std::size_t i = 0; i < tools.size(); ++i) {
+      const auto& tool = tools[i];
+      std::string qn, qd;
+      if (tool.name.empty() || tool.name.size() > 128 || tool.description.size() > limit ||
+          !quote_into(tool.name, qn) || !quote_into(tool.description, qd) ||
+          (tool.parameters && !tool.parameters->root().is_object()))
+        return bad(reason::realtime_request::tool_invalid);
+      out.append(i ? "," : "").append("{\"type\":\"function\",\"name\":").append(qn).append(",\"description\":").append(qd);
+      if (tool.parameters) out.append(",\"parameters\":").append(tool.parameters->root().dump());
+      out += "}";
+    }
+    out += "]";
+    return std::nullopt;
+  }
+  struct TranscriptStream {
+    bool input = false;
+    std::string stream_id;
+  };
+  std::string interaction_id_;
+  std::map<std::string, std::string> stream_mimes_;
+  std::map<std::string, TranscriptStream> transcripts_;
+};
 }  // namespace
+
+std::variant<std::vector<Frame>, Error> Codec::encode_batch(const std::vector<Command>& commands) {
+  std::vector<Frame> out;
+  for (const auto& command : commands) {
+    auto frames = encode(command);
+    if (auto* error = std::get_if<Error>(&frames)) return *error;
+    for (auto& frame : std::get<std::vector<Frame>>(frames)) out.push_back(std::move(frame));
+  }
+  return out;
+}
 
 std::variant<Connection, Error> connect(const descriptor::ValidatedDescriptor& descriptor, const Setup& setup, std::string_view api_key) {
   const auto* fact = fact_of(descriptor);
   if (!fact) return unsupported(reason::realtime_request::endpoint_not_admitted);
   const auto path = descriptor::endpoint_path(*fact, "connect");
   if (!path) return unsupported(reason::realtime_request::path_missing);
-  // The model is a path segment at Google (`models/<model>`) and a query parameter at OpenAI.
-  if (!token(setup.model)) return bad(reason::realtime_request::model_invalid);
-  if (setup.output.empty() && (!setup.voice.empty() || !setup.instructions.empty() || !setup.tools.empty() || setup.output_transcription ||
-                               !setup.transcription_model.empty() || setup.resume || !setup.output_audio.empty()))
-    return bad(reason::realtime_request::transcription_setup_invalid);
+  const bool live_interactions = fact->endpoint == "live_interactions";
+  if (live_interactions) {
+    if (setup.output.empty()) return bad(reason::realtime_request::transcription_setup_invalid);
+    if (setup.resume) return unsupported(reason::realtime_request::resume_unsupported);
+    if (setup.interaction_id) {
+      if (!interaction_id_valid(*setup.interaction_id)) return bad(reason::realtime_request::interaction_id_invalid);
+      if (!setup.model.empty() && !token(setup.model)) return bad(reason::realtime_request::model_invalid);
+    } else if (!token(setup.model)) {
+      return bad(reason::realtime_request::model_invalid);
+    }
+    if (setup.input_mode && *setup.input_mode != "immediate" && *setup.input_mode != "silent")
+      return bad(reason::realtime_request::input_mode_invalid);
+    if (setup.previous_interaction_id && !interaction_id_valid(*setup.previous_interaction_id))
+      return bad(reason::realtime_request::interaction_id_invalid);
+    if (setup.api_revision && !header_token_valid(*setup.api_revision))
+      return bad(reason::realtime_request::api_revision_invalid);
+  } else {
+    // The model is a path segment at Google (`models/<model>`) and a query parameter at OpenAI.
+    if (!token(setup.model)) return bad(reason::realtime_request::model_invalid);
+    if (setup.output.empty() && (!setup.voice.empty() || !setup.instructions.empty() || !setup.tools.empty() || setup.output_transcription ||
+                                 !setup.transcription_model.empty() || setup.resume || !setup.output_audio.empty()))
+      return bad(reason::realtime_request::transcription_setup_invalid);
+    // Google Live turns its automatic activity detection off through the `realtimeInputConfig` option.
+    if (!setup.turn_detection && fact->shape == "google") return unsupported(reason::realtime_request::turn_detection_unsupported);
+  }
   if (!format_of(fact->audio_input, setup.input_audio) || !format_of(fact->audio_output, setup.output_audio))
     return bad(reason::realtime_request::audio_format_invalid);
-  // Google Live turns its automatic activity detection off through the `realtimeInputConfig` option.
-  if (!setup.turn_detection && fact->shape == "google") return unsupported(reason::realtime_request::turn_detection_unsupported);
   if (setup.voice.size() > 128 || setup.instructions.size() > descriptor.policy()->resources().request_bytes)
     return bad(reason::realtime_request::setup_bounds);
   for (const auto& tool : setup.tools)
@@ -582,6 +1013,7 @@ std::variant<Connection, Error> connect(const descriptor::ValidatedDescriptor& d
   // An OpenAI transcription session names its model in the session update.
   if (fact->shape == "openai") connection.url += setup.output.empty() ? std::string("?intent=transcription") : "?model=" + setup.model;
   if (auto& header = std::get<0>(credential)) connection.headers.push_back(std::move(*header));
+  if (live_interactions && setup.api_revision) connection.headers.emplace_back("api-revision", *setup.api_revision);
   for (const auto& header : fact->headers) connection.headers.push_back(header);
   return connection;
 }
@@ -589,6 +1021,7 @@ std::variant<Connection, Error> connect(const descriptor::ValidatedDescriptor& d
 std::unique_ptr<Codec> make_codec(const descriptor::ValidatedDescriptor& descriptor, SemanticLimits limits) {
   const auto* fact = fact_of(descriptor);
   if (!fact) return nullptr;
+  if (fact->endpoint == "live_interactions") return std::make_unique<GoogleLiveInteractionsCodec>(descriptor, *fact, limits);
   if (fact->shape == "google") return std::make_unique<GoogleCodec>(descriptor, *fact, limits);
   if (fact->shape == "openai") return std::make_unique<OpenAICodec>(descriptor, *fact, limits);
   return nullptr;
@@ -619,6 +1052,9 @@ pricing::EndpointBound response_bound(const descriptor::ValidatedDescriptor& des
     return block(pricing::UnboundedBy::Unmodeled, "extensions", "the origin's realtime fact does not admit the setup's extensions");
   if (descriptor::openrouter_gateway(descriptor))
     return block(pricing::UnboundedBy::RouteCeiling, setup.model, "a realtime session at a routing gateway has no route ceiling to pin");
+  if (fact->endpoint == "live_interactions")
+    return block(pricing::UnboundedBy::Unmodeled, "live_interactions",
+                 "Live Interactions sessions are turnless and billed cumulatively by duration and tokens");
   if (setup.output.empty()) {
     const auto facts = transcription_facts(descriptor, setup);
     pricing::EndpointWorstCaseInput call;

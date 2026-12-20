@@ -539,6 +539,132 @@ int main(int argc, char** argv) {
     media_ring_fence(transport, d);
     ends_by_cause(transport, d);
     refused_setup(transport, d);
+
+    // Live Interactions (D8-rev2) session tests: 3-lane pacing, idle keepalive, StatusUpdate renew, and clean reconnect handoff.
+    {
+      const auto live_descriptor = [&](const std::string& connect_path = "/v1beta/interactions/live") {
+        const std::string origin = "http://127.0.0.1:" + std::to_string(g_peer->port);
+        auto parsed = json::parse(config_defaults::descriptor_policy_json);
+        CHECK(std::holds_alternative<json::Document>(parsed));
+        std::string text = "{";
+        for (auto member : std::get<json::Document>(parsed).root().members()) {
+          if (text.size() > 1) text += ',';
+          text += json::quote(member.key) + ":" +
+                  (member.key == "endpoints"
+                       ? std::string(R"([{"endpoint":"live_interactions","shape":"google","origins":[)") + json::quote(origin) +
+                             R"(],"paths":{"connect":)" + json::quote(connect_path) + R"(,"create_auth_token":"/t","delete_auth_token":"/t/{id}"},"auth":"x-goog-api-key",)" +
+                             google_audio + R"(,"close_codes":[{"code":1007,"status":400}]}])"
+                       : member.value.dump());
+        }
+        auto policy = descriptor::load_policy(text + "}", config_defaults::codec_defaults_json);
+        CHECK(std::holds_alternative<descriptor::PolicySnapshot>(policy));
+        auto loaded = descriptor::load(
+            R"({"descriptor_version":1,"revision":1,"id":"live-local","family":"google.interactions","connection":{"base_url":)" +
+                json::quote(origin) + R"(,"paths":{"buffered":"/v1beta/interactions","streaming":"/v1beta/interactions"}}})",
+            std::get<descriptor::PolicySnapshot>(policy));
+        CHECK(std::holds_alternative<descriptor::ValidatedDescriptor>(loaded));
+        return std::get<descriptor::ValidatedDescriptor>(std::move(loaded));
+      };
+
+      const auto dl = live_descriptor();
+      realtime::Setup s;
+      s.model = "gemini-live-duplex-1";
+      realtime::Options opts;
+      opts.video_min_interval = 400ms;
+      opts.idle_keepalive_interval = 60ms;
+      opts.idle_keepalive_chunk = 20ms;
+      std::atomic<int> renew_calls{0};
+      opts.renew = [&](const Usage& u) {
+        ++renew_calls;
+        // Refuse on the second cumulative renewal (`total_audio_seconds: 6`).
+        if (const auto it = u.extra.find("total_audio_seconds"); it != u.extra.end() && it->second.value >= 6) return false;
+        return true;
+      };
+      const auto before = received().size();
+      auto session = opened(transport, dl, opts, s);
+      // 1. Burst 5 VideoFrames on "camera" -> 1st flushes immediately, next 3 dropped (coalesced), 5th waits for video_min_interval.
+      const std::string jpeg_b64 = base64_encode(std::string("\xff\xd8\xff\xd9", 4));
+      for (int i = 0; i < 5; ++i) CHECK(session.send(realtime::video(jpeg_b64, "camera")));
+      // Control still goes immediately.
+      CHECK(session.send(realtime::ActivityStart{}));
+      CHECK(session.send(realtime::Text{"bill"}));
+      // Expect Ready, AudioDelta, Transcripts, StatusUpdate (5s triggers renew -> true).
+      bool saw_status = false, saw_audio = false;
+      for (int i = 0; i < 20; ++i) {
+        auto ev = session.next_event(2s);
+        if (!ev) break;
+        if (std::holds_alternative<realtime::AudioDelta>(*ev)) saw_audio = true;
+        if (const auto* st = std::get_if<realtime::StatusUpdate>(&*ev); st && !st->terminal) {
+          saw_status = true;
+          break;
+        }
+      }
+      CHECK(saw_audio && saw_status && renew_calls.load() == 1);
+      // Wait past keepalive interval via next_event so zero-PCM keepalive fires at least once, and final pending video frame flushes.
+      CHECK(!session.next_event(150ms));
+      // Trigger terminal StatusUpdate (6s -> renew returns false -> lease_refused).
+      CHECK(session.send(realtime::Complete{}));
+      CHECK(!session.send(realtime::video(jpeg_b64, "camera")));
+      const auto out = ended_within(session);
+      CHECK(out.error && out.error->reason == "runtime.realtime.lease_refused");
+      CHECK(renew_calls.load() == 2 && out.video_dropped >= 3);
+      const auto seen = recorded(received, [&](const std::vector<std::string>& events) {
+        return std::count(events.begin() + static_cast<std::ptrdiff_t>(before), events.end(), "input.audio.append") >= 1;
+      });
+      CHECK(std::count(seen.begin() + static_cast<std::ptrdiff_t>(before), seen.end(), "input.video.append") <= 2);
+      CHECK(std::count(seen.begin() + static_cast<std::ptrdiff_t>(before), seen.end(), "input.audio.append") >= 1);
+
+      // 2. Clean WS close 1000 after `interaction.requires_reconnection` is not an error.
+      const auto dl_rec = live_descriptor("/realtime/live-reconnect");
+      auto rec_sess = opened(transport, dl_rec, realtime::Options{}, s);
+      const auto drain = await<realtime::DrainNotice>(rec_sess);
+      CHECK(drain && drain->reconnect_required && drain->continuation_token == "cont-local-1");
+      const auto rec_out = ended_within(rec_sess);
+      CHECK(rec_out.reconnect_required && !rec_out.error && rec_out.clean && rec_out.close_code == 1000);
+
+      // 3. Concurrent send(VideoFrame) wakes blocked next_event() so throttled video flushes promptly without stalling.
+      realtime::Options wake_opts;
+      wake_opts.video_min_interval = 60ms;
+      auto wake_sess = opened(transport, dl, wake_opts, s);
+      CHECK(await<realtime::Ready>(wake_sess).has_value());
+      const auto init_before = received().size();
+      CHECK(wake_sess.send(realtime::video(jpeg_b64, "wake_cam")));
+      (void)recorded(received, [&](const std::vector<std::string>& events) {
+        return std::count(events.begin() + static_cast<std::ptrdiff_t>(init_before), events.end(), "input.video.append") >= 1;
+      });
+      const auto wake_before = received().size();
+      std::thread waiter([&] { (void)wake_sess.next_event(4s); });
+      std::this_thread::sleep_for(20ms);
+      const auto t_wake_send = std::chrono::steady_clock::now();
+      CHECK(wake_sess.send(realtime::video(jpeg_b64, "wake_cam")));
+      (void)recorded(received, [&](const std::vector<std::string>& events) {
+        return std::count(events.begin() + static_cast<std::ptrdiff_t>(wake_before), events.end(), "input.video.append") >= 1;
+      });
+      CHECK(std::chrono::steady_clock::now() - t_wake_send < 1500ms);
+      wake_sess.close();
+      waiter.join();
+      (void)wake_sess.join();
+
+      // 4. OpenAI Realtime Cancel{} sends response.cancel and leaves idle keepalive enabled; close() with active keepalive finishes cleanly without spinning.
+      realtime::Options oai_opts;
+      oai_opts.idle_keepalive_interval = 40ms;
+      oai_opts.idle_keepalive_chunk = 20ms;
+      realtime::Setup oai_s;
+      oai_s.model = "gpt-realtime";
+      const auto oai_before = received().size();
+      auto oai_sess = opened(transport, local(), oai_opts, oai_s);
+      CHECK(await<realtime::Ready>(oai_sess).has_value());
+      CHECK(oai_sess.send(realtime::Cancel{}));
+      CHECK(!oai_sess.next_event(100ms).has_value());
+      const auto oai_seen = recorded(received, [&](const std::vector<std::string>& events) {
+        return std::count(events.begin() + static_cast<std::ptrdiff_t>(oai_before), events.end(), "input_audio_buffer.append") >= 1;
+      });
+      CHECK(std::count(oai_seen.begin() + static_cast<std::ptrdiff_t>(oai_before), oai_seen.end(), "input_audio_buffer.append") >= 1);
+      oai_sess.close();
+      CHECK(!oai_sess.next_event(200ms).has_value());
+      (void)oai_sess.join();
+    }
+
     g_peer = nullptr;
     std::cout << "realtime session properties passed\n";
     return 0;

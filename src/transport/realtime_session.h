@@ -45,7 +45,8 @@ struct Options {
   // Queued inbound events other than model audio, in bytes of what they hold (a finished turn holds its audio again, in
   // base64, which is why the default is twice the audio bound).
   std::size_t inbound_event_bytes = config_defaults::defaults_realtime_inbound_event_bytes;
-  // Called after each committed turn with its usage; false ends the session. It runs on an I/O thread: no blocking.
+  // Called after each committed turn (or StatusUpdate carrying cumulative usage) with its usage; false ends the session.
+  // Runs on an I/O thread: no blocking.
   std::function<bool(const Usage&)> renew{};
   // An extra trust anchor (tests, private CAs).
   std::string ca_file{};
@@ -57,6 +58,11 @@ struct Options {
   // from an I/O thread or from a task of it, they refuse at once instead (see Session). Empty: only the I/O-thread
   // check applies.
   std::shared_ptr<runtime::Executor> executor{};
+  // Minimum interval between flushed VideoFrame transmissions per `stream_id` (Lane 3 latest-wins).
+  std::chrono::milliseconds video_min_interval{1000};
+  // When > 0, sends a zero-PCM keepalive chunk after this idle duration while Lane 2 audio ring is empty (0 = disabled).
+  std::chrono::milliseconds idle_keepalive_interval{0};
+  std::chrono::milliseconds idle_keepalive_chunk{100};
 };
 struct Outcome {
   // Why the session ended early: a refused setup, a lease refusal, an inbound overflow, a protocol or transport
@@ -71,6 +77,10 @@ struct Outcome {
   bool clean = false;
   // Outbound audio the ring dropped, in bytes.
   std::uint64_t media_dropped = 0;
+  // Outbound VideoFrame events superseded before transmission by a newer frame on the same stream.
+  std::uint64_t video_dropped = 0;
+  // True when `interaction.requires_reconnection` was observed before close.
+  bool reconnect_required = false;
 };
 
 struct SessionState;

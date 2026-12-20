@@ -601,10 +601,23 @@ CostEstimate estimate_usage(const descriptor::ModelCatalogue& catalogue, std::st
        (selection.price.ceiling_output && ceiling_below_listed(*entry, TokenSide::Output, *selection.price.ceiling_output, service_tier, input_length)));
   // A transcription turn of a realtime session reports the length of the utterance it billed (OpenAI's `seconds`).
   // Without a token counter beside it the turn bills no tokens, which the entry must state as declared zeros.
+  // A Live Interactions session reports hybrid cumulative wall-clock buckets (`total_audio_seconds`,
+  // `total_audio_video_seconds`, `total_standby_seconds`) alongside optional text/cached/reasoning token counters.
   const auto seconds = usage.extra.find(std::string(seconds_counter));
+  const std::pair<std::string_view, std::string_view> live_modes[]{
+      {"total_audio_seconds", "audio"},
+      {"total_audio_video_seconds", "audio_video"},
+      {"total_standby_seconds", "standby"},
+  };
+  const bool live_duration = std::any_of(std::begin(live_modes), std::end(live_modes),
+                                         [&](const auto& pair) { return usage.extra.contains(std::string(pair.first)); });
   const bool tokens_reported = usage.input_total || usage.input_uncached || usage.cache_read || usage.cache_write || usage.output_total || usage.reasoning;
   const bool by_seconds = seconds != usage.extra.end();
   if (by_seconds && !tokens_reported) rules.input = rules.output = false;
+  if (live_duration) {
+    rules.input = usage.input_total || usage.input_uncached || usage.cache_read || usage.cache_write;
+    rules.output = usage.output_total || usage.reasoning;
+  }
   auto summed = detail::usage_sum(selection, usage, rules);
   if (by_seconds) {
     if (!tokens_reported) {
@@ -617,6 +630,19 @@ CostEstimate estimate_usage(const descriptor::ModelCatalogue& catalogue, std::st
     if (seconds->second.value) {
       if (const auto rate = item_price(*entry, second_unit, {}, service_tier, input_length)) summed.sum += Wide::product(seconds->second.value, rate->first);
       else { summed.unpriced.emplace_back(second_unit); summed.complete = false; }
+    }
+  }
+  if (live_duration) {
+    for (const auto& [counter_key, mode_val] : live_modes) {
+      const auto found = usage.extra.find(std::string(counter_key));
+      if (found == usage.extra.end() || !found->second.value) continue;
+      const std::vector<std::pair<std::string, std::string>> dims{{"mode", std::string(mode_val)}};
+      if (const auto rate = item_price(*entry, second_unit, dims, service_tier, input_length))
+        summed.sum += Wide::product(found->second.value, rate->first);
+      else {
+        summed.unpriced.emplace_back(std::string(second_unit) + "[mode=" + std::string(mode_val) + "]");
+        summed.complete = false;
+      }
     }
   }
   out.assumptions = std::move(summed.assumptions);

@@ -668,6 +668,10 @@ bool configuration_digest(const descriptor::ValidatedDescriptor& descriptor, con
     hash.number(request.store.has_value()); if (request.store) hash.number(*request.store);
     hash.number(request.video_task.has_value()); if (request.video_task) hash.text(*request.video_task);
   }
+  if (request.input_mode) {
+    hash.text("sp.interactions.input_mode.v1");
+    hash.text(*request.input_mode);
+  }
   extensions_digest(hash, descriptor, request.extensions);
   return hash.finish(digest);
 }
@@ -824,13 +828,14 @@ NativeContext::NativeContext(const descriptor::ValidatedDescriptor& descriptor, 
   // A continued interaction's history is held by the service, so its output has no client-held replay authority;
   // neither has a stored interaction read back by id.
   interaction_lifecycle_ = static_cast<std::uint8_t>(request.lifecycle);
-  if (request.previous_interaction_id || request.lifecycle != interactions::Lifecycle::Create) replay_eligible_ = false;
-  if (valid_) {
-    client_tools_.reserve(request.tools.size());
-    for (const auto& tool : request.tools) client_tools_.push_back(tool.name);
-    std::sort(client_tools_.begin(), client_tools_.end());
-    bind_history(request.messages);
-  }
+  if (request.previous_interaction_id || request.lifecycle != interactions::Lifecycle::Create ||
+      (request.allow_empty_input && request.messages.empty()))
+    replay_eligible_ = false;
+  if (!valid_ || request.lifecycle != interactions::Lifecycle::Create) return;
+  client_tools_.reserve(request.tools.size());
+  for (const auto& tool : request.tools) client_tools_.push_back(tool.name);
+  std::sort(client_tools_.begin(), client_tools_.end());
+  bind_history(request.messages);
 }
 NativeContext::NativeContext(const descriptor::ValidatedDescriptor& descriptor, const chat::Request& request, const descriptor::EffectiveChoices& choices, bool streaming)
     : family_(Family::Chat), model_(request.model), route_(bound_route(descriptor, streaming, request.model)),
@@ -960,7 +965,8 @@ InterfaceContract core_interface_contract() noexcept {
       capability::TransportConnectionCache | capability::ModelControlFacts | capability::TypedToolChoice |
       capability::RealtimeRuntimeDefaults | capability::ChatVoiceId | capability::PricedExtensions | capability::EndpointTierAndPin |
       capability::RealtimeResponseBound | capability::CachedAudioPrice | capability::DecisionAssets | capability::ProviderFileShape |
-      capability::GatewayEndpointRows | capability::ResponseTrailers | capability::ResponsesPersistentAndLifecycle;
+      capability::GatewayEndpointRows | capability::ResponseTrailers | capability::ResponsesPersistentAndLifecycle |
+      capability::LiveInteractionsDuplex;
   if (json::retained_size_contract() == 1) capabilities |= capability::RetainedJsonSize;
   if (custody_ops::available()) capabilities |= capability::HostArchiveCustody;
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)

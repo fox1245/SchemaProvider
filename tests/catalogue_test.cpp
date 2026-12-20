@@ -93,6 +93,10 @@ void builtin_catalogue_is_data() {
     CHECK(policy && policy->control_value_admitted("openai.responses", "https://api.openai.com", "gpt-6.1-terra", Control::ServiceTier, "ultrafast") == std::nullopt);
     const auto omni = builtin->find("google.generate", "https://generativelanguage.googleapis.com", "gemini-omni-1.1-flash");
     CHECK(omni.entry && omni.relation == ModelRelation::Exact && !omni.family_listed);
+    const auto live1 = builtin->find("google.generate", "https://generativelanguage.googleapis.com", "gemini-live-1");
+    CHECK(live1.entry && live1.relation == ModelRelation::Exact && live1.family_listed && live1.entry->context_window == 131072u);
+    const auto duplex = builtin->find("google.interactions", "https://generativelanguage.googleapis.com", "gemini-live-duplex-1");
+    CHECK(duplex.entry && duplex.relation == ModelRelation::Exact && duplex.family_listed && duplex.entry->context_window == 65536u);
     // The canonical text reads back as the same catalogue.
     auto again = load_catalogue(builtin->to_json());
     CHECK(std::holds_alternative<CatalogueSnapshot>(again) && std::get<CatalogueSnapshot>(again)->digest() == builtin->digest());
