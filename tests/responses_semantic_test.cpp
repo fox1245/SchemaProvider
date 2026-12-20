@@ -1634,7 +1634,8 @@ void persistent_and_lifecycle_contracts() {
     cli.hosted_tools = {responses::VideoReadTool{"client"}};
     cli.messages = {Message{"", Role::User, {Text{"inspect"}, Media::file(MediaKind::Video, "vid_local_1", "video/mp4")}}};
     const auto cli_enc = encoded_ok(desc(), cli);
-    const auto cli_vref = parse(cli_enc.body).root().get("input").at(0).get("content").at(1);
+    const auto cli_wire = parse(cli_enc.body);
+    const auto cli_vref = cli_wire.root().get("input").at(0).get("content").at(1);
     CHECK(cli_vref.get("execution").as_string() == "client" && cli_vref.get("video_id").as_string() == "vid_local_1");
 
     const std::string meta_call = R"({"id":"vm_1","call_id":"call_vm","execution":"client","type":"video_metadata_call","video_id":"vid_local_1"})";

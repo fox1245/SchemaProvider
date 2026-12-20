@@ -520,14 +520,16 @@ void endpoint_members_cover_encoders() {
     const auto opened_live = codec->open(live);
     CHECK(std::holds_alternative<std::vector<realtime::Frame>>(opened_live));
     for (const auto& frame : std::get<std::vector<realtime::Frame>>(opened_live)) {
-      for (auto member : document(frame.data)->root().members()) written["live_interactions"].insert(std::string(member.key));
+      const auto doc = document(frame.data);
+      for (auto member : doc->root().members()) written["live_interactions"].insert(std::string(member.key));
     }
     realtime::Setup conn;
     conn.interaction_id = "int_live"; conn.connect_background = true;
     const auto opened_conn = codec->open(conn);
     CHECK(std::holds_alternative<std::vector<realtime::Frame>>(opened_conn));
     for (const auto& frame : std::get<std::vector<realtime::Frame>>(opened_conn)) {
-      for (auto member : document(frame.data)->root().members()) written["live_interactions"].insert(std::string(member.key));
+      const auto doc = document(frame.data);
+      for (auto member : doc->root().members()) written["live_interactions"].insert(std::string(member.key));
     }
   }
 
