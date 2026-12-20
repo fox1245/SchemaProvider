@@ -420,7 +420,7 @@ add_library(sp_codecs src/codecs/accumulator.cpp src/codecs/request_routing.cpp 
             src/codecs/moderation.cpp src/codecs/moderation_request.cpp src/codecs/speech.cpp src/codecs/speech_request.cpp
             src/codecs/transcription.cpp src/codecs/transcription_request.cpp src/codecs/jobs.cpp src/codecs/jobs_request.cpp
             src/codecs/videos_request.cpp src/codecs/realtime.cpp src/codecs/files.cpp src/codecs/files_request.cpp
-            src/codecs/batches.cpp src/codecs/batches_request.cpp src/codecs/stores.cpp src/codecs/stores_request.cpp src/codecs/tokens.cpp src/codecs/tokens_request.cpp src/codecs/webhooks.cpp src/codecs/interaction_jobs.cpp
+            src/codecs/batches.cpp src/codecs/batches_request.cpp src/codecs/stores.cpp src/codecs/stores_request.cpp src/codecs/tokens.cpp src/codecs/tokens_request.cpp src/codecs/webhooks.cpp src/codecs/interaction_jobs.cpp src/codecs/response_jobs.cpp
             src/codecs/generations.cpp src/codecs/generations_request.cpp
             src/codecs/endpoint.cpp)
 target_compile_options(sp_codecs PRIVATE ${SP_WARNING_OPTIONS})

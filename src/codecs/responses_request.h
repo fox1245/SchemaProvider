@@ -13,6 +13,7 @@ struct ToolDefinition {
 };
 struct ReasoningOptions {
   std::optional<std::string> effort, summary;
+  std::optional<std::string> persistent_deadline, context, mode;
 };
 // The service's enumerations (sizes, qualities, environments, ...) are sent as given: the SDK checks their
 // syntax, and the service decides which values a model accepts.
@@ -75,10 +76,16 @@ struct OpenRouterServerTool { std::string type; std::shared_ptr<const json::Docu
 // generic server tool and declare the schema of those members (#32), so a new provider tool needs a data update, not
 // an SDK release, and nothing the policy does not name is sent.
 struct GenericHostedTool { std::string type; std::shared_ptr<const json::Document> options; };
+// Persistent reasoning clock tool: {"type": "clock"}.
+struct ClockTool {};
+// Video reading tool: {"type": "video_read", "execution": "server" | "client"}.
+struct VideoReadTool {
+  std::string execution = "server";
+};
 // New alternatives go at the end: the configuration digest binds the index.
 using HostedTool = std::variant<WebSearchTool, ImageGenerationTool, FileSearchTool, ToolSearchTool, ShellTool,
                                 CodeInterpreterTool, McpTool, ComputerTool, ComputerUsePreviewTool, OpenRouterServerTool,
-                                GenericHostedTool>;
+                                GenericHostedTool, ClockTool, VideoReadTool>;
 // The type a hosted tool has on the wire, which its per-use fee is listed under in the catalogue (`tool:<type>`). The
 // view borrows from the tool.
 std::string_view tool_type(const HostedTool&) noexcept;
@@ -105,6 +112,7 @@ struct ToolChoice {
 enum class OutputModality { Text, Image };
 enum class Verbosity { Low, Medium, High };
 enum class Truncation { Disabled, Auto };
+enum class Lifecycle : std::uint8_t { Create, Get, Cancel, Delete };
 enum class Include {
   ReasoningEncryptedContent, WebSearchSources, FileSearchResults,
   MessageOutputTextLogprobs, ComputerCallOutputImageUrl, CodeInterpreterCallOutputs
@@ -150,6 +158,11 @@ struct Request {
   // What the model may call. `required_tool` stays the short form of a Function choice; setting both is refused. Like
   // `required_tool`, it is a choice of one turn and is not bound into native replay.
   std::optional<ToolChoice> tool_choice;
+  // Run as a background response (POST /v1/responses with background: true).
+  std::optional<bool> background;
+  // Create runs a response; Get, Cancel and Delete operate on `response_id` with empty messages and no stream.
+  Lifecycle lifecycle = Lifecycle::Create;
+  std::string response_id;
 
   static Request simple(std::string model_name, std::string user_prompt,
                         std::optional<uint64_t> max_tokens = std::nullopt,

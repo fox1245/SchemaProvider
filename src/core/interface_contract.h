@@ -125,12 +125,17 @@ inline constexpr std::uint64_t GatewayEndpointRows = 1ULL << 29;
 // carries `max_trailer_bytes`. A library built before the members has smaller transport structs, which a consumer
 // built with this header would read past, so it lacks this bit and require_interface_contract refuses it.
 inline constexpr std::uint64_t ResponseTrailers = 1ULL << 30;
+// responses::ReasoningOptions carries `persistent_deadline`/`context`/`mode`, HostedTool carries ClockTool and
+// VideoReadTool, responses::Request carries `background`/`lifecycle`/`response_id`, and pricing::ModelPrice carries
+// `cache_write_12h`. A library built before the members has smaller structs, which a consumer built with this header
+// would read past, so it lacks this bit and require_interface_contract refuses it.
+inline constexpr std::uint64_t ResponsesPersistentAndLifecycle = 1ULL << 31;
 inline constexpr std::uint64_t RequiredProvider = TypedRuntime | PreparedAdmission |
     NullableUsage | All5Native | TrustedArchive | OrderedWireEvents | NativeSocketRuntime |
     RetainedJsonSize | CompleteAttemptEvidence | OpenRouterRoutingMaxPrice | ErrorReason | PolicyAdmittedExtensions |
     CompletionSecret | PartCacheMarks | ServedByUpstream | TransportConnectionCache | ModelControlFacts | TypedToolChoice |
     RealtimeRuntimeDefaults | ChatVoiceId | PricedExtensions | EndpointTierAndPin | RealtimeResponseBound | CachedAudioPrice | DecisionAssets | ProviderFileShape |
-    GatewayEndpointRows | ResponseTrailers;
+    GatewayEndpointRows | ResponseTrailers | ResponsesPersistentAndLifecycle;
 }
 InterfaceContract core_interface_contract() noexcept;
 std::uint32_t codec_interface_revision() noexcept;

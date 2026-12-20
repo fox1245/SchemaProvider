@@ -462,6 +462,24 @@ void hour_cache_writes() {
   CHECK(bound.total && bound.total->nano_usd == 6'000'000u + 150'000u);
 }
 
+void twelve_hour_cache_writes() {
+  const auto c = catalogue(R"({"version":1,"models":[
+    {"id":"vendor/12h","pricing":{"input":"0.000008","output":"0.00004","cache_read":"0.0000004","cache_write":"0.00001","cache_write_12h":"0.00002","input+272000":"0.000016","output+272000":"0.00006","cache_read+272000":"0.0000008","cache_write+272000":"0.00002","cache_write_12h+272000":"0.00004","input/fast":"0.000016","output/fast":"0.00008","cache_read/fast":"0.0000008","cache_write/fast":"0.00002","cache_write_12h/fast":"0.00004"}}]})");
+  const auto& entry = *c->entry("vendor/12h");
+  CHECK(pricing::price_of(entry).cache_write_12h == 20'000'000'000u);
+  CHECK(pricing::price_of(entry, "fast").cache_write_12h == 40'000'000'000u);
+  CHECK(pricing::price_of(entry, {}, 272'001).cache_write_12h == 40'000'000'000u);
+  const ServedModel model{"vendor/12h", "vendor/12h", ServedRelation::Exact};
+  // 700 uncached at 8e-6 (5.6e6), 300 writes at dearer 12h rate 2e-5 (6.0e6), 10 output at 4e-5 (4.0e5) = 12'000'000.
+  auto e = pricing::estimate(*c, "openai.responses", "", model, usage(1'000, 10, 0, 300));
+  CHECK(e.total && e.total->nano_usd == 12'000'000u &&
+        e.assumptions == std::vector<std::string>({"cache_write at cache_write_12h"}));
+  const auto bound = pricing::upper_bound(entry, {}, {1'000, 10, false, {}});
+  CHECK(bound.total && bound.total->nano_usd == 20'000'000u + 400'000u);
+  const auto fast_bound = pricing::upper_bound(entry, "fast", {1'000, 10, false, {}});
+  CHECK(fast_bound.total && fast_bound.total->nano_usd == 40'000'000u + 800'000u);
+}
+
 // The one model of an OpenRouter listing page, read as a refresh reads it, scoped to the listing's origin.
 constexpr std::string_view listing_origin = "https://openrouter.ai";
 descriptor::CatalogueSnapshot listed_model(const std::string& pricing_json) {
@@ -1622,7 +1640,8 @@ int main() {
       {"prices_from_entries", prices_from_entries}, {"estimates", estimates}, {"wide_products", wide_products}, {"bounds", bounds},
       {"bands", bands}, {"dearer_rates", dearer_rates}, {"unpriced_usage", unpriced_usage}, {"zero_rates", zero_rates},
       {"tier_reasons", tier_reasons}, {"usage_stage", usage_stage}, {"reservation_from_entry", reservation_from_entry},
-      {"skipped_prices", skipped_prices}, {"hour_cache_writes", hour_cache_writes}, {"left_out_units_refuse", left_out_units_refuse},
+      {"skipped_prices", skipped_prices}, {"hour_cache_writes", hour_cache_writes},
+      {"twelve_hour_cache_writes", twelve_hour_cache_writes}, {"left_out_units_refuse", left_out_units_refuse},
       {"override_keys_are_units", override_keys_are_units}, {"bands_count_every_input_token", bands_count_every_input_token},
       {"listed_overrides_bound_every_call", listed_overrides_bound_every_call}, {"item_rows_change_no_token_price", item_rows_change_no_token_price},
       {"item_prices", item_prices}, {"item_prices_follow_the_rows", item_prices_follow_the_rows}, {"variable_rows", variable_rows},

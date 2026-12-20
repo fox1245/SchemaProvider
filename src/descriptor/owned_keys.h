@@ -67,7 +67,7 @@ inline constexpr OwnedMember k_responses[] = {
     {"modalities", MemberRole::Written}, {"image_config", MemberRole::Written}, {"plugins", MemberRole::Written},
     {"messages", MemberRole::Alias}, {"contents", MemberRole::Alias}, {"stream_options", MemberRole::Alias},
     {"max_tokens", MemberRole::Alias}, {"max_completion_tokens", MemberRole::Alias},
-    {"extensions", MemberRole::Alias}, {"conversation", MemberRole::Held}, {"background", MemberRole::Held},
+    {"extensions", MemberRole::Alias}, {"conversation", MemberRole::Held}, {"background", MemberRole::Written},
     {"prompt", MemberRole::Held}, {"n", MemberRole::Reserved}, {"response_format", MemberRole::Reserved},
     {"stop", MemberRole::Reserved}, {"metadata", MemberRole::Reserved}, {"prompt_cache_key", MemberRole::Reserved},
     {"context_management", MemberRole::Reserved}, {"access_programs", MemberRole::Reserved},
