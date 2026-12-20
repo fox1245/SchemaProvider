@@ -657,10 +657,9 @@ bool Codec::terminal(json::Value resource, bool streaming) {
   if (status == "completed") kind = StopKind::EndTurn;
   else if (status == "requires_action") kind = StopKind::ToolUse;
   else if (status == "incomplete") kind = StopKind::MaxTokens;
-  // A background interaction that is still running: what it produced so far, and its id to retrieve it by. A stream
-  // does not end on a running interaction, and no terminal ends on a failure-class word (`cancelled` answers a cancel
-  // request here).
-  else if (status == "in_progress" || status == "queued") {
+  // A background interaction that is still running or a live session awaiting connection: what it produced so far,
+  // and its id to retrieve or connect to it by. A stream does not end on these statuses.
+  else if (status == "in_progress" || status == "queued" || status == "idle") {
     if (streaming) return fail(ErrorKind::Unsupported, reason::interactions::terminal_status_unsupported);
     kind = StopKind::Pending;
   } else if (status != "cancelled" && descriptor::failure_stop(status))

@@ -1032,12 +1032,219 @@ void live_cached_audio_turns() {
   CHECK(!contradicted.total && contradicted.unpriced == std::vector<std::string>({"input"}) && contradicted.lower_bound);
 }
 
+void live_duplex_interactions() {
+  const auto d = descriptor::presets::google_interactions();
+  const auto policy = descriptor::builtin_policy();
+  const auto* fact = policy->endpoint("live_interactions", "https://generativelanguage.googleapis.com");
+  CHECK(fact && fact->paths.size() == 3 && fact->auth == "x-goog-api-key");
+
+  // 1-step connection with API key & optional api-revision.
+  realtime::Setup s;
+  s.model = "gemini-live-duplex-1";
+  s.instructions = "Be concise.";
+  s.voice = "Puck";
+  s.turn_detection = false;
+  s.input_mode = "immediate";
+  s.api_revision = "v1alpha";
+  s.standby_idle_timeout_seconds = 30;
+  s.thinking_level = "low";
+  s.thinking_summaries = true;
+  s.max_output_tokens = 256;
+  s.tools = {realtime::Tool{"lookup", "Find item", document(R"({"type":"object"})")}};
+
+  const auto conn = realtime::connect(d, s, "AIza-test-key");
+  CHECK(std::holds_alternative<realtime::Connection>(conn));
+  const auto& c = std::get<realtime::Connection>(conn);
+  CHECK(c.url == "wss://generativelanguage.googleapis.com/v1beta/interactions/live");
+  bool has_key = false, has_rev = false, has_auth = false;
+  for (const auto& [k, v] : c.headers) {
+    if (k == "x-goog-api-key" && v == "AIza-test-key") has_key = true;
+    if (k == "api-revision" && v == "v1alpha") has_rev = true;
+    if (k == "Authorization" || k == "authorization") has_auth = true;
+  }
+  CHECK(has_key && has_rev && !has_auth);
+
+  // 2-step connection with ephemeral auth_tokens/... in x-goog-api-key and empty model.
+  realtime::Setup s2;
+  s2.interaction_id = "int_duplex_123=";
+  s2.connect_background = true;
+  const auto conn2 = realtime::connect(d, s2, "auth_tokens/ephemeral_hex_42");
+  CHECK(std::holds_alternative<realtime::Connection>(conn2));
+  const auto& c2 = std::get<realtime::Connection>(conn2);
+  bool has_ephem = false;
+  for (const auto& [k, v] : c2.headers) {
+    if (k == "x-goog-api-key" && v == "auth_tokens/ephemeral_hex_42") has_ephem = true;
+    if (k == "Authorization" || k == "authorization") CHECK(false);
+  }
+  CHECK(has_ephem);
+
+  // Refusals: empty output (no transcription mode on live_interactions), bad interaction_id, bad input_mode, resume.
+  {
+    auto bad_out = s; bad_out.output.clear();
+    CHECK(std::get<Error>(realtime::connect(d, bad_out, "k")).reason == "request.realtime.transcription_setup_invalid");
+    auto bad_id = s2; bad_id.interaction_id = "../escape";
+    CHECK(std::get<Error>(realtime::connect(d, bad_id, "k")).reason == "request.realtime.interaction_id_invalid");
+    auto bad_mode = s; bad_mode.input_mode = "queued";
+    CHECK(std::get<Error>(realtime::connect(d, bad_mode, "k")).reason == "request.realtime.input_mode_invalid");
+    auto bad_rev = s; bad_rev.api_revision = "bad rev with space";
+    CHECK(std::get<Error>(realtime::connect(d, bad_rev, "k")).reason == "request.realtime.api_revision_invalid");
+    auto bad_res = s; bad_res.resume = "handle";
+    CHECK(std::get<Error>(realtime::connect(d, bad_res, "k")).reason == "request.realtime.resume_unsupported");
+  }
+
+  // response_bound refuses turnless live_interactions.
+  const auto bound = realtime::response_bound(d, s, {}, *descriptor::builtin_catalogue());
+  CHECK(!bound.total && bound.unbounded.size() == 1 && bound.unbounded[0].by == pricing::UnboundedBy::Unmodeled &&
+        bound.unbounded[0].subject == "live_interactions");
+
+  // Open frames: 1-step interaction.create (`speech_config` is a list of objects, `vad_mode` is "manual").
+  auto codec = realtime::make_codec(d);
+  CHECK(codec);
+  const auto open1 = frames_of(codec->open(s));
+  CHECK(open1.size() == 1);
+  const auto j1 = document(open1[0])->root();
+  CHECK(j1.get("event_type").as_string() == "interaction.create");
+  CHECK(j1.get("model").as_string() == "gemini-live-duplex-1");
+  CHECK(!j1.get("store").as_bool());
+  CHECK(j1.get("input_mode").as_string() == "immediate");
+  const auto gc = j1.get("generation_config");
+  CHECK(gc.get("speech_config").is_array() && gc.get("speech_config").at(0).get("voice").as_string() == "Puck");
+  CHECK(gc.get("audio_config").get("vad_mode").as_string() == "manual");
+  CHECK(gc.get("audio_config").get("standby_config").get("idle_timeout_seconds").as_uint() == 30u);
+  CHECK(gc.get("thinking_level").as_string() == "low");
+  CHECK(gc.get("thinking_summaries").as_string() == "auto");
+  CHECK(gc.get("max_output_tokens").as_uint() == 256u);
+
+  // Open frames: 2-step interaction.connect.
+  auto codec2 = realtime::make_codec(d);
+  const auto open2 = frames_of(codec2->open(s2));
+  CHECK(open2.size() == 1);
+  const auto j2 = document(open2[0])->root();
+  CHECK(j2.get("event_type").as_string() == "interaction.connect" && j2.get("id").as_string() == "int_duplex_123=" &&
+        j2.get("background").as_bool());
+
+  // Outbound encoding across all Live Interactions client events & encode_batch.
+  const std::string audio_frame = frames_of(codec->encode(realtime::Audio{std::string(4, '\x01')})).at(0);
+  const auto aj = document(audio_frame)->root();
+  CHECK(aj.get("event_type").as_string() == "input.audio.append" && aj.get("data").is_string() && !aj.get("mime_type").valid());
+  CHECK(document(frames_of(codec->encode(realtime::EndAudio{})).at(0))->root().get("event_type").as_string() == "input.audio.stop");
+  CHECK(document(frames_of(codec->encode(realtime::ActivityStart{})).at(0))->root().get("event_type").as_string() == "input.audio.activity_start");
+  CHECK(document(frames_of(codec->encode(realtime::ActivityEnd{})).at(0))->root().get("event_type").as_string() == "input.audio.activity_end");
+
+  const std::string tiny_jpeg_b64 = base64_encode(std::string("\xff\xd8\xff\xd9", 4));
+  const auto vj = document(frames_of(codec->encode(realtime::video(tiny_jpeg_b64, "screen", "image/jpeg"))).at(0))->root();
+  CHECK(vj.get("event_type").as_string() == "input.video.append" && vj.get("stream_id").as_string() == "screen" &&
+        vj.get("mime_type").as_string() == "image/jpeg" && vj.get("data").as_string() == tiny_jpeg_b64);
+  CHECK(std::get<Error>(codec->encode(realtime::VideoFrame{"not-base64!", "image/jpeg", "camera"})).reason ==
+        "request.realtime.video_frame_invalid");
+  CHECK(std::get<Error>(codec->encode(realtime::VideoFrame{tiny_jpeg_b64, "video/mp4", "camera"})).reason ==
+        "request.realtime.video_frame_invalid");
+
+  CHECK(document(frames_of(codec->encode(realtime::Text{"hi"})).at(0))->root().get("event_type").as_string() == "input");
+  const auto fr = document(frames_of(codec->encode(realtime::ToolResult{"call_1", "lookup", document(R"({"ok":true})"), true})).at(0))->root();
+  CHECK(fr.get("event_type").as_string() == "function_result" && fr.get("is_error").as_bool());
+  CHECK(document(frames_of(codec->encode(realtime::UpdateConfig{"New inst", {}})).at(0))->root().get("event_type").as_string() ==
+        "interaction.update");
+  CHECK(std::get<Error>(codec->encode(realtime::UpdateConfig{})).reason == "request.realtime.update_config_empty");
+  CHECK(document(frames_of(codec->encode(realtime::Complete{})).at(0))->root().get("event_type").as_string() == "interaction.complete");
+  CHECK(document(frames_of(codec->encode(realtime::Cancel{})).at(0))->root().get("event_type").as_string() == "interaction.cancel");
+  CHECK(document(frames_of(codec->encode(realtime::Disconnect{})).at(0))->root().get("event_type").as_string() == "interaction.disconnect");
+  CHECK(frames_of(codec->encode(realtime::Respond{})).empty());
+
+  const auto batched = frames_of(codec->encode_batch({realtime::ActivityStart{}, realtime::Text{"hello"}, realtime::ActivityEnd{}}));
+  CHECK(batched.size() == 1 && document(batched[0])->root().get("events").is_array() && document(batched[0])->root().get("events").size() == 3);
+
+  // Legacy codecs refuse VideoFrame & live_interactions-only commands.
+  auto legacy_g = realtime::make_codec(descriptor::presets::google_generate());
+  auto legacy_o = realtime::make_codec(descriptor::presets::openai_chat());
+  CHECK(std::get<Error>(legacy_g->encode(realtime::video(tiny_jpeg_b64))).reason == "request.realtime.video_unsupported");
+  CHECK(std::get<Error>(legacy_o->encode(realtime::video(tiny_jpeg_b64))).reason == "request.realtime.video_unsupported");
+  CHECK(std::get<Error>(legacy_g->encode(realtime::Disconnect{})).reason == "request.realtime.command_unsupported");
+  CHECK(std::get<Error>(legacy_o->encode(realtime::Disconnect{})).reason == "request.realtime.command_unsupported");
+
+  // Decode single + batched server frames covering all 20 server event types.
+  const std::string srv_audio_b64 = base64_encode(std::string(32, '\x05'));
+  const std::string batch_payload =
+      std::string(R"({"events":[)") +
+      R"({"event_type":"interaction.created","interaction_id":"int_live_9"},)" +
+      R"({"event_type":"interaction.connected","interaction_id":"int_live_9"},)" +
+      R"({"event_type":"media.active","reason":"speech_detected"},)" +
+      R"({"event_type":"output.transcript.start","transcript_id":"t_user","source":"user","stream_id":"mic"},)" +
+      R"({"event_type":"output.transcript.delta","transcript_id":"t_user","text":"hel","transcription_type":"interim"},)" +
+      R"({"event_type":"output.transcript.delta","transcript_id":"t_user","text":"","transcription_type":"interim"},)" +
+      R"({"event_type":"output.transcript.stop","transcript_id":"t_user"},)" +
+      R"({"event_type":"output.audio.start","stream_id":"spk","mime_type":"audio/pcm;rate=24000"},)" +
+      R"({"event_type":"output.audio.append","stream_id":"spk","data":")" + srv_audio_b64 + R"("},)" +
+      R"({"event_type":"output.audio.stop","stream_id":"spk"},)" +
+      R"({"event_type":"output.interrupted"},)" +
+      R"({"event_type":"function_call","call_id":"fc_1","name":"lookup","arguments":{"q":"a"}},)" +
+      R"({"event_type":"media.standby","reason":"idle_timeout"},)" +
+      R"({"event_type":"step.start","index":0,"step":{"type":"model_output"}},)" +
+      R"({"event_type":"step.delta","index":0,"delta":{"type":"text","text":"step-txt"}},)" +
+      R"({"event_type":"step.stop","index":0},)" +
+      R"({"event_type":"error","error":{"code":"RESOURCE_EXHAUSTED","message":"quota"}},)" +
+      R"({"event_type":"interaction.requires_reconnection","interaction_id":"int_live_9","continuation_token":"cont_1","time_left":"12s"},)" +
+      R"({"event_type":"interaction.status_update","interaction_id":"int_live_9","status":"in_progress","continuation_token":"cont_2","event_id":"ev_1","usage":{"total_input_tokens":10,"total_output_tokens":5,"total_audio_seconds":3,"total_audio_video_seconds":1,"total_standby_seconds":2}},)" +
+      R"({"event_type":"interaction.future_vendor_event","foo":1}]})";
+  const auto evs = std::get<std::vector<realtime::Event>>(codec->decode(false, batch_payload));
+  CHECK(all<realtime::Ready>(evs).size() == 2 && all<realtime::Ready>(evs)[0]->session_id == "int_live_9");
+  CHECK(all<realtime::MediaState>(evs).size() == 2 && !all<realtime::MediaState>(evs)[0]->standby && all<realtime::MediaState>(evs)[1]->standby);
+  const auto trs = all<realtime::Transcript>(evs);
+  CHECK(trs.size() == 3 && trs[0]->input && trs[0]->partial && trs[0]->text == "hel" && trs[0]->stream_id == "mic");
+  CHECK(trs[1]->retract && trs[1]->text.empty() && trs[2]->done);
+  const auto aud = all<realtime::AudioDelta>(evs);
+  CHECK(aud.size() == 1 && aud[0]->pcm.size() == 32 && aud[0]->stream_id == "spk" && aud[0]->mime == "audio/pcm;rate=24000");
+  CHECK(all<realtime::TurnAborted>(evs).size() == 1);
+  CHECK(all<realtime::ToolCallEvent>(evs).size() == 1 && all<realtime::ToolCallEvent>(evs)[0]->id == "fc_1");
+  CHECK(all<realtime::TextDelta>(evs).size() == 1 && all<realtime::TextDelta>(evs)[0]->text == "step-txt");
+  CHECK(all<realtime::ProviderError>(evs).size() == 1 && all<realtime::ProviderError>(evs)[0]->error.vendor_code == "RESOURCE_EXHAUSTED");
+  const auto drn = all<realtime::DrainNotice>(evs);
+  CHECK(drn.size() == 1 && drn[0]->reconnect_required && drn[0]->continuation_token == "cont_1" &&
+        drn[0]->time_left == std::chrono::milliseconds{12000});
+  const auto st = all<realtime::StatusUpdate>(evs);
+  CHECK(st.size() == 1 && !st[0]->terminal && st[0]->usage && st[0]->usage->extra.at("total_audio_seconds").value == 3 &&
+        st[0]->usage->extra.at("total_audio_video_seconds").value == 1 && st[0]->usage->extra.at("total_standby_seconds").value == 2);
+  CHECK(all<realtime::Unmodelled>(evs).size() == 1);
+
+  // Terminal events: interaction.completed + both interaction.canceled and interaction.cancelled spellings.
+  for (const char* term : {R"({"event_type":"interaction.completed","status":"completed","usage":{"total_audio_seconds":8}})",
+                           R"({"event_type":"interaction.cancelled","usage":{"total_audio_seconds":4}})",
+                           R"({"event_type":"interaction.canceled","usage":{"total_audio_seconds":2}})"}) {
+    const auto tevs = std::get<std::vector<realtime::Event>>(codec->decode(false, term));
+    const auto tst = all<realtime::StatusUpdate>(tevs);
+    CHECK(tst.size() == 1 && tst[0]->terminal && tst[0]->usage.has_value());
+  }
+
+  // Invalid UTF-8 & uninitialized Document checks reject cleanly instead of emitting broken JSON.
+  realtime::Setup bad_utf8;
+  bad_utf8.model = "gemini-live-duplex-1";
+  bad_utf8.instructions = "bad\xffutf8";
+  CHECK(std::get<Error>(codec->open(bad_utf8)).reason == "request.realtime.setup_bounds");
+  CHECK(std::get<Error>(codec->encode(realtime::Text{"bad\xffutf8"})).reason == "request.realtime.setup_bounds");
+  CHECK(std::get<Error>(codec->encode(realtime::UpdateConfig{"bad\xffutf8", {}})).reason == "request.realtime.setup_bounds");
+  CHECK(std::get<Error>(codec->encode(realtime::ToolResult{"call_1", "fn", std::make_shared<const json::Document>()})).reason ==
+        "request.realtime.tool_result_invalid");
+
+  // interactions_usage flags fractional duration counters, cache_read > input_total, duplicate modalities, and thought-only output_total.
+  const auto inc_evs = std::get<std::vector<realtime::Event>>(codec->decode(
+      false, R"({"event_type":"interaction.status_update","status":"in_progress","usage":{"total_input_tokens":5,"total_cached_tokens":9,"total_audio_seconds":12.5}})"));
+  const auto inc_st = all<realtime::StatusUpdate>(inc_evs);
+  CHECK(inc_st.size() == 1 && inc_st[0]->usage && inc_st[0]->usage->quality == UsageQuality::Inconsistent &&
+        inc_st[0]->usage->conflicts.size() >= 2);
+  const auto tho_evs = std::get<std::vector<realtime::Event>>(codec->decode(
+      false, R"({"event_type":"interaction.status_update","status":"in_progress","usage":{"total_input_tokens":4,"total_cached_tokens":1,"total_thought_tokens":7,"input_tokens_by_modality":[{"modality":"text","tokens":4},{"modality":"text","tokens":2}]}})"));
+  const auto tho_st = all<realtime::StatusUpdate>(tho_evs);
+  CHECK(tho_st.size() == 1 && tho_st[0]->usage && tho_st[0]->usage->output_total &&
+        tho_st[0]->usage->output_total->value == 7 && tho_st[0]->usage->input_uncached &&
+        tho_st[0]->usage->input_uncached->value == 3 && tho_st[0]->usage->quality == UsageQuality::Inconsistent);
+}
+
 int main(int argc, char** argv) {
   try {
     if (argc != 2) throw std::runtime_error("usage: sp_realtime_tests <fixture directory>");
     fixtures = argv[1];
     google_live(); openai_realtime(); response_statuses(); usage_details(); tool_turn_usage(); turn_usage_is_priced(); audio_formats(); policy_facts(); transcription();
-    response_bounds(); live_cached_audio_turns();
+    response_bounds(); live_cached_audio_turns(); live_duplex_interactions();
     std::cout << "realtime properties passed\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "realtime test failed: " << error.what() << '\n'; return 1; }

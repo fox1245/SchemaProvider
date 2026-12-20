@@ -480,6 +480,35 @@ void twelve_hour_cache_writes() {
   CHECK(fast_bound.total && fast_bound.total->nano_usd == 40'000'000u + 800'000u);
 }
 
+void live_duplex_hybrid_pricing() {
+  const auto builtin = descriptor::builtin_catalogue();
+  const auto& duplex = *builtin->entry("gemini-live-duplex-1");
+  CHECK(pricing::price_of(duplex).input && pricing::price_of(duplex).output);
+  const ServedModel model{"gemini-live-duplex-1", "gemini-live-duplex-1", ServedRelation::Exact};
+
+  // Duration-only Live Interactions usage: 10s audio ($0.015), 4s audio+video ($0.007), 6s standby ($0.002000000000004 -> ceil).
+  Usage duration_only;
+  duration_only.extra["total_audio_seconds"] = Count{10, Evidence::Reported};
+  duration_only.extra["total_audio_video_seconds"] = Count{4, Evidence::Reported};
+  duration_only.extra["total_standby_seconds"] = Count{6, Evidence::Reported};
+  auto est = pricing::estimate(*builtin, "google.interactions", "https://generativelanguage.googleapis.com", model, duration_only);
+  CHECK(est.total && est.total->nano_usd == 24'000'001u && est.unpriced.empty());
+
+  // Hybrid duration + token usage: 1000 input ($0.0015), 200 cache_read ($0.000015), 500 output ($0.00375) + 10s audio ($0.015).
+  Usage hybrid = usage(1200, 500, 200);
+  hybrid.extra["total_audio_seconds"] = Count{10, Evidence::Reported};
+  auto est_hybrid = pricing::estimate(*builtin, "google.interactions", "https://generativelanguage.googleapis.com", model, hybrid);
+  // 1000*1.5e6 + 200*7.5e4 + 500*7.5e6 + 10*1.5e12 = 1.5e9 + 1.5e7 + 3.75e9 + 1.5e13 -> 20'265'000 nano-USD.
+  CHECK(est_hybrid.total && est_hybrid.total->nano_usd == 20'265'000u && est_hybrid.unpriced.empty());
+
+  // Missing mode item rate leaves that mode unpriced.
+  const auto partial_cat = catalogue(R"({"version":1,"models":[{"id":"partial-duplex","pricing":{"input":"0.000001","output":"0.000005","item:second[mode=audio]":"0.001"}}]})");
+  Usage bad_mode;
+  bad_mode.extra["total_audio_video_seconds"] = Count{2, Evidence::Reported};
+  auto est_bad = pricing::estimate(*partial_cat, "google.interactions", "", ServedModel{"partial-duplex", "partial-duplex", ServedRelation::Exact}, bad_mode);
+  CHECK(!est_bad.total && est_bad.unpriced == std::vector<std::string>({"item:second[mode=audio_video]"}));
+}
+
 // The one model of an OpenRouter listing page, read as a refresh reads it, scoped to the listing's origin.
 constexpr std::string_view listing_origin = "https://openrouter.ai";
 descriptor::CatalogueSnapshot listed_model(const std::string& pricing_json) {
@@ -1641,7 +1670,7 @@ int main() {
       {"bands", bands}, {"dearer_rates", dearer_rates}, {"unpriced_usage", unpriced_usage}, {"zero_rates", zero_rates},
       {"tier_reasons", tier_reasons}, {"usage_stage", usage_stage}, {"reservation_from_entry", reservation_from_entry},
       {"skipped_prices", skipped_prices}, {"hour_cache_writes", hour_cache_writes},
-      {"twelve_hour_cache_writes", twelve_hour_cache_writes}, {"left_out_units_refuse", left_out_units_refuse},
+      {"twelve_hour_cache_writes", twelve_hour_cache_writes}, {"live_duplex_hybrid_pricing", live_duplex_hybrid_pricing}, {"left_out_units_refuse", left_out_units_refuse},
       {"override_keys_are_units", override_keys_are_units}, {"bands_count_every_input_token", bands_count_every_input_token},
       {"listed_overrides_bound_every_call", listed_overrides_bound_every_call}, {"item_rows_change_no_token_price", item_rows_change_no_token_price},
       {"item_prices", item_prices}, {"item_prices_follow_the_rows", item_prices_follow_the_rows}, {"variable_rows", variable_rows},

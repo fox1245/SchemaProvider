@@ -47,17 +47,32 @@ struct Setup {
   std::string input_audio{}, output_audio{};
   // The provider detects the end of the user's speech and answers by itself (OpenAI's server turn detection). False:
   // OpenAI sends `turn_detection: null`, and only the host ends an utterance (EndAudio) and asks for an answer
-  // (Respond), so one command starts at most one response. Google Live refuses false
-  // (`request.realtime.turn_detection_unsupported`): it turns automatic activity detection off through its
-  // `realtimeInputConfig` option.
+  // (Respond), so one command starts at most one response. Google Live (`realtime`) refuses false
+  // (`request.realtime.turn_detection_unsupported`). Google Live Interactions (`live_interactions`) accepts false and
+  // sends `generation_config.audio_config.vad_mode: "manual"`.
   bool turn_detection = true;
+  // Google Live Interactions (D8-rev2):
+  // Pre-created interaction id to attach via `interaction.connect` (instead of 1-step WS `interaction.create`).
+  std::optional<std::string> interaction_id{};
+  bool connect_background = false;
+  // 1-step `interaction.create` options (when `interaction_id` is unset).
+  std::optional<bool> store{};
+  // Input dispatch mode: "immediate" or "silent".
+  std::optional<std::string> input_mode{};
+  std::optional<std::string> previous_interaction_id{};
+  // Optional Live Interactions `api-revision` WebSocket handshake header.
+  std::optional<std::string> api_revision{};
+  std::optional<std::uint32_t> standby_idle_timeout_seconds{};
+  std::optional<std::string> thinking_level{};
+  std::optional<bool> thinking_summaries{};
+  std::optional<std::uint64_t> max_output_tokens{};
 };
 
 // Client commands.
 // Audio in the session's input format (`Setup::input_audio`). By default PCM at the provider's input rate (Google
 // 16 kHz, OpenAI 24 kHz), mono, 16-bit little-endian.
 struct Audio { std::string pcm; };
-// The end of the user's audio: Google `audioStreamEnd`, OpenAI `input_audio_buffer.commit`.
+// The end of the user's audio: Google Live `audioStreamEnd`, Live Interactions `input.audio.stop`, OpenAI `input_audio_buffer.commit`.
 struct EndAudio {};
 // A user text turn. Google takes it as a complete turn; OpenAI as a conversation item, answered on `Respond`.
 struct Text { std::string text; };
@@ -65,12 +80,34 @@ struct Text { std::string text; };
 struct ToolResult {
   std::string call_id, name;
   std::shared_ptr<const json::Document> output;
+  bool is_error = false;
 };
 // OpenAI: answer now (`response.create`). Google answers by itself; this sends nothing there.
 struct Respond {};
-// OpenAI: stop the answer being made (`response.cancel`).
+// OpenAI: stop the answer being made (`response.cancel`). Live Interactions: `interaction.cancel`.
 struct Cancel {};
-using Command = std::variant<Audio, EndAudio, Text, ToolResult, Respond, Cancel>;
+// Live Interactions video frame (`input.video.append`): canonical base64-encoded image frame (`image/*`).
+struct VideoFrame {
+  std::string data;
+  std::string mime_type{"image/jpeg"};
+  std::string stream_id{"camera"};
+};
+// Manual voice activity boundary (`input.audio.activity_start` / `input.audio.activity_end`).
+struct ActivityStart {};
+struct ActivityEnd {};
+// Live Interactions session lifecycle commands: half-close (`interaction.complete`) and graceful detach (`interaction.disconnect`).
+struct Complete {};
+struct Disconnect {};
+// Live Interactions mid-session configuration update (`interaction.update`).
+struct UpdateConfig {
+  std::optional<std::string> instructions{};
+  std::optional<std::vector<Tool>> tools{};
+};
+using Command = std::variant<Audio, EndAudio, Text, ToolResult, Respond, Cancel,
+                             VideoFrame, ActivityStart, ActivityEnd, Complete, Disconnect, UpdateConfig>;
+inline Command video(std::string base64_data, std::string stream_id = "camera", std::string mime_type = "image/jpeg") {
+  return VideoFrame{std::move(base64_data), std::move(mime_type), std::move(stream_id)};
+}
 
 // A WebSocket message.
 struct Frame {
@@ -81,7 +118,10 @@ struct Frame {
 // Server events.
 struct Ready { std::string session_id; };
 // The model's audio, decoded, in the format `mime` names: by default PCM at the provider's output rate.
-struct AudioDelta { std::string pcm, mime; };
+struct AudioDelta {
+  std::string pcm, mime;
+  std::string stream_id{};
+};
 struct TextDelta { std::string text; };
 struct Transcript {
   // Of what the user said (input) or of what the model said.
@@ -89,6 +129,12 @@ struct Transcript {
   std::string text;
   // An input transcript so far, which later ones replace until a final one (partial false) ends the utterance.
   bool partial = false;
+  std::string transcript_id{};
+  std::string stream_id{};
+  // Live Interactions: empty-string delta retracts a trailing interim fragment.
+  bool retract = false;
+  // Live Interactions: `output.transcript.stop`.
+  bool done = false;
 };
 struct ToolCallEvent {
   std::string id, name;
@@ -98,7 +144,7 @@ struct ToolCallsCancelled { std::vector<std::string> ids; };
 // The provider heard the user start or stop speaking.
 struct SpeechStarted {};
 struct SpeechStopped {};
-// The model's turn was cut short (the user spoke over it, or a cancel); its turn still commits, marked interrupted.
+// The model's turn was cut short (the user spoke over it, or a cancel / output.interrupted); flush buffered audio.
 struct TurnAborted {};
 // A finished or interrupted turn, as the chat outcome a consumer already reads: the model's text, its audio as one
 // inline Media part, its transcript, its tool calls, the turn's usage, and a stop (`interrupted` when cut short).
@@ -110,26 +156,53 @@ struct ResumptionUpdate {
   std::string handle;
   bool resumable = false;
 };
-// The provider will close the session; reconnect before `time_left` passes.
-struct DrainNotice { std::optional<std::chrono::milliseconds> time_left{}; };
+// The provider will close the session; reconnect before `time_left` passes or on `reconnect_required` (`interaction.requires_reconnection`).
+struct DrainNotice {
+  std::optional<std::chrono::milliseconds> time_left{};
+  bool reconnect_required = false;
+  std::string interaction_id{};
+  std::string continuation_token{};
+};
+// Live Interactions media inference state transition (`media.standby` / `media.active`).
+struct MediaState {
+  bool standby = false;
+  std::string reason{};
+};
+// Live Interactions lifecycle/usage update (`interaction.status_update`, `interaction.completed`, `interaction.cancelled`).
+struct StatusUpdate {
+  std::string interaction_id{};
+  std::string status{};
+  std::string continuation_token{};
+  std::string event_id{};
+  std::optional<Usage> usage{};
+  bool terminal = false;
+};
 // An error the provider reported in the session; the session may go on.
 struct ProviderError { Error error; };
 // A server message the codec does not model, kept whole.
 struct Unmodelled { std::shared_ptr<const json::Document> raw; };
 using Event = std::variant<Ready, AudioDelta, TextDelta, Transcript, ToolCallEvent, ToolCallsCancelled, SpeechStarted, SpeechStopped,
-                           TurnAborted, TurnCommitted, ResumptionUpdate, DrainNotice, ProviderError, Unmodelled>;
-// Control that goes ahead of queued audio: a tool result, a cancel.
-inline bool control(const Command& command) { return std::holds_alternative<ToolResult>(command) || std::holds_alternative<Cancel>(command); }
+                           TurnAborted, TurnCommitted, ResumptionUpdate, DrainNotice, ProviderError, Unmodelled,
+                           MediaState, StatusUpdate>;
+// Control that goes ahead of queued audio: a tool result, a cancel, manual activity markers, session lifecycle/update.
+inline bool control(const Command& command) {
+  return std::holds_alternative<ToolResult>(command) || std::holds_alternative<Cancel>(command) ||
+         std::holds_alternative<ActivityStart>(command) || std::holds_alternative<ActivityEnd>(command) ||
+         std::holds_alternative<Complete>(command) || std::holds_alternative<Disconnect>(command) ||
+         std::holds_alternative<UpdateConfig>(command);
+}
 // A turn marker: a command the audio queued before it must reach the provider first (the end of the audio, a text
 // turn, a request to answer).
-inline bool turn_marker(const Command& command) { return !std::holds_alternative<Audio>(command) && !control(command); }
+inline bool turn_marker(const Command& command) {
+  return !std::holds_alternative<Audio>(command) && !std::holds_alternative<VideoFrame>(command) && !control(command);
+}
 
 // Where the session connects: the request target and the handshake headers, credentials included.
 struct Connection {
   std::string url;
   std::vector<std::pair<std::string, std::string>> headers;
 };
-// The setup checked against the origin's `realtime` fact, with no I/O.
+// The setup checked against the origin's `realtime` (or `live_interactions`) fact, with no I/O.
 std::variant<Connection, Error> connect(const descriptor::ValidatedDescriptor&, const Setup&, std::string_view api_key);
 
 class Codec {
@@ -138,6 +211,8 @@ class Codec {
   // What the client sends once the socket is open.
   virtual std::variant<std::vector<Frame>, Error> open(const Setup&) = 0;
   virtual std::variant<std::vector<Frame>, Error> encode(const Command&) = 0;
+  // Encodes multiple commands, coalescing into an `{"events":[...]}` batch on codecs that support batching.
+  virtual std::variant<std::vector<Frame>, Error> encode_batch(const std::vector<Command>&);
   // The events of one server message. An error ends the session.
   virtual std::variant<std::vector<Event>, Error> decode(bool binary, std::string_view data) = 0;
   // The events that settle when the session ends: a turn that waited for a message that did not come.

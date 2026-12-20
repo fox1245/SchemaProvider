@@ -130,12 +130,16 @@ inline constexpr std::uint64_t ResponseTrailers = 1ULL << 30;
 // `cache_write_12h`. A library built before the members has smaller structs, which a consumer built with this header
 // would read past, so it lacks this bit and require_interface_contract refuses it.
 inline constexpr std::uint64_t ResponsesPersistentAndLifecycle = 1ULL << 31;
+// Live Interactions full-duplex codec (`GoogleLiveInteractionsCodec`), 3-lane `realtime::Session` pacing,
+// `auth_tokens` endpoint, and hybrid duration+token pricing (D8-rev2). A library built before them lacks these
+// fields and endpoints, so a require_interface_contract call with RequiredProvider refuses it.
+inline constexpr std::uint64_t LiveInteractionsDuplex = 1ULL << 32;
 inline constexpr std::uint64_t RequiredProvider = TypedRuntime | PreparedAdmission |
     NullableUsage | All5Native | TrustedArchive | OrderedWireEvents | NativeSocketRuntime |
     RetainedJsonSize | CompleteAttemptEvidence | OpenRouterRoutingMaxPrice | ErrorReason | PolicyAdmittedExtensions |
     CompletionSecret | PartCacheMarks | ServedByUpstream | TransportConnectionCache | ModelControlFacts | TypedToolChoice |
     RealtimeRuntimeDefaults | ChatVoiceId | PricedExtensions | EndpointTierAndPin | RealtimeResponseBound | CachedAudioPrice | DecisionAssets | ProviderFileShape |
-    GatewayEndpointRows | ResponseTrailers | ResponsesPersistentAndLifecycle;
+    GatewayEndpointRows | ResponseTrailers | ResponsesPersistentAndLifecycle | LiveInteractionsDuplex;
 }
 InterfaceContract core_interface_contract() noexcept;
 std::uint32_t codec_interface_revision() noexcept;

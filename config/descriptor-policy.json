@@ -633,6 +633,12 @@
               "output":[{"mime":"audio/pcm;rate=24000","rate":24000,"sample_bytes":2},{"mime":"audio/pcmu","rate":8000,"sample_bytes":1},{"mime":"audio/pcma","rate":8000,"sample_bytes":1}]},
      "close_codes":[{"code":3000,"status":401}],
      "options":{"type":"object","properties":{"max_output_tokens":{"one_of":[{"type":"integer","minimum":1},{"type":"enum","values":["inf"]}]},"tool_choice":{"type":"string","max_length":64,"token":true}}},
-     "output_cap":"max_output_tokens"}
+     "output_cap":"max_output_tokens"},
+    {"endpoint":"live_interactions","shape":"google","origins":["https://generativelanguage.googleapis.com"],
+     "paths":{"connect":"/v1beta/interactions/live","create_auth_token":"/v1beta/interactions/{id}/auth_tokens","delete_auth_token":"/v1beta/interactions/{id}/auth_tokens/{token}"},
+     "billing":{"connect":"model","create_auth_token":"none","delete_auth_token":"none"},
+     "auth":"x-goog-api-key",
+     "audio":{"input":[{"mime":"audio/pcm;rate=16000","rate":16000,"sample_bytes":2}],"output":[{"mime":"audio/pcm;rate=24000","rate":24000,"sample_bytes":2}]},
+     "close_codes":[{"code":1007,"status":400}]}
   ]
 }

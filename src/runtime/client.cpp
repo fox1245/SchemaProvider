@@ -2067,6 +2067,28 @@ generations::Outcome Client::complete(PreparedEndpoint<generations::Outcome> cal
 EndpointCall<generations::Outcome> Client::start(PreparedEndpoint<generations::Outcome> call, std::function<void(generations::Outcome)> on_outcome) {
   return start_endpoint(std::move(call), std::move(on_outcome));
 }
+PreparedEndpoint<auth_tokens::Outcome> Client::prepare(auth_tokens::Create create, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<auth_tokens::Outcome>(prepare_endpoint<auth_tokens::Encoded>(std::move(options), "auth_tokens.create",
+      [&] { return auth_tokens::encode(client->descriptor, create); },
+      [&] { return endpoints::call_facts(client->descriptor, "live_interactions", auth_tokens::operation(create), {}); }));
+}
+PreparedEndpoint<auth_tokens::DeleteOutcome> Client::prepare(auth_tokens::Delete del, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<auth_tokens::DeleteOutcome>(prepare_endpoint<auth_tokens::Encoded>(std::move(options), "auth_tokens.delete",
+      [&] { return auth_tokens::encode(client->descriptor, del); },
+      [&] { return endpoints::call_facts(client->descriptor, "live_interactions", auth_tokens::operation(del), {}); }));
+}
+auth_tokens::Outcome Client::complete(auth_tokens::Create create, RunOptions options) { return complete(prepare(std::move(create), std::move(options))); }
+auth_tokens::DeleteOutcome Client::complete(auth_tokens::Delete del, RunOptions options) { return complete(prepare(std::move(del), std::move(options))); }
+auth_tokens::Outcome Client::complete(PreparedEndpoint<auth_tokens::Outcome> call) { return complete_endpoint(std::move(call)); }
+auth_tokens::DeleteOutcome Client::complete(PreparedEndpoint<auth_tokens::DeleteOutcome> call) { return complete_endpoint(std::move(call)); }
+EndpointCall<auth_tokens::Outcome> Client::start(PreparedEndpoint<auth_tokens::Outcome> call, std::function<void(auth_tokens::Outcome)> on_outcome) {
+  return start_endpoint(std::move(call), std::move(on_outcome));
+}
+EndpointCall<auth_tokens::DeleteOutcome> Client::start(PreparedEndpoint<auth_tokens::DeleteOutcome> call, std::function<void(auth_tokens::DeleteOutcome)> on_outcome) {
+  return start_endpoint(std::move(call), std::move(on_outcome));
+}
 Diagnostics Client::diagnostics() const noexcept {
   if (!state_) return {};
   return {state_->slow_callbacks.load(), state_->callback_exceptions.load()};

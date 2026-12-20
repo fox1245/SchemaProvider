@@ -96,6 +96,7 @@ inline constexpr OwnedMember k_interactions[] = {
     {"store", MemberRole::Written}, {"background", MemberRole::Written},
     {"previous_interaction_id", MemberRole::Written}, {"generation_config", MemberRole::Written},
     {"system_instruction", MemberRole::Written}, {"response_format", MemberRole::Written},
+    {"input_mode", MemberRole::Written},
     {"messages", MemberRole::Alias}, {"contents", MemberRole::Alias}, {"stream_options", MemberRole::Alias},
     {"max_tokens", MemberRole::Alias}, {"max_output_tokens", MemberRole::Alias},
     {"max_completion_tokens", MemberRole::Alias}, {"temperature", MemberRole::Alias}, {"top_p", MemberRole::Alias},
@@ -164,6 +165,14 @@ inline constexpr OwnedMember k_realtime[] = {
     {"output_modalities", MemberRole::Written}, {"audio", MemberRole::Written},
 };
 
+inline constexpr OwnedMember k_live_interactions[] = {
+    {"event_type", MemberRole::Written}, {"model", MemberRole::Written}, {"store", MemberRole::Written},
+    {"system_instruction", MemberRole::Written}, {"tools", MemberRole::Written},
+    {"generation_config", MemberRole::Written}, {"input_mode", MemberRole::Written},
+    {"previous_interaction_id", MemberRole::Written}, {"id", MemberRole::Written},
+    {"background", MemberRole::Written},
+};
+
 inline constexpr OwnedMember k_batches[] = {
     {"input_file_id", MemberRole::Written}, {"endpoint", MemberRole::Written},
     {"completion_window", MemberRole::Written}, {"requests", MemberRole::Written}, {"batch", MemberRole::Written},
@@ -206,6 +215,7 @@ inline constexpr Scope endpoints[] = {
     {"videos", k_videos},
     {"files", k_files},
     {"realtime", k_realtime},
+    {"live_interactions", k_live_interactions},
     {"batches", k_batches},
 };
 inline constexpr Scope tools[] = {

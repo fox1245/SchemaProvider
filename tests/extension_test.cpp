@@ -422,7 +422,7 @@ void owned_keys_cover_encoder_output() {
   }
   {
     const auto d = load("google.interactions", "https://generativelanguage.googleapis.com", policy);
-    auto r = interactions::Request::simple("fixture-model", "hi", 64, "system"); r.store = true; r.service_tier = "standard";
+    auto r = interactions::Request::simple("fixture-model", "hi", 64, "system"); r.store = true; r.service_tier = "standard"; r.input_mode = "immediate";
     r.response_format = {interactions::TextResponseFormat{}}; r.builtin_tools = {interactions::UrlContextTool{}};
     for (bool stream : {false, true}) { auto e = interactions::encode(d, r, stream); CHECK(std::holds_alternative<interactions::EncodedRequest>(e)); check("google.interactions", std::get<interactions::EncodedRequest>(e).body); }
     // An agent runs a stored interaction in the background, in place of a model.
@@ -483,10 +483,10 @@ constexpr std::string_view recorded_names[] = {
     "access_programs", "agent", "agent_config", "allowed_callers", "allowed_domains", "aspect_ratio", "assets", "audio",
     "background", "batch", "blocked_domains", "cache_control", "cachedContent", "cached_content", "citations",
     "compaction", "completion_window", "container", "contents", "context_management", "conversation", "description",
-    "diagnostics", "dimensions", "documents", "duration", "encoding_format", "endpoint", "environment",
+    "diagnostics", "dimensions", "documents", "duration", "encoding_format", "endpoint", "environment", "event_type",
     "expires_after", "extensions", "file", "frame_images", "function_call", "functions", "generate_audio",
-    "generationConfig", "generation_config", "image_config", "images", "include", "include_reasoning",
-    "inference_geo", "input", "inputAudioTranscription", "input_audio", "input_file_id", "input_references",
+    "generationConfig", "generation_config", "id", "image_config", "images", "include", "include_reasoning",
+    "inference_geo", "input", "inputAudioTranscription", "input_audio", "input_file_id", "input_mode", "input_references",
     "input_schema", "input_type", "instructions", "language", "max_completion_tokens", "max_content_tokens",
     "max_output_tokens", "max_tokens", "max_tool_calls", "max_uses", "mcp_servers", "messages", "metadata",
     "modalities", "model", "models", "n", "name", "outputAudioTranscription", "output_compression", "output_config",
@@ -646,6 +646,7 @@ constexpr std::string_view recorded_answers[] = {
     "google.interactions generationConfig ext=A bind=1234",
     "google.interactions generation_config ext=R bind=1234",
     "google.interactions input ext=R bind=2-34",
+    "google.interactions input_mode ext=R bind=1234",
     "google.interactions max_completion_tokens ext=R bind=1234",
     "google.interactions max_output_tokens ext=R bind=444-",
     "google.interactions max_tokens ext=R bind=123-",
@@ -772,6 +773,16 @@ constexpr std::string_view recorded_answers[] = {
     "endpoint:batches input_file_id",
     "endpoint:batches model",
     "endpoint:batches requests",
+    "endpoint:live_interactions background",
+    "endpoint:live_interactions event_type",
+    "endpoint:live_interactions generation_config",
+    "endpoint:live_interactions id",
+    "endpoint:live_interactions input_mode",
+    "endpoint:live_interactions model",
+    "endpoint:live_interactions previous_interaction_id",
+    "endpoint:live_interactions store",
+    "endpoint:live_interactions system_instruction",
+    "endpoint:live_interactions tools",
     "tool:anthropic.messages allowed_callers",
     "tool:anthropic.messages allowed_domains",
     "tool:anthropic.messages blocked_domains",
@@ -791,7 +802,7 @@ constexpr std::string_view recorded_answers[] = {
 };
 constexpr std::string_view binding_slots[] = {"model", "messages", "stream", "max_output_tokens"};
 constexpr std::string_view recorded_endpoints[] = {"images", "decisions", "embeddings", "rerank", "moderation", "speech",
-                                                   "transcription", "videos", "files", "realtime", "batches"};
+                                                   "transcription", "videos", "files", "realtime", "batches", "live_interactions"};
 constexpr std::string_view recorded_families[] = {"openai.chat", "anthropic.messages", "openai.responses", "google.generate", "google.interactions"};
 
 // A policy refusal at `pointer` is the answer "refused"; a loaded policy is "admitted"; any other refusal is a defect of the record.

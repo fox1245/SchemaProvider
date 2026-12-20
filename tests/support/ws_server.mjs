@@ -40,7 +40,7 @@ function realtimeAnswers(event) {
     return Array.from({ length: flooding[1] === undefined ? 8 : Number(flooding[1]) }, () => ({ type: 'response.output_text.delta', response_id: 'resp-3', delta: 'x'.repeat(65536) }));
   return [];
 }
-const isRealtime = path => path === '/v1/realtime' || path.startsWith('/realtime/');
+const isRealtime = path => path === '/v1/realtime' || path === '/v1beta/interactions/live' || path.startsWith('/realtime/');
 const sockets = new Set();
 let directory;
 
@@ -186,6 +186,35 @@ function upgrade(socket, target, headers, rest, owned) {
     if (path === '/hold-reading') return;
     if (isRealtime(path)) {
       const event = JSON.parse(payload.toString());
+      if (event.event_type) {
+        stats.realtime.push(event.event_type);
+        if (event.event_type === 'interaction.create' || event.event_type === 'interaction.connect') {
+          write(frame(1, JSON.stringify({ event_type: event.event_type === 'interaction.create' ? 'interaction.created' : 'interaction.connected', interaction_id: 'int-local-1' })));
+          if (path === '/realtime/live-reconnect') {
+            write(frame(1, JSON.stringify({ event_type: 'interaction.requires_reconnection', interaction_id: 'int-local-1', continuation_token: 'cont-local-1' })));
+            sendClose(1000, 'reconnect');
+          }
+        } else if (event.event_type === 'input') {
+          const text = event.content?.[0]?.text;
+          if (text === 'bill') {
+            write(frame(1, JSON.stringify({
+              events: [
+                { event_type: 'output.audio.start', stream_id: 'spk', mime_type: 'audio/pcm;rate=24000' },
+                { event_type: 'output.audio.append', stream_id: 'spk', data: PCM },
+                { event_type: 'output.audio.stop', stream_id: 'spk' },
+                { event_type: 'output.transcript.start', transcript_id: 't1', source: 'model', stream_id: 'spk' },
+                { event_type: 'output.transcript.delta', transcript_id: 't1', text: 'hello back', transcription_type: 'final' },
+                { event_type: 'output.transcript.stop', transcript_id: 't1' },
+                { event_type: 'interaction.status_update', interaction_id: 'int-local-1', status: 'in_progress', usage: { total_audio_seconds: 5 } }
+              ]
+            })));
+          }
+        } else if (event.event_type === 'interaction.complete') {
+          write(frame(1, JSON.stringify({ event_type: 'interaction.completed', status: 'completed', usage: { total_audio_seconds: 6 } })));
+          sendClose(1000, 'done');
+        }
+        return;
+      }
       stats.realtime.push(event.type ?? (event.setup ? 'setup' : 'unknown'));
       const audio = event.session?.audio;
       if (audio?.input?.format) stats.formats.push(`input:${audio.input.format.type}`);
@@ -223,7 +252,8 @@ function upgrade(socket, target, headers, rest, owned) {
 
   const closing = /^\/realtime\/close\/(\d+)\/(.*)$/.exec(path);
   if (isRealtime(path)) {
-    if (!path.startsWith('/realtime/google')) write(frame(1, JSON.stringify({ type: 'session.created', session: { id: 'sess-local' } })));
+    if (!path.startsWith('/realtime/google') && path !== '/v1beta/interactions/live' && path !== '/realtime/live-reconnect')
+      write(frame(1, JSON.stringify({ type: 'session.created', session: { id: 'sess-local' } })));
     if (closing) sendClose(Number(closing[1]), decodeURIComponent(closing[2]));
   } else if (path === '/headers') {
     write(frame(1, JSON.stringify({ target, authorization: headers.authorization || '', test: headers['x-test'] || '', host: headers.host || '', owned })));

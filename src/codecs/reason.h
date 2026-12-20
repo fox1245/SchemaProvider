@@ -1223,6 +1223,8 @@ inline constexpr Reason invalid_agent{"request.interactions.invalid_agent", "inv
 inline constexpr Reason invalid_interaction_id{"request.interactions.invalid_interaction_id", "invalid interaction id"};
 inline constexpr Reason lifecycle_request_invalid{"request.interactions.lifecycle_request_invalid", "an interaction lifecycle request sends no input and is not streamed"};
 inline constexpr Reason background_needs_store{"request.interactions.background_needs_store", "a background interaction needs store"};
+inline constexpr Reason invalid_input_mode{"request.interactions.invalid_input_mode", "interaction input_mode must be immediate or silent"};
+inline constexpr Reason empty_input_streaming_unsupported{"request.interactions.empty_input_streaming_unsupported", "empty-input live interaction creation is buffered only"};
 // Every constant of the source, for the enumeration test.
 inline constexpr Reason all[]{
     an_interaction_lifecycle_request_carries_no, model_and_bounded_messages_tools_required,
@@ -1246,7 +1248,8 @@ inline constexpr Reason all[]{
     text_output_mime_type_must_be_a_mime_type, text_schema_requires_application_json_and,
     video_task_must_be_a_lower_case_token, google_search_search_types_must_be_bounded,
     invalid_previous_interaction_id, previous_interaction_input_not_new, model_or_agent_required, invalid_agent,
-    invalid_interaction_id, lifecycle_request_invalid, background_needs_store,
+    invalid_interaction_id, lifecycle_request_invalid, background_needs_store, invalid_input_mode,
+    empty_input_streaming_unsupported,
 };
 }  // namespace interactions_request
 namespace images {
@@ -1552,13 +1555,44 @@ inline constexpr Reason cancel_unsupported{"request.realtime.cancel_unsupported"
 inline constexpr Reason transcription_model_required{"request.realtime.transcription_model_required", "OpenAI transcribes the input with a transcription model"};
 inline constexpr Reason resume_unsupported{"request.realtime.resume_unsupported", "OpenAI Realtime sessions do not resume"};
 inline constexpr Reason turn_detection_unsupported{"request.realtime.turn_detection_unsupported", "Google Live turns automatic activity detection off through realtimeInputConfig"};
+inline constexpr Reason interaction_id_invalid{"request.realtime.interaction_id_invalid", "invalid live interaction id"};
+inline constexpr Reason input_mode_invalid{"request.realtime.input_mode_invalid", "live interaction input_mode must be immediate or silent"};
+inline constexpr Reason api_revision_invalid{"request.realtime.api_revision_invalid", "live interaction api-revision header value is invalid"};
+inline constexpr Reason video_frame_invalid{"request.realtime.video_frame_invalid", "video frame requires base64 data, image mime_type and valid stream_id"};
+inline constexpr Reason video_unsupported{"request.realtime.video_unsupported", "this realtime endpoint does not support video frames"};
+inline constexpr Reason update_config_empty{"request.realtime.update_config_empty", "interaction.update requires system_instruction or tools"};
+inline constexpr Reason command_unsupported{"request.realtime.command_unsupported", "this realtime endpoint does not support this command"};
 // Every constant of the source, for the enumeration test.
 inline constexpr Reason all[]{
     endpoint_not_admitted, path_missing, model_invalid, transcription_setup_invalid, audio_format_invalid,
     setup_bounds, tool_invalid, options_not_admitted, options_invalid, tool_result_invalid, cancel_unsupported,
     transcription_model_required, resume_unsupported, turn_detection_unsupported,
+    interaction_id_invalid, input_mode_invalid, api_revision_invalid, video_frame_invalid, video_unsupported,
+    update_config_empty, command_unsupported,
 };
 }  // namespace realtime_request
+namespace auth_tokens {
+inline constexpr Reason endpoint_not_admitted{"auth_tokens.endpoint.not_admitted", "auth_tokens endpoints are not admitted at this origin"};
+inline constexpr Reason response_json_invalid{"auth_tokens.response.json_invalid", "invalid auth_tokens response JSON"};
+inline constexpr Reason response_not_object{"auth_tokens.response.not_object", "auth_tokens response must be object"};
+inline constexpr Reason token_required{"auth_tokens.token.required", "ephemeral auth_token string starting with auth_tokens/ required"};
+inline constexpr Reason expires_at_invalid{"auth_tokens.expires_at.invalid", "auth_tokens expires_at must be an RFC 3339 timestamp"};
+// Every constant of the source, for the enumeration test.
+inline constexpr Reason all[]{
+    endpoint_not_admitted, response_json_invalid, response_not_object, token_required, expires_at_invalid,
+};
+}  // namespace auth_tokens
+namespace auth_tokens_request {
+inline constexpr Reason endpoint_not_admitted{"request.auth_tokens.endpoint_not_admitted", "auth_tokens endpoints are not admitted at this origin"};
+inline constexpr Reason path_missing{"request.auth_tokens.path_missing", "the auth_tokens endpoint has no path for this operation"};
+inline constexpr Reason interaction_id_invalid{"request.auth_tokens.interaction_id_invalid", "invalid interaction id for auth_tokens request"};
+inline constexpr Reason token_id_invalid{"request.auth_tokens.token_id_invalid", "invalid ephemeral token id for auth_tokens deletion"};
+inline constexpr Reason expire_time_invalid{"request.auth_tokens.expire_time_invalid", "auth_tokens expire_time must be an RFC 3339 timestamp"};
+// Every constant of the source, for the enumeration test.
+inline constexpr Reason all[]{
+    endpoint_not_admitted, path_missing, interaction_id_invalid, token_id_invalid, expire_time_invalid,
+};
+}  // namespace auth_tokens_request
 namespace files {
 inline constexpr Reason endpoint_not_admitted{"files.endpoint.not_admitted", "file endpoints are not admitted at this origin"};
 inline constexpr Reason response_json_invalid{"files.response.json_invalid", "invalid response JSON"};
@@ -1850,6 +1884,8 @@ inline constexpr Constants sources[]{
     {"request.videos", videos_request::all},
     {"realtime", realtime::all},
     {"request.realtime", realtime_request::all},
+    {"auth_tokens", auth_tokens::all},
+    {"request.auth_tokens", auth_tokens_request::all},
     {"files", files::all},
     {"request.files", files_request::all},
     {"batches", batches::all},

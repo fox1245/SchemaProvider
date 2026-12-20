@@ -1,6 +1,7 @@
 // Embeddings, rerank and moderation endpoints (D6): the request each provider shape takes and the typed result of a
 // response.
 #include "codecs/batches.h"
+#include "codecs/auth_tokens.h"
 #include "codecs/decisions.h"
 #include "codecs/embeddings.h"
 #include "codecs/files.h"
@@ -14,6 +15,7 @@
 #include "codecs/speech.h"
 #include "codecs/transcription.h"
 #include "codecs/videos.h"
+#include "crypto/crypto.h"
 #include "descriptor/descriptor.h"
 #include "descriptor/owned_keys.h"
 #include "descriptor/policy.h"
@@ -32,6 +34,11 @@
 
 namespace {
 using namespace sp;
+std::string sha256_hex(std::string_view text) {
+  std::string hex;
+  for (const auto byte : crypto::sha256(text)) { hex += "0123456789abcdef"[byte >> 4]; hex += "0123456789abcdef"[byte & 15]; }
+  return hex;
+}
 using namespace sp::test;
 using namespace std::chrono_literals;
 #define CHECK(condition) do { if (!(condition)) throw std::runtime_error("line " + std::to_string(__LINE__) + ": " #condition); } while (false)
@@ -501,10 +508,33 @@ void endpoint_members_cover_encoders() {
   session.resume.reset(); session.output_transcription = false;
   add("realtime", setup_members(openai, session, "session"));
 
+  // Live Interactions (`interaction.create` and `interaction.connect`) owns its top-level wire keys.
+  const auto google_interactions = descriptor::presets::google_interactions();
+  {
+    auto codec = realtime::make_codec(google_interactions);
+    CHECK(codec);
+    realtime::Setup live;
+    live.model = "m"; live.instructions = "Be brief."; live.voice = "Puck"; live.store = false;
+    live.input_mode = "immediate"; live.previous_interaction_id = "int_prev";
+    live.tools = {realtime::Tool{"lookup", "d", document(R"({"type":"object"})")}};
+    const auto opened_live = codec->open(live);
+    CHECK(std::holds_alternative<std::vector<realtime::Frame>>(opened_live));
+    for (const auto& frame : std::get<std::vector<realtime::Frame>>(opened_live)) {
+      for (auto member : document(frame.data)->root().members()) written["live_interactions"].insert(std::string(member.key));
+    }
+    realtime::Setup conn;
+    conn.interaction_id = "int_live"; conn.connect_background = true;
+    const auto opened_conn = codec->open(conn);
+    CHECK(std::holds_alternative<std::vector<realtime::Frame>>(opened_conn));
+    for (const auto& frame : std::get<std::vector<realtime::Frame>>(opened_conn)) {
+      for (auto member : document(frame.data)->root().members()) written["live_interactions"].insert(std::string(member.key));
+    }
+  }
+
   // The table holds every member written as written, and no member it holds as held or reserved is written. The OpenAI
   // transcription encoder also writes `response_format`, which the policy's options admit; the table owns the typed members only.
   written["transcription"].erase("response_format");
-  for (const auto endpoint : {"images", "decisions", "embeddings", "rerank", "moderation", "speech", "transcription", "videos", "files", "realtime", "batches"}) {
+  for (const auto endpoint : {"images", "decisions", "embeddings", "rerank", "moderation", "speech", "transcription", "videos", "files", "realtime", "live_interactions", "batches"}) {
     std::set<std::string> table;
     for (const auto& member : descriptor::owned_members(endpoint)) if (member.role == descriptor::MemberRole::Written) table.insert(std::string(member.name));
     CHECK(!table.empty());
@@ -827,7 +857,61 @@ void mime_parameters_with_whitespace() {
   }
 }
 
+void auth_tokens_endpoint() {
+  const auto google = descriptor::presets::google_interactions();
+  const auto created = encoded<auth_tokens::Encoded>(
+      static_cast<std::variant<auth_tokens::Encoded, Error> (*)(const descriptor::ValidatedDescriptor&, const auth_tokens::Create&)>(auth_tokens::encode),
+      google, auth_tokens::Create{"int_abc123=", "2026-12-21T04:00:00Z"});
+  CHECK(created.method == "POST" && created.path == "/v1beta/interactions/int_abc123=/auth_tokens");
+  CHECK(document(created.body)->root().get("expire_time").as_string() == "2026-12-21T04:00:00Z");
+
+  const auto bad_id = auth_tokens::encode(google, auth_tokens::Create{"../escape"});
+  CHECK(std::holds_alternative<Error>(bad_id) && std::get<Error>(bad_id).kind == ErrorKind::InvalidRequest);
+  const auto bad_time = auth_tokens::encode(google, auth_tokens::Create{"int_1", "not-a-timestamp"});
+  CHECK(std::holds_alternative<Error>(bad_time) && std::get<Error>(bad_time).kind == ErrorKind::InvalidRequest);
+  CHECK(std::get<Error>(auth_tokens::encode(at("https://api.openai.com"), auth_tokens::Create{"int_1"})).kind == ErrorKind::Unsupported);
+
+  // Raw auth_token lives exclusively in Completion::secret; RawWire holds only token_sha256.
+  Accumulator acc;
+  auth_tokens::Codec create_codec(google, acc, auth_tokens::Codec::Kind::Create, created.model);
+  CHECK(create_codec.buffered(R"({"auth_token":"auth_tokens/secret_deadbeef_01","expires_at":"2026-12-21T04:00:00Z"})", {}));
+  CHECK(acc.outcome());
+  const auto token_res = std::get<auth_tokens::Token>(auth_tokens::typed(*acc.outcome()));
+  CHECK(token_res.auth_token == "auth_tokens/secret_deadbeef_01");
+  CHECK(token_res.expires_at.has_value());
+  CHECK(token_res.token_sha256.size() == 64);
+  CHECK(token_res.raw_events.size() == 1 && token_res.raw_events[0].type == "auth_tokens.created");
+  CHECK(token_res.raw_events[0].payload->root().dump().find("secret_deadbeef_01") == std::string::npos);
+
+  Accumulator missing_tok;
+  auth_tokens::Codec bad_tok_codec(google, missing_tok, auth_tokens::Codec::Kind::Create, "int_1");
+  CHECK(!bad_tok_codec.buffered(R"({"auth_token":"bare_without_prefix"})", {}));
+  CHECK(std::get<Failure>(*missing_tok.outcome()).error.reason == "auth_tokens.token.required");
+  for (const char* invalid_tok : {"auth_tokens/", "auth_tokens/..", "auth_tokens/bad token", "auth_tokens/bad/sub", "auth_tokens/bad\r\ninj"}) {
+    Accumulator inv;
+    auth_tokens::Codec inv_codec(google, inv, auth_tokens::Codec::Kind::Create, "int_1");
+    CHECK(!inv_codec.buffered("{\"auth_token\":" + json::quote(invalid_tok) + "}", {}));
+    CHECK(std::get<Failure>(*inv.outcome()).error.kind == ErrorKind::ProtocolCorrupt &&
+          std::get<Failure>(*inv.outcome()).error.reason == "auth_tokens.token.required");
+  }
+
+  // Delete accepts `auth_tokens/<hex>` and bare `<hex>`, stripping the prefix from the path and redacting the raw token.
+  for (const char* tok_arg : {"auth_tokens/deadbeef01", "deadbeef01"}) {
+    const auto deleted = encoded<auth_tokens::Encoded>(
+        static_cast<std::variant<auth_tokens::Encoded, Error> (*)(const descriptor::ValidatedDescriptor&, const auth_tokens::Delete&)>(auth_tokens::encode),
+        google, auth_tokens::Delete{"int_abc123", tok_arg});
+    CHECK(deleted.method == "DELETE" && deleted.path == "/v1beta/interactions/int_abc123/auth_tokens/deadbeef01" && deleted.body.empty());
+    CHECK(deleted.model.find("deadbeef01") == std::string::npos);
+    Accumulator del_acc;
+    auth_tokens::Codec del_codec(google, del_acc, auth_tokens::Codec::Kind::Delete, deleted.model);
+    CHECK(del_codec.buffered("", {}));
+    const auto del_res = std::get<auth_tokens::Deleted>(auth_tokens::typed_deleted(*del_acc.outcome()));
+    CHECK(del_res.interaction_id == "int_abc123" && del_res.token_sha256 == sha256_hex("auth_tokens/deadbeef01"));
+  }
+  CHECK(std::get<Error>(auth_tokens::encode(google, auth_tokens::Delete{"int_1", "auth_tokens/../bad"})).kind == ErrorKind::InvalidRequest);
+}
+
 int main() {
-  try { embedding_endpoints(); embedding_counts(); rerank_endpoint(); rerank_results(); runtime_checks(); fact_headers(); moderation_endpoint(); speech_endpoint(); transcription_endpoint(); generation_endpoint(); mime_parameters_with_whitespace(); response_bounds(); calendar_dates(); transcription_forms(); transcription_audio(); endpoint_members_cover_encoders(); std::cout << "endpoint properties passed\n"; return 0; }
+  try { embedding_endpoints(); embedding_counts(); rerank_endpoint(); rerank_results(); runtime_checks(); fact_headers(); moderation_endpoint(); speech_endpoint(); transcription_endpoint(); generation_endpoint(); auth_tokens_endpoint(); mime_parameters_with_whitespace(); response_bounds(); calendar_dates(); transcription_forms(); transcription_audio(); endpoint_members_cover_encoders(); std::cout << "endpoint properties passed\n"; return 0; }
   catch (const std::exception& error) { std::cerr << "endpoint test failed: " << error.what() << '\n'; return 1; }
 }

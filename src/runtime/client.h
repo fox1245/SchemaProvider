@@ -21,6 +21,7 @@
 #include "codecs/stores.h"
 #include "codecs/tokens.h"
 #include "codecs/generations.h"
+#include "codecs/auth_tokens.h"
 #include "descriptor/presets.h"
 #include "runtime/host.h"
 #include "runtime/policy.h"
@@ -261,6 +262,8 @@ inline stores::DeleteOutcome typed_outcome(const sp::Outcome& outcome, const sto
 inline batches::PageOutcome typed_outcome(const sp::Outcome& outcome, const batches::PageOutcome*) { return batches::typed_page(outcome); }
 inline tokens::Outcome typed_outcome(const sp::Outcome& outcome, const tokens::Outcome*) { return tokens::typed(outcome); }
 inline generations::Outcome typed_outcome(const sp::Outcome& outcome, const generations::Outcome*) { return generations::typed(outcome); }
+inline auth_tokens::Outcome typed_outcome(const sp::Outcome& outcome, const auth_tokens::Outcome*) { return auth_tokens::typed(outcome); }
+inline auth_tokens::DeleteOutcome typed_outcome(const sp::Outcome& outcome, const auth_tokens::DeleteOutcome*) { return auth_tokens::typed_deleted(outcome); }
 }  // namespace detail
 // A started non-chat endpoint call. Like an Operation, destruction requests cancellation and detach relinquishes it;
 // join waits for the typed outcome, the one the callback received; like Operation::join it is refused at once, as a
@@ -469,6 +472,15 @@ class Client {
   generations::Outcome complete(generations::Get, RunOptions = {});
   generations::Outcome complete(PreparedEndpoint<generations::Outcome>);
   EndpointCall<generations::Outcome> start(PreparedEndpoint<generations::Outcome>, std::function<void(generations::Outcome)> on_outcome = {});
+  // Ephemeral auth tokens for Google Live Interactions (`POST/DELETE .../interactions/{id}/auth_tokens`).
+  PreparedEndpoint<auth_tokens::Outcome> prepare(auth_tokens::Create, RunOptions = {});
+  PreparedEndpoint<auth_tokens::DeleteOutcome> prepare(auth_tokens::Delete, RunOptions = {});
+  auth_tokens::Outcome complete(auth_tokens::Create, RunOptions = {});
+  auth_tokens::DeleteOutcome complete(auth_tokens::Delete, RunOptions = {});
+  auth_tokens::Outcome complete(PreparedEndpoint<auth_tokens::Outcome>);
+  auth_tokens::DeleteOutcome complete(PreparedEndpoint<auth_tokens::DeleteOutcome>);
+  EndpointCall<auth_tokens::Outcome> start(PreparedEndpoint<auth_tokens::Outcome>, std::function<void(auth_tokens::Outcome)> on_outcome = {});
+  EndpointCall<auth_tokens::DeleteOutcome> start(PreparedEndpoint<auth_tokens::DeleteOutcome>, std::function<void(auth_tokens::DeleteOutcome)> on_outcome = {});
   Diagnostics diagnostics() const noexcept;
  private:
   explicit Client(std::shared_ptr<detail::ClientState>);

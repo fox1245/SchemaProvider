@@ -45,3 +45,19 @@ A provider protocol whose turns cannot be delimited (no turn markers in either d
   - queued events other than audio are bounded, and a session's duration counts from `open`;
   - a close code the fact lists ends the session as the error its status classifies to, and one it does not list stays a clean close;
   - a turn's usage keeps the counts by modality, and the audio formats and their pacing come from the fact.
+
+---
+
+## Revision 2 — Live Interactions Full-Duplex (`live_interactions`)
+
+- Status: FIRM, 2026-12-21. Extends D8 without breaking legacy `BidiGenerateContent` (`realtime`).
+
+### Context
+Google's Gemini Live Interactions (`POST /v1beta/interactions` + `POST /v1beta/interactions/{id}/auth_tokens` + `wss://.../v1beta/interactions/live`) introduces a turnless full-duplex protocol distinct from `BidiGenerateContent` (`google.generate`). Turns are not delimited by `turnComplete`: user/model transcripts, multi-stream audio/video (`camera`, `screen`), server-detected voice activity (`media.standby` / `media.active`), barge-in (`output.interrupted`), tool calls, reconnection handoffs (`interaction.requires_reconnection` followed by close `1000`), and hybrid cumulative duration+token usage (`total_audio_seconds`, `total_audio_video_seconds`, `total_standby_seconds` on `interaction.status_update` and terminals) arrive asynchronously over single `{"event_type":...}` or batched `{"events":[...]}` JSON frames.
+
+### Decision
+- **Policy endpoint separation.** Keep `"realtime"` (`google` / `openai`) untouched for `BidiGenerateContent` (`google.generate`) and OpenAI Realtime. Add `"live_interactions"` (`shape: "google"`, operations `connect`, `create_auth_token`, `delete_auth_token`) for `google.interactions`, keeping `x-goog-api-key` for both API keys and ephemeral `auth_tokens/...` tokens (plus optional `api-revision`).
+- **Transport-free codec reuse.** `GoogleLiveInteractionsCodec` implements the full 15-client / 20-server event union and `encode_batch` without I/O, so hosts using external WebRTC DataChannels can reuse the codec directly while `sp_transport` stays WebSocket-only per D1.
+- **3-lane outbound pacing.** Lane 1: Control commands (`ToolResult`, `Cancel`, `ActivityStart`, `ActivityEnd`, `Complete`, `Disconnect`, `UpdateConfig`) write immediately ahead of queued media. Lane 2: Audio (`Audio` ring + fenced turn markers `EndAudio`, `Text`, `Respond`). Lane 3: Video (`VideoFrame`) coalesces latest-wins per `stream_id` and flushes at most once per `video_min_interval` (default 1000 ms), counting dropped frames in `Outcome::video_dropped`. Optional `idle_keepalive_interval` emits zero-PCM keepalives when Lane 2 is idle.
+- **Cumulative usage renewals & reconnection handoff.** `realtime::Session` invokes `Options::renew` for `StatusUpdate::usage` in addition to `TurnCommitted`. A clean close code `1000` after `interaction.requires_reconnection` populates `Outcome::reconnect_required = true` with an empty error so the host can reconnect cleanly.
+- **Ephemeral token custody.** `auth_tokens::Create` and `auth_tokens::Delete` store the raw `auth_token` solely in `Completion::secret` (`Token::auth_token`), redacting `RawWire` with `token_sha256`.

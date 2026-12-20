@@ -150,12 +150,16 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
   };
   if (request.model.empty() == !request.agent.has_value()) return bad(reason::interactions_request::model_or_agent_required);
   if (request.agent && !name(*request.agent, {})) return bad(reason::interactions_request::invalid_agent);
+  if (request.lifecycle != Lifecycle::Create && request.lifecycle != Lifecycle::Get &&
+      request.lifecycle != Lifecycle::Cancel && request.lifecycle != Lifecycle::Delete)
+    return bad(reason::interactions_request::lifecycle_request_invalid);
   if (request.lifecycle != Lifecycle::Create) {
     // An operation on a stored interaction: no input, no stream, the id in the path.
     // The id is one path segment: never `.` or `..`, and no `..` inside it.
     if (!name(request.interaction_id, "=") || request.interaction_id == "." || request.interaction_id.find("..") != std::string::npos)
       return bad(reason::interactions_request::invalid_interaction_id);
-    if (!request.messages.empty() || streaming) return bad(reason::interactions_request::lifecycle_request_invalid);
+    if (!request.messages.empty() || streaming || request.allow_empty_input || request.input_mode)
+      return bad(reason::interactions_request::lifecycle_request_invalid);
     if (request.extensions) return bad(reason::interactions_request::an_interaction_lifecycle_request_carries_no);
     auto context = std::shared_ptr<const NativeContext>(new NativeContext(descriptor, request, effective, false));
     if (!context->valid_) return reason::error(ErrorKind::ResourceLimit, reason::interactions_request::native_binding_could_not_be_captured);
@@ -172,9 +176,13 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
     return result;
   }
   if (request.background.value_or(false) && !request.store.value_or(false)) return bad(reason::interactions_request::background_needs_store);
+  if (request.input_mode && *request.input_mode != "immediate" && *request.input_mode != "silent")
+    return bad(reason::interactions_request::invalid_input_mode);
+  if (request.messages.empty() && request.allow_empty_input && streaming)
+    return bad(reason::interactions_request::empty_input_streaming_unsupported);
   CacheMarkReport mark_report;
   if (auto error = cache_marks::drop(descriptor, request.model, request.messages, mark_report)) return std::move(*error);
-  if (request.messages.empty() || request.messages.size() > resources.request_messages ||
+  if ((request.messages.empty() && !request.allow_empty_input) || request.messages.size() > resources.request_messages ||
       request.tools.size() + request.builtin_tools.size() > resources.request_tools)
     return bad(reason::interactions_request::model_and_bounded_messages_tools_required);
   // Values the service extends (tasks, search types) are tokens, not a fixed list; the service judges them.
@@ -326,6 +334,7 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
     if (request.previous_interaction_id) body.raw(",\"previous_interaction_id\":").quoted(*request.previous_interaction_id);
     if (request.background) body.raw(",\"background\":").raw(*request.background ? "true" : "false");
     if (effective.service_tier) body.raw(",\"service_tier\":").quoted(*effective.service_tier);
+    if (request.input_mode) body.raw(",\"input_mode\":").quoted(*request.input_mode);
     if (!request.system.empty()) body.raw(",\"system_instruction\":").quoted(request.system);
     if (!request.response_format.empty()) {
       body.raw(",\"response_format\":");
@@ -422,85 +431,89 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
         body.raw("}}");
       }
     }
-    body.raw("},").quoted(descriptor.request_messages_member()).raw(":["); bool comma = false;
-    auto separator = [&] { if (comma) body.raw(","); comma = true; };
-    std::map<std::string_view, std::string_view> pending;
-    std::set<std::string_view> ids;
-    for (const auto& message : request.messages) {
-      if (message.native) {
-        if (!pending.empty()) return invalid(reason::interactions_request::client_results_must_precede_next);
-        std::map<std::string_view, const ToolCall*> calls;
-        for (const auto& part : message.parts) {
-          if (const auto* call = std::get_if<ToolCall>(&part); call && call->kind == ToolCallKind::ServerExecuted) continue;
-          if (std::holds_alternative<ServerToolResult>(part)) continue;
-          if (const auto* call = std::get_if<ToolCall>(&part)) {
-            if (call->kind != ToolCallKind::ClientExecuted || call->wire_type != "function_call" ||
-                call->id.empty() || !names.contains(call->name) || !call->input || !call->input->root().is_object() ||
-                !ids.insert(call->id).second) return invalid(reason::interactions_request::captured_function_lacks_unique_declared);
-            calls.emplace(call->id, call); pending.emplace(call->id, call->name);
-          } else if (!std::holds_alternative<Text>(part) && !std::holds_alternative<Thought>(part) && !std::holds_alternative<Media>(part))
-            return reason::error(ErrorKind::Unsupported, reason::interactions_request::unsupported_captured_interaction_part);
-        }
-        for (auto step : message.wire_output->root().elements()) {
-          if (!step.is_object() || !step.get("type").is_string()) return invalid(reason::interactions_request::captured_step_requires_type);
-          auto type = step.get("type").as_string();
-          if (type == "function_call") {
-            auto id = step.get("id"), name = step.get("name"), arguments = step.get("arguments");
-            if (!id.is_string() || !name.is_string() || !arguments.is_object()) return invalid(reason::interactions_request::captured_function_identity_invalid);
-            auto found = calls.find(id.as_string());
-            if (found == calls.end() || found->second->name != name.as_string() ||
-                !json::equal(arguments, found->second->input->root())) return invalid(reason::interactions_request::captured_function_ownership_mismatch);
-            calls.erase(found);
-          } else if (type != "thought" && type != "model_output" &&
-                     !(type != "function_result" && (type.ends_with("_call") || type.ends_with("_result"))))
-            return reason::error(ErrorKind::Unsupported, reason::interactions_request::unsupported_captured_interaction_step);
-          separator(); body.value(step, 2);
-        }
-        if (!calls.empty()) return invalid(reason::interactions_request::captured_function_step_missing);
-      } else {
-        if (message.parts.empty()) return invalid(reason::interactions_request::input_content_required);
-        if (std::holds_alternative<ToolResult>(message.parts.front())) {
-          if (message.role != Role::Tool && message.role != Role::User) return invalid(reason::interactions_request::tool_results_require_user_or_tool_role);
+    if (!request.messages.empty()) {
+      body.raw("},").quoted(descriptor.request_messages_member()).raw(":["); bool comma = false;
+      auto separator = [&] { if (comma) body.raw(","); comma = true; };
+      std::map<std::string_view, std::string_view> pending;
+      std::set<std::string_view> ids;
+      for (const auto& message : request.messages) {
+        if (message.native) {
+          if (!pending.empty()) return invalid(reason::interactions_request::client_results_must_precede_next);
+          std::map<std::string_view, const ToolCall*> calls;
           for (const auto& part : message.parts) {
-            auto tool = std::get_if<ToolResult>(&part);
-            if (!tool) return invalid(reason::interactions_request::tool_results_cannot_mix_with_plain);
-            auto found = pending.find(tool->tool_use_id);
-            if (found == pending.end()) return invalid(reason::interactions_request::tool_result_requires_exactly_one_pending);
-            separator(); body.raw("{\"type\":\"function_result\",\"call_id\":").quoted(tool->tool_use_id)
-                .raw(",\"name\":").quoted(found->second).raw(",\"result\":");
-            if (tool->content_parts.empty()) body.quoted(tool->content);
-            else {
-              body.raw("["); bool nested_comma = false;
-              for (const auto& nested : tool->content_parts) {
-                if (nested_comma) body.raw(",");
-                nested_comma = true;
-                if (const auto* text = std::get_if<Text>(&nested))
-                  body.raw("{\"type\":\"text\",\"text\":").quoted(text->value).raw("}");
-                else write_media(body, std::get<Media>(nested));
-                if (!body.ok()) return limit_error();
-              }
-              body.raw("]");
-            }
-            body.raw(",\"is_error\":").raw(tool->is_error ? "true}" : "false}");
-            pending.erase(found);
+            if (const auto* call = std::get_if<ToolCall>(&part); call && call->kind == ToolCallKind::ServerExecuted) continue;
+            if (std::holds_alternative<ServerToolResult>(part)) continue;
+            if (const auto* call = std::get_if<ToolCall>(&part)) {
+              if (call->kind != ToolCallKind::ClientExecuted || call->wire_type != "function_call" ||
+                  call->id.empty() || !names.contains(call->name) || !call->input || !call->input->root().is_object() ||
+                  !ids.insert(call->id).second) return invalid(reason::interactions_request::captured_function_lacks_unique_declared);
+              calls.emplace(call->id, call); pending.emplace(call->id, call->name);
+            } else if (!std::holds_alternative<Text>(part) && !std::holds_alternative<Thought>(part) && !std::holds_alternative<Media>(part))
+              return reason::error(ErrorKind::Unsupported, reason::interactions_request::unsupported_captured_interaction_part);
           }
+          for (auto step : message.wire_output->root().elements()) {
+            if (!step.is_object() || !step.get("type").is_string()) return invalid(reason::interactions_request::captured_step_requires_type);
+            auto type = step.get("type").as_string();
+            if (type == "function_call") {
+              auto id = step.get("id"), name = step.get("name"), arguments = step.get("arguments");
+              if (!id.is_string() || !name.is_string() || !arguments.is_object()) return invalid(reason::interactions_request::captured_function_identity_invalid);
+              auto found = calls.find(id.as_string());
+              if (found == calls.end() || found->second->name != name.as_string() ||
+                  !json::equal(arguments, found->second->input->root())) return invalid(reason::interactions_request::captured_function_ownership_mismatch);
+              calls.erase(found);
+            } else if (type != "thought" && type != "model_output" &&
+                       !(type != "function_result" && (type.ends_with("_call") || type.ends_with("_result"))))
+              return reason::error(ErrorKind::Unsupported, reason::interactions_request::unsupported_captured_interaction_step);
+            separator(); body.value(step, 2);
+          }
+          if (!calls.empty()) return invalid(reason::interactions_request::captured_function_step_missing);
         } else {
-          if (message.role != Role::User || !pending.empty()) return invalid(reason::interactions_request::plain_input_requires_user_role_and);
-          separator(); body.raw("{\"type\":\"user_input\",\"content\":["); bool content_comma = false;
-          for (const auto& part : message.parts) {
-            if (content_comma) body.raw(",");
-            content_comma = true;
-            if (auto text = std::get_if<Text>(&part)) body.raw("{\"type\":\"text\",\"text\":").quoted(text->value).raw("}");
-            else if (auto media = std::get_if<Media>(&part)) write_media(body, *media);
-            else return reason::error(ErrorKind::Unsupported, reason::interactions_request::unsupported_input_content);
+          if (message.parts.empty()) return invalid(reason::interactions_request::input_content_required);
+          if (std::holds_alternative<ToolResult>(message.parts.front())) {
+            if (message.role != Role::Tool && message.role != Role::User) return invalid(reason::interactions_request::tool_results_require_user_or_tool_role);
+            for (const auto& part : message.parts) {
+              auto tool = std::get_if<ToolResult>(&part);
+              if (!tool) return invalid(reason::interactions_request::tool_results_cannot_mix_with_plain);
+              auto found = pending.find(tool->tool_use_id);
+              if (found == pending.end()) return invalid(reason::interactions_request::tool_result_requires_exactly_one_pending);
+              separator(); body.raw("{\"type\":\"function_result\",\"call_id\":").quoted(tool->tool_use_id)
+                  .raw(",\"name\":").quoted(found->second).raw(",\"result\":");
+              if (tool->content_parts.empty()) body.quoted(tool->content);
+              else {
+                body.raw("["); bool nested_comma = false;
+                for (const auto& nested : tool->content_parts) {
+                  if (nested_comma) body.raw(",");
+                  nested_comma = true;
+                  if (const auto* text = std::get_if<Text>(&nested))
+                    body.raw("{\"type\":\"text\",\"text\":").quoted(text->value).raw("}");
+                  else write_media(body, std::get<Media>(nested));
+                  if (!body.ok()) return limit_error();
+                }
+                body.raw("]");
+              }
+              body.raw(",\"is_error\":").raw(tool->is_error ? "true}" : "false}");
+              pending.erase(found);
+            }
+          } else {
+            if (message.role != Role::User || !pending.empty()) return invalid(reason::interactions_request::plain_input_requires_user_role_and);
+            separator(); body.raw("{\"type\":\"user_input\",\"content\":["); bool content_comma = false;
+            for (const auto& part : message.parts) {
+              if (content_comma) body.raw(",");
+              content_comma = true;
+              if (auto text = std::get_if<Text>(&part)) body.raw("{\"type\":\"text\",\"text\":").quoted(text->value).raw("}");
+              else if (auto media = std::get_if<Media>(&part)) write_media(body, *media);
+              else return reason::error(ErrorKind::Unsupported, reason::interactions_request::unsupported_input_content);
+            }
+            body.raw("]}");
           }
-          body.raw("]}");
         }
+        if (!body.ok()) return limit_error();
       }
-      if (!body.ok()) return limit_error();
+      if (!pending.empty()) return invalid(reason::interactions_request::all_pending_functions_require_host);
+      body.raw("]");
+    } else {
+      body.raw("}");
     }
-    if (!pending.empty()) return invalid(reason::interactions_request::all_pending_functions_require_host);
-    body.raw("]");
     request_controls::write_extensions(body, request.extensions);
     body.raw("}");
     if (!body.ok()) return limit_error();

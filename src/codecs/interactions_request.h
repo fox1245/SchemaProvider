@@ -95,6 +95,11 @@ struct Request {
   // What the model may call. `required_tool` stays the short form of Any with one function; setting both is refused.
   // Like `required_tool`, it is a choice of one turn and is not bound into native replay.
   std::optional<ToolChoice> tool_choice;
+  // Empty-input interaction creation (used to pre-create a Live Interactions session before connecting over WS):
+  // when true and `messages` is empty, `"input"` is omitted from the request JSON (buffered only).
+  bool allow_empty_input = false;
+  // Live Interactions input dispatch mode ("immediate" or "silent").
+  std::optional<std::string> input_mode;
 
   static Request simple(std::string model_name, std::string user_prompt,
                         std::optional<uint64_t> max_tokens = std::nullopt,
@@ -114,6 +119,14 @@ struct Request {
     request.system = std::move(system_prompt);
     request.messages = std::move(history);
     request.max_output_tokens = max_tokens;
+    return request;
+  }
+  static Request live(std::string model_name, std::string system_prompt = {}, bool store = false) {
+    Request request;
+    request.model = std::move(model_name);
+    request.system = std::move(system_prompt);
+    request.store = store;
+    request.allow_empty_input = true;
     return request;
   }
 };
