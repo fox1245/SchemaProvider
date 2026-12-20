@@ -27,6 +27,20 @@ bool item_status(json::Value v, bool optional, bool final) {
 bool opaque(std::string_view type) {
   return type != "message" && type != "function_call" && type != "reasoning" && type != "computer_call" && type != "mcp_approval_request";
 }
+bool is_video_call(std::string_view type) {
+  return type == "video_metadata_call" || type == "video_read_call";
+}
+bool client_video_call(json::Value v) {
+  const auto type = v.get("type");
+  const auto exec = v.get("execution");
+  return type.is_string() && is_video_call(type.as_string()) && exec.is_string() && exec.as_string() == "client";
+}
+bool item_is_opaque(json::Value v) {
+  const auto type = v.get("type");
+  if (!type.is_string()) return false;
+  if (is_video_call(type.as_string())) return !client_video_call(v);
+  return opaque(type.as_string());
+}
 // Opaque server execution is observable metadata, never a host tool invocation.
 bool server_event(std::string_view type) {
   return type == "response.web_search_call.in_progress" || type == "response.web_search_call.searching" || type == "response.web_search_call.completed" ||
@@ -225,6 +239,14 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
   if (!emit(RawWire{std::move(wire_type), wire})) return false;
   if (!streaming) {
     if (!emit(ResponseEnvelope{wire})) return false;
+    if (context_->responses_lifecycle() == static_cast<std::uint8_t>(responses::Lifecycle::Delete)) {
+      auto deleted = root.get("deleted");
+      if (!deleted.is_bool() || !deleted.as_bool()) return fail(ErrorKind::ProtocolCorrupt, reason::responses::delete_unconfirmed);
+      if (root.get("id").is_string() && !root.get("id").as_string().empty()) generation_ = std::string(root.get("id").as_string());
+      begun_ = true;
+      if (!emit(Begin{generation_}) || !emit(Stop{{StopKind::Unknown, "deleted"}})) return false;
+      terminal_ = true; return true;
+    }
     return response(root, {}, false);
   }
   if (!nonempty(type)) return fail(ErrorKind::ProtocolCorrupt, reason::responses::event_type_required);
@@ -234,7 +256,7 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
     return fail(ErrorKind::ProtocolCorrupt, reason::responses::event_type_mismatch);
   event = type.as_string();
   const auto envelope = root.get("response");
-  const bool response_event = event == "response.created" || event == "response.in_progress" ||
+  const bool response_event = event == "response.created" || event == "response.queued" || event == "response.in_progress" ||
       event == "response.completed" || event == "response.incomplete" || event == "response.done" ||
       event == "response.failed" || event == "response.cancelled";
   if (response_event && envelope.is_object()) {
@@ -256,7 +278,7 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
       event == "response.output_text.delta" || event == "response.output_text.done" || event == "response.refusal.delta" || event == "response.refusal.done" ||
       event == "response.reasoning_summary_text.delta" || event == "response.reasoning_summary_text.done" || event == "response.reasoning_text.delta" || event == "response.reasoning_text.done" ||
       event == "response.output_text.annotation.added";
-  const bool lifecycle = event == "response.created" || event == "response.in_progress" ||
+  const bool lifecycle = event == "response.created" || event == "response.queued" || event == "response.in_progress" ||
       event == "response.completed" || event == "response.incomplete" || event == "response.done";
   const bool output_item = event == "response.output_item.added" || event == "response.output_item.done";
   // An event named after a service-run item (response.<item type>.<step> or response.<item type>_<field>.<step>)
@@ -315,8 +337,9 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
   if (server_event(event) || progress) {
     const auto prefix = std::string("response.") + item->type;
     const bool named = event.starts_with(prefix) && event.size() > prefix.size() && (event[prefix.size()] == '.' || event[prefix.size()] == '_');
-    if (progress && (!opaque(item->type) || !named)) return fail(ErrorKind::Unsupported, reason::responses::event_unsupported);
-    if (!opaque(item->type) || !named) return fail(ErrorKind::ProtocolCorrupt, reason::responses::server_event_item_mismatch);
+    const bool server_or_video = opaque(item->type) || is_video_call(item->type);
+    if (progress && (!server_or_video || !named)) return fail(ErrorKind::Unsupported, reason::responses::event_unsupported);
+    if (!server_or_video || !named) return fail(ErrorKind::ProtocolCorrupt, reason::responses::server_event_item_mismatch);
     // A preview frame is an observation retained as raw wire; the finished image arrives with the
     // completed item, so its payload is only checked for shape here.
     if (event == "response.image_generation_call.partial_image" &&
@@ -344,8 +367,12 @@ bool Codec::response(json::Value v, std::string_view event, bool streaming) {
   auto status = v.get("status"), output = v.get("output"), details = v.get("incomplete_details");
   if (!nonempty(status) || !output.is_array() || (details.valid() && !details.is_null() && !details.is_object())) return fail(ErrorKind::ProtocolCorrupt, reason::responses::response_status_or_output_invalid);
   const auto state = status.as_string();
-  const bool final = state == "completed" || state == "incomplete";
-  if (state == "failed" || state == "cancelled" || error.is_object()) {
+  const bool cancelling = context_->responses_lifecycle() == static_cast<std::uint8_t>(responses::Lifecycle::Cancel);
+  const bool may_be_pending = !streaming &&
+      (context_->responses_lifecycle() == static_cast<std::uint8_t>(responses::Lifecycle::Get) || cancelling || context_->responses_background());
+  const bool cancelled_ok = !streaming && cancelling && state == "cancelled" && !error.is_object();
+  const bool final = state == "completed" || state == "incomplete" || cancelled_ok;
+  if (state == "failed" || (state == "cancelled" && !cancelled_ok) || error.is_object()) {
     if (!begun_) {
       generation_ = v.get("id").as_string(); model_ = v.get("model").as_string(); created_at_ = v.get("created_at").as_double();
       if (!emit(Begin{generation_}) || !emit(MessageBegin{{0}, generation_, Role::Assistant, context_})) return false;
@@ -362,14 +389,16 @@ bool Codec::response(json::Value v, std::string_view event, bool streaming) {
     return fail(state == "cancelled" ? ErrorKind::Cancelled : ErrorKind::RemoteFailure, reason::responses::remote_failure_status);
   }
   if (!final && state != "in_progress" && state != "queued") return fail(ErrorKind::Unsupported, reason::responses::response_status_unsupported);
-  if (!streaming && !final) return fail(ErrorKind::Truncated, reason::responses::buffered_not_terminal);
+  if (!streaming && !final && !may_be_pending) return fail(ErrorKind::Truncated, reason::responses::buffered_not_terminal);
   if (streaming && event == "response.done" && !final)
     return fail(ErrorKind::ProtocolCorrupt, reason::responses::done_envelope_required);
   if (streaming && ((event == "response.completed" && state != "completed") || (event == "response.incomplete" && state != "incomplete") ||
+      (event == "response.queued" && state != "queued") ||
       (event == "response.in_progress" && state != "in_progress") ||
-      ((event == "response.created" || event == "response.in_progress") && final))) return fail(ErrorKind::ProtocolCorrupt, reason::responses::response_status_mismatch);
+      ((event == "response.created" || event == "response.queued" || event == "response.in_progress") && final)))
+    return fail(ErrorKind::ProtocolCorrupt, reason::responses::response_status_mismatch);
   if (!final && details.is_object()) return fail(ErrorKind::ProtocolCorrupt, reason::responses::incomplete_details_early);
-  if (state == "completed" && details.is_object()) return fail(ErrorKind::ProtocolCorrupt, reason::responses::incomplete_details_unexpected);
+  if ((state == "completed" || cancelled_ok) && details.is_object()) return fail(ErrorKind::ProtocolCorrupt, reason::responses::incomplete_details_unexpected);
   StopReason stop;
   if (state == "incomplete") {
     if (!details.is_object() || !nonempty(details.get("reason"))) return fail(ErrorKind::ProtocolCorrupt, reason::responses::incomplete_reason_required);
@@ -382,6 +411,10 @@ bool Codec::response(json::Value v, std::string_view event, bool streaming) {
     const bool finished = kind == StopKind::EndTurn || kind == StopKind::ToolUse || kind == StopKind::Refusal;
     stop = {finished ? StopKind::Unknown : kind, std::string(reason)};
     stop.details = own(details); if (!stop.details) return false;
+  } else if (cancelled_ok) {
+    stop = {StopKind::Unknown, "cancelled"};
+  } else if (!final && may_be_pending) {
+    stop = {StopKind::Pending, std::string(state)};
   }
   if (!begun_) {
     if (streaming && event != "response.created") return fail(ErrorKind::ProtocolCorrupt, reason::responses::created_required);
@@ -396,8 +429,8 @@ bool Codec::response(json::Value v, std::string_view event, bool streaming) {
     usage_ = {};
     if (!emit(UsageUpdate{usage_})) return false;
   } else if (!usage(reported_usage)) return false;
-  unknown(v, {"id", "object", "model", "created_at", "status", "error", "incomplete_details", "output", "usage", "store", "instructions", "tools", "tool_choice", "parallel_tool_calls", "reasoning", "max_output_tokens", "temperature", "top_p", "text", "metadata", "previous_response_id", "service_tier", "background", "truncation", "user", "safety_identifier", "prompt_cache_key"});
-  if (!final) {
+  unknown(v, {"id", "object", "model", "created_at", "status", "error", "incomplete_details", "output", "usage", "store", "instructions", "tools", "tool_choice", "parallel_tool_calls", "reasoning", "max_output_tokens", "temperature", "top_p", "text", "metadata", "previous_response_id", "service_tier", "background", "background_options", "prompt_cache_options", "prompt_cache_retention", "truncation", "user", "safety_identifier", "prompt_cache_key", "billing", "completed_at", "max_tool_calls", "top_logprobs", "conversation", "prompt"});
+  if (streaming && !final) {
     if (output.size()) return fail(ErrorKind::ProtocolCorrupt, reason::responses::created_output_not_empty);
     return true;
   }
@@ -418,7 +451,8 @@ bool Codec::response(json::Value v, std::string_view event, bool streaming) {
     for (const auto& [position, item] : items_) {
       (void)position;
       auto item_state = item.done->root().get("status");
-      if (!opaque(item.type) && item_state.is_string() && item_state.as_string() != "completed") return fail(ErrorKind::ProtocolCorrupt, reason::responses::output_incomplete_item);
+      if (!item_is_opaque(item.done->root()) && item_state.is_string() && item_state.as_string() != "completed")
+        return fail(ErrorKind::ProtocolCorrupt, reason::responses::output_incomplete_item);
     }
     // The stop table gives the kind of a completed response; under EndTurn its content decides a call or a refusal.
     const auto kind = table_stop(descriptor_, state);
@@ -456,11 +490,14 @@ bool Codec::item_fields(json::Value v, bool final) {
     if (!v.get("server_label").is_string() || !nonempty(v.get("name")) || !v.get("arguments").is_string())
       return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_mcp_approval_request_invalid);
     if (v.get("arguments").as_string().size() > limits_.max_tool_bytes) return fail(ErrorKind::ResourceLimit, reason::responses::arguments_limit);
+  } else if (client_video_call(v)) {
+    if (!nonempty(v.get("call_id")) || !item_status(v.get("status"), true, final))
+      return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_video_call_invalid);
   } else if (type == "reasoning") {
     if (!v.get("summary").is_array() || !nullable_string(v.get("encrypted_content")) || !item_status(v.get("status"), true, final) ||
         (v.get("content").valid() && !v.get("content").is_null() && !v.get("content").is_array())) return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_reasoning_invalid);
     unknown(v, {"id", "type", "summary", "content", "encrypted_content", "status"});
-  } else if (opaque(type)) {
+  } else if (item_is_opaque(v)) {
     auto status = v.get("status");
     if (status.valid() && !nonempty(status)) return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_server_status_invalid);
     if (status.is_string()) {
@@ -482,15 +519,16 @@ bool Codec::initial_metadata(json::Value initial, json::Value final, std::initia
   return true;
 }
 bool Codec::add_item(json::Value v, uint64_t position, bool streaming) {
+  const bool items_final = !streaming && (status_.empty() || status_ == "completed" || status_ == "incomplete");
   if (position >= limits_.max_parts || items_.size() >= limits_.max_parts) return fail(ErrorKind::ResourceLimit, reason::responses::item_limit);
-  if (items_.contains(position) || !item_fields(v, !streaming)) return items_.contains(position) ? fail(ErrorKind::ProtocolCorrupt, reason::responses::item_index_duplicate) : false;
+  if (items_.contains(position) || !item_fields(v, items_final)) return items_.contains(position) ? fail(ErrorKind::ProtocolCorrupt, reason::responses::item_index_duplicate) : false;
   Item item; item.id = v.get("id").as_string(); item.type = v.get("type").as_string();
   item.index = position;
   if (!ids_.insert(item.id).second) return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_id_duplicate);
   if (streaming) { item.added = own(v); if (!item.added) return false; }
   PartHeader header; header.wire_type = item.type; header.wire_id = item.id;
-  if (item.type == "computer_call") {
-    // Its part opens when the item is done, with the final actions as the call's input.
+  if (item.type == "computer_call" || client_video_call(v)) {
+    // Its part opens when the item is done, with the final arguments/actions as the call's input.
     item.call_id = v.get("call_id").as_string();
     if (!call_ids_.insert(item.call_id).second) return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_call_id_duplicate);
     function_seen_ = true;
@@ -504,7 +542,7 @@ bool Codec::add_item(json::Value v, uint64_t position, bool streaming) {
     if (!begin_part(item.local, PartKind::ToolCall, std::move(header), order(position))) return false;
     item.arguments = v.get("arguments").as_string();
     if (!emit(PartDelta{item.local, {PartKind::ToolCall, item.arguments}})) return false;
-  } else if (item.type == "reasoning" || (opaque(item.type) && item.type != "image_generation_call")) {
+  } else if (item.type == "reasoning" || (item_is_opaque(v) && item.type != "image_generation_call")) {
     if (!begin_part(item.local, item.type == "reasoning" ? PartKind::Reasoning : PartKind::Opaque, std::move(header), order(position))) return false;
   }
   auto [where, inserted] = items_.emplace(position, std::move(item)); (void)inserted;
@@ -666,13 +704,14 @@ bool Codec::done_item(json::Value v, uint64_t position, bool streaming) {
   auto found = items_.find(position);
   if (found == items_.end() || found->second.closed) return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_done_mismatch);
   auto& item = found->second;
-  if (!item_fields(v, true)) return false;
+  const bool items_final = streaming || status_.empty() || status_ == "completed" || status_ == "incomplete";
+  if (!item_fields(v, items_final)) return false;
   if (v.get("id").as_string() != item.id || v.get("type").as_string() != item.type) return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_done_identity_mismatch);
   // Hosted/unknown items have provider-defined evolving payload fields. Their
   // identity and terminal status are checked; retain each full wire observation
   // and the final opaque snapshot without inventing field-level semantics.
-  if (item.added && !opaque(item.type) &&
-      !initial_metadata(item.added->root(), v, {"status", "content", "summary", "arguments", "encrypted_content", "output", "error", "code", "results", "action", "actions", "pending_safety_checks", "tools"})) return false;
+  if (item.added && !item_is_opaque(v) &&
+      !initial_metadata(item.added->root(), v, {"status", "content", "summary", "arguments", "encrypted_content", "output", "error", "code", "results", "action", "actions", "pending_safety_checks", "tools", "execution", "file_id", "video_id", "start_seconds", "end_seconds", "modalities", "frames", "compression"})) return false;
   if (item.added) {
     auto previous = item.added->root().get("status"), next = v.get("status");
     if (previous.is_string() && (previous.as_string() == "completed" || previous.as_string() == "incomplete" || previous.as_string() == "failed") &&
@@ -695,10 +734,11 @@ bool Codec::done_item(json::Value v, uint64_t position, bool streaming) {
     if (!begin_part(item.local, PartKind::ToolCall, std::move(header), order(position)) ||
         !emit(PartSeal{item.local, v.get("arguments").as_string(), metadata})) return false;
     item.done = std::move(metadata);
-  } else if (item.type == "computer_call") {
+  } else if (item.type == "computer_call" || client_video_call(v)) {
     if (v.get("call_id").as_string() != item.call_id) return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_function_snapshot_contradiction);
     auto metadata = own(v); if (!metadata) return false;
-    PartHeader header; header.wire_type = item.type; header.wire_id = item.call_id; header.name = "computer";
+    PartHeader header; header.wire_type = item.type; header.wire_id = item.call_id;
+    header.name = item.type == "computer_call" ? "computer" : item.type;
     const auto input = v.dump();
     if (!begin_part(item.local, PartKind::ToolCall, std::move(header), order(position)) ||
         !emit(PartSeal{item.local, input, metadata})) return false;

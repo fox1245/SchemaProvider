@@ -215,7 +215,7 @@ struct UsageSum {
 UsageSum usage_sum(const Selection& selection, const Usage& usage, const UsageRules& rules);
 // The token units a chat request's bound and estimate read (by the plain name descriptor::plain_price_unit gives), and
 // the tool fees (`tool:<type>`).
-inline constexpr std::string_view chat_units[]{"input", "cache_read", "cache_write", "cache_write_1h", "input_audio",
+inline constexpr std::string_view chat_units[]{"input", "cache_read", "cache_write", "cache_write_1h", "cache_write_12h", "input_audio",
                                                "output", "reasoning", "output_image", "output_audio", "request", "cache_read_audio",
                                                "input_image"};
 // A unit a chat request is priced by that `entry` lists at the standard rates and not under `tier`, in any band: under

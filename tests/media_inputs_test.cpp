@@ -397,9 +397,21 @@ void declared_origin_and_unsupported_precedence() {
     expect_part(family, Origin::OpenRouter, Media::url(MediaKind::Document, "https://example.test/report.pdf", "application/pdf"),
         R"({"type":"file","file":{"filename":"document.pdf","file_data":"https://example.test/report.pdf"}})");
   }
-  expect_error(run1(Fam::Responses, Origin::Direct, inline_media("audio/wav"), false), ErrorKind::Unsupported);
-  expect_error(run1(Fam::Responses, Origin::Direct, video, false), ErrorKind::Unsupported);
   const auto wav = inline_media("audio/wav");
+  expect_part(Fam::Responses, Origin::Direct, wav,
+      "{\"type\":\"input_audio\",\"audio_url\":" + json::quote(data_url(wav)) + ",\"format\":{\"type\":\"audio/wav\"}}");
+  const auto pcm = inline_media(MediaKind::Audio, "audio/pcm;rate=24000", "samples");
+  expect_part(Fam::Responses, Origin::Direct, pcm,
+      "{\"type\":\"input_audio\",\"audio_url\":\"data:audio/pcm;base64," + *pcm.data + "\",\"format\":{\"type\":\"audio/pcm\",\"sample_rate\":24000}}");
+  expect_part(Fam::Responses, Origin::Direct, Media::file(MediaKind::Audio, "file-audio", "audio/mpeg"),
+      R"({"type":"input_audio","file_id":"file-audio","format":{"type":"audio/mpeg"}})");
+  expect_part(Fam::Responses, Origin::Direct, Media::file(MediaKind::Audio, "file-audio-raw"),
+      R"({"type":"input_audio","file_id":"file-audio-raw"})");
+  expect_error(run1(Fam::Responses, Origin::Direct, inline_media(MediaKind::Audio, "audio/pcm", "samples"), false), ErrorKind::InvalidRequest);
+  expect_error(run1(Fam::Responses, Origin::Direct, inline_media(MediaKind::Audio, "audio/pcm;rate=4000", "samples"), false), ErrorKind::InvalidRequest);
+  expect_error(run1(Fam::Responses, Origin::Direct, inline_media(MediaKind::Audio, "audio/wav;rate=16000", "RIFF" + be32(36) + "WAVEfmt "), false), ErrorKind::InvalidRequest);
+  expect_error(run1(Fam::Responses, Origin::Direct, Media::url(MediaKind::Audio, "https://example.test/a.wav", "audio/wav"), false), ErrorKind::Unsupported);
+  expect_error(run1(Fam::Responses, Origin::Direct, video, false), ErrorKind::Unsupported);
   expect_part(Fam::Responses, Origin::OpenRouter, wav,
       "{\"type\":\"input_audio\",\"input_audio\":{\"data\":" + json::quote(*wav.data) + ",\"format\":\"wav\"}}");
   expect_part(Fam::Responses, Origin::OpenRouter, video,
@@ -523,9 +535,11 @@ void policy_cannot_create_unrepresentable_sources() {
   const auto policy = std::get<descriptor::PolicySnapshot>(std::move(loaded));
   for (const auto family : {Fam::Chat, Fam::ChatCanonical, Fam::Responses, Fam::Messages}) {
     const auto& d = load_descriptor(family, default_origin(family, Origin::Direct), policy);
-    for (const auto& media : {Media::url(MediaKind::Audio, "https://example.test/sound", "audio/wav"),
-                             Media::file(MediaKind::Audio, "file-audio", "audio/wav")})
-      expect_error(run_descriptor(family, d, {media}, false), ErrorKind::Unsupported);
+    expect_error(run_descriptor(family, d, {Media::url(MediaKind::Audio, "https://example.test/sound", "audio/wav")}, false),
+                 ErrorKind::Unsupported);
+    if (family != Fam::Responses)
+      expect_error(run_descriptor(family, d, {Media::file(MediaKind::Audio, "file-audio", "audio/wav")}, false),
+                   ErrorKind::Unsupported);
   }
 }
 // A kind the policy admits from no source is refused with the text of its kind and the code of the check,
@@ -614,7 +628,7 @@ void generate_alias_inputs_and_safety() {
                              Media::file(kind, "https://generativelanguage.googleapis.com/v1beta/files/alias", mime)})
       expect_part(Fam::Gemini, Origin::Direct, input, google_part(Fam::Gemini, input));
     for (const auto family : {Fam::Chat, Fam::ChatCanonical, Fam::Responses, Fam::Messages, Fam::Interactions}) {
-      const auto error = kind == MediaKind::Audio && (family == Fam::Responses || family == Fam::Messages)
+      const auto error = kind == MediaKind::Audio && family == Fam::Messages
           ? ErrorKind::Unsupported : ErrorKind::InvalidRequest;
       expect_error(run1(family, Origin::Direct, media, false), error);
     }

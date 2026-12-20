@@ -65,13 +65,14 @@ std::optional<Error> admit(const descriptor::ValidatedDescriptor& descriptor, co
   // Policy may narrow provider support, but cannot create a source union the
   // encoder has no wire representation for (or make inline_audio dereference a URL).
   const auto family = descriptor.family();
+  const bool router = descriptor::openrouter_gateway(descriptor);
   const bool unrepresentable =
       (family == "openai.chat" &&
        ((media.kind == MediaKind::Audio && media.source != MediaSource::Inline) ||
         ((media.kind == MediaKind::Image || media.kind == MediaKind::Video) && media.source == MediaSource::File))) ||
       (family == "openai.responses" &&
-       ((media.kind == MediaKind::Audio && media.source != MediaSource::Inline) ||
-        (media.kind == MediaKind::Video && media.source == MediaSource::File))) ||
+       ((media.kind == MediaKind::Audio && (media.source == MediaSource::Url || (router && media.source != MediaSource::Inline))) ||
+        (media.kind == MediaKind::Video && (router ? media.source == MediaSource::File : media.source != MediaSource::File)))) ||
       (family == "anthropic.messages" && (media.kind == MediaKind::Audio || media.kind == MediaKind::Video));
   if (unrepresentable) return uncoded(ErrorKind::Unsupported, "this family cannot represent this media kind or source");
   const auto& policy = descriptor::media_policy(descriptor).kinds[static_cast<std::size_t>(media.kind)];

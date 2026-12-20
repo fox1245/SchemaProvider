@@ -82,6 +82,15 @@ void builtin_catalogue_is_data() {
     for (std::size_t i = 1; i < builtin->entries().size(); ++i) CHECK(builtin->entries()[i - 1].id < builtin->entries()[i].id);
     const auto* luna = builtin->entry("gpt-6-luna");
     CHECK(luna && luna->output_limit == std::optional<std::uint64_t>(128000) && luna->source == std::optional<std::string>("verified"));
+    for (const auto id : {"gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.3-astra"}) {
+      const auto* entry = builtin->entry(id);
+      CHECK(entry && entry->context_window == 1050000u && entry->input_limit == 922000u && entry->output_limit == 128000u &&
+            entry->origins == std::vector<std::string>({"https://api.openai.com"}));
+    }
+    const auto policy = builtin_policy();
+    CHECK(policy && policy->control_value_admitted("openai.responses", "https://api.openai.com", "gpt-6.3-astra", Control::ServiceTier, "fast") == true);
+    CHECK(policy && policy->control_value_admitted("openai.responses", "https://api.openai.com", "gpt-6.3-astra", Control::ServiceTier, "ultrafast") == false);
+    CHECK(policy && policy->control_value_admitted("openai.responses", "https://api.openai.com", "gpt-6.1-terra", Control::ServiceTier, "ultrafast") == std::nullopt);
     const auto omni = builtin->find("google.generate", "https://generativelanguage.googleapis.com", "gemini-omni-1.1-flash");
     CHECK(omni.entry && omni.relation == ModelRelation::Exact && !omni.family_listed);
     // The canonical text reads back as the same catalogue.
@@ -461,12 +470,15 @@ void control_values_meet_defaults_and_families() {
 }
 
 // The embedded temperature profiles reproduce the refusals of the retired family lists, each at its provider's own
-// origin and for the families that provider serves, and no embedded entry states control values.
+// origin and for the families that provider serves, and only verified entries that narrow a control state control values.
 void embedded_temperature_profiles() {
     const auto builtin = builtin_catalogue();
-    std::size_t profiles = 0;
+    std::size_t profiles = 0, valued = 0;
     for (const auto& entry : builtin->entries()) {
-        CHECK(entry.control_values.empty());
+        if (!entry.control_values.empty()) {
+            CHECK(entry.id == "gpt-6.3-astra");
+            ++valued;
+        }
         if (!entry.temperature) continue;
         ++profiles;
         if (entry.origins.size() != 1) std::fprintf(stderr, "  temperature profile %s is not scoped to one origin\n", entry.id.c_str());
@@ -477,8 +489,8 @@ void embedded_temperature_profiles() {
         CHECK(anthropic || openai);
         CHECK(entry.families == (anthropic ? std::vector<std::string>{"anthropic.messages"} : std::vector<std::string>{"openai.chat", "openai.responses"}));
     }
-    CHECK(profiles == 11);
-    CHECK(builtin->to_json().find("control_values") == std::string::npos);
+    CHECK(profiles == 11 && valued == 1);
+    CHECK(builtin->to_json().find("control_values") != std::string::npos);
 }
 
 // The embedded profiles take part in find() too, which picks defaults, limits and prices. A host's shorter profile is

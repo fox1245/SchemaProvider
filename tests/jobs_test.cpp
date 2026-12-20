@@ -1,6 +1,7 @@
 // Provider jobs (D6): an OpenRouter video submit, a poll of its handle and a download of its output, the request
 // each takes and the typed state or content of a response, and the runtime's file sink for a download.
 #include "codecs/interaction_jobs.h"
+#include "codecs/response_jobs.h"
 #include "codecs/jobs.h"
 #include "codecs/reason.h"
 #include "descriptor/presets.h"
@@ -174,6 +175,46 @@ void interaction_jobs() {
   const Error failed = reason::error(ErrorKind::RemoteFailure, reason::interactions::remote_failed);
   CHECK(failed.safe_message == "interaction failed" && failed.reason == "interactions.remote.failed");
   CHECK(std::get<jobs::State>(state(Failure{failed, {pending.messages}})).status == jobs::Status::Failed);
+  Error lost{ErrorKind::Transport, "transport failure"};
+  CHECK(std::holds_alternative<Failure>(state(Failure{lost, {}})));
+}
+
+void response_jobs() {
+  const auto d = descriptor::presets::openai_responses();
+  Completion pending;
+  Message message;
+  message.id = "resp_abc123";
+  pending.messages.push_back(message);
+  pending.stop = StopReason{StopKind::Pending, "in_progress"};
+  pending.model = {"fixture-model", {}, ServedRelation::NotReported};
+  const auto handle = jobs::from_response(d, pending);
+  CHECK(handle && handle->endpoint == "responses" && handle->origin == "https://api.openai.com" &&
+        handle->id == "resp_abc123" && handle->model == "fixture-model");
+  CHECK(!jobs::from_response(descriptor::presets::openai_chat(), pending));
+  const auto poll = jobs::response_poll(*handle);
+  CHECK(poll.lifecycle == responses::Lifecycle::Get && poll.response_id == handle->id && poll.model == handle->model &&
+        poll.messages.empty());
+  const auto cancel = jobs::response_cancel(*handle);
+  CHECK(cancel.lifecycle == responses::Lifecycle::Cancel && cancel.response_id == handle->id);
+  const auto erase = jobs::response_delete(*handle);
+  CHECK(erase.lifecycle == responses::Lifecycle::Delete && erase.response_id == handle->id);
+  const auto state = [&](sp::Outcome outcome) { return jobs::response_state(d, outcome); };
+  CHECK(std::get<jobs::State>(state(pending)).status == jobs::Status::Running && std::get<jobs::State>(state(pending)).handle.id == handle->id);
+  auto queued = pending; queued.stop.raw = "queued";
+  CHECK(std::get<jobs::State>(state(queued)).status == jobs::Status::Pending);
+  auto done = pending; done.stop = StopReason{StopKind::EndTurn, "completed"};
+  CHECK(std::get<jobs::State>(state(done)).status == jobs::Status::Completed);
+  auto cancelled = pending; cancelled.stop = StopReason{StopKind::Unknown, "cancelled"};
+  CHECK(std::get<jobs::State>(state(cancelled)).status == jobs::Status::Cancelled);
+  Completion deleted; deleted.stop = StopReason{StopKind::Unknown, "deleted"};
+  CHECK(std::get<jobs::State>(state(deleted)).status == jobs::Status::Completed && std::get<jobs::State>(state(deleted)).raw_status == "deleted");
+  auto unknown = pending; unknown.stop = StopReason{StopKind::Unknown, "reasoning_deadline_exceeded"};
+  CHECK(std::get<jobs::State>(state(unknown)).status == jobs::Status::Unknown &&
+        std::get<jobs::State>(state(unknown)).raw_status == "reasoning_deadline_exceeded");
+  const Error failed = reason::error(ErrorKind::RemoteFailure, reason::responses::remote_failure_status);
+  CHECK(std::get<jobs::State>(state(Failure{failed, {pending.messages}})).status == jobs::Status::Failed);
+  const Error cancelled_err = reason::error(ErrorKind::Cancelled, reason::responses::remote_failure);
+  CHECK(std::get<jobs::State>(state(Failure{cancelled_err, {pending.messages}})).status == jobs::Status::Cancelled);
   Error lost{ErrorKind::Transport, "transport failure"};
   CHECK(std::holds_alternative<Failure>(state(Failure{lost, {}})));
 }
@@ -362,6 +403,6 @@ void runtime_job() {
 }  // namespace
 
 int main() {
-  try { video_submit(); job_requests(); job_states(); job_content(); interaction_jobs(); runtime_job(); std::cout << "job properties passed\n"; return 0; }
+  try { video_submit(); job_requests(); job_states(); job_content(); interaction_jobs(); response_jobs(); runtime_job(); std::cout << "job properties passed\n"; return 0; }
   catch (const std::exception& error) { std::cerr << "job test failed: " << error.what() << '\n'; return 1; }
 }

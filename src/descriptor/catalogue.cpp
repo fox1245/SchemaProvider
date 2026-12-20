@@ -827,7 +827,7 @@ std::string_view plain_price_unit(std::string_view name) noexcept {
   constexpr std::pair<std::string_view, std::string_view> names[]{
       {"prompt", "input"},          {"completion", "output"},
       {"input_cache_read", "cache_read"}, {"input_cache_write", "cache_write"},
-      {"input_cache_write_1h", "cache_write_1h"}, {"internal_reasoning", "reasoning"},
+      {"input_cache_write_1h", "cache_write_1h"}, {"input_cache_write_12h", "cache_write_12h"}, {"internal_reasoning", "reasoning"},
       {"audio", "input_audio"},     {"audio_output", "output_audio"},
       {"input_audio_cache", "cache_read_audio"}, {"image_output", "output_image"}};
   for (const auto& [listed, plain] : names)
@@ -925,7 +925,7 @@ enum class Bills : std::uint8_t { Input, InputPart, AudioCache, CacheWrite, Outp
 constexpr std::pair<std::string_view, Bills> billed_units[]{
     {"input", Bills::Input},             {"cache_read", Bills::InputPart},      {"input_audio", Bills::InputPart},
     {"cache_read_audio", Bills::AudioCache},
-    {"cache_write", Bills::CacheWrite},  {"cache_write_1h", Bills::CacheWrite}, {"output", Bills::Output},
+    {"cache_write", Bills::CacheWrite},  {"cache_write_1h", Bills::CacheWrite}, {"cache_write_12h", Bills::CacheWrite}, {"output", Bills::Output},
     {"reasoning", Bills::OutputPart},    {"output_image", Bills::OutputPart},   {"output_audio", Bills::OutputPart},
     {"request", Bills::Request}};
 // The plain names of the units left out with `unit`.
@@ -937,7 +937,7 @@ std::vector<std::string_view> left_out_with(std::string_view unit) {
     case Bills::Input: return {"input"};
     case Bills::InputPart: return {plain, "input"};
     case Bills::AudioCache: return {plain, "input_audio", "input"};
-    case Bills::CacheWrite: return {"cache_write", "cache_write_1h", "input"};
+    case Bills::CacheWrite: return {"cache_write", "cache_write_1h", "cache_write_12h", "input"};
     case Bills::Output: return {"output"};
     case Bills::OutputPart: return {plain, "output"};
     case Bills::Request: return {"request", "input", "output"};

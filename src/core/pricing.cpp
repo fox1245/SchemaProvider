@@ -38,7 +38,7 @@ std::optional<std::uint64_t> ModelPrice::* slot_of(std::string_view name) {
       {"input", &ModelPrice::input},           {"output", &ModelPrice::output},
       {"cache_read", &ModelPrice::cache_read}, {"cache_write", &ModelPrice::cache_write},
       {"reasoning", &ModelPrice::reasoning},   {"request", &ModelPrice::request},
-      {"cache_write_1h", &ModelPrice::cache_write_1h}, {"output_image", &ModelPrice::output_image},
+      {"cache_write_1h", &ModelPrice::cache_write_1h}, {"cache_write_12h", &ModelPrice::cache_write_12h}, {"output_image", &ModelPrice::output_image},
       {"input_audio", &ModelPrice::input_audio}, {"output_audio", &ModelPrice::output_audio},
       {"ceiling_input", &ModelPrice::ceiling_input}, {"ceiling_output", &ModelPrice::ceiling_output},
       {"ceiling_request", &ModelPrice::ceiling_request}, {"cache_read_audio", &ModelPrice::cache_read_audio}};
@@ -163,7 +163,7 @@ ModelPrice dearest_price_of(const descriptor::CatalogueEntry& entry, std::string
 
 namespace {
 // The units of each side's token prices (plain names) beside the listing members a ceiling covers.
-constexpr std::string_view input_units[]{"input", "cache_read", "cache_write", "cache_write_1h", "input_audio", "input_image",
+constexpr std::string_view input_units[]{"input", "cache_read", "cache_write", "cache_write_1h", "cache_write_12h", "input_audio", "input_image",
                                          "cache_read_audio"};
 constexpr std::string_view output_units[]{"output", "reasoning", "output_image", "output_audio"};
 bool counts_on(TokenSide side, std::string_view name) {
@@ -457,13 +457,19 @@ UsageSum usage_sum(const Selection& selection, const Usage& usage, const UsageRu
                        hour->second.value == cache_write - five->second.value;
     const bool variable_write = selection.is_variable("cache_write") && (split ? five->second.value : cache_write) > 0;
     const bool variable_hour = selection.is_variable("cache_write_1h") && (split ? hour->second.value : cache_write) > 0;
-    if (variable_write || variable_hour) {
+    const bool variable_12h = !split && selection.is_variable("cache_write_12h") && cache_write > 0;
+    if (variable_write || variable_hour || variable_12h) {
       if (variable_write) { out.unpriced.emplace_back("cache_write"); complete = false; }
       if (variable_hour) { out.unpriced.emplace_back("cache_write_1h"); complete = false; }
-    } else if (price.cache_write_1h && cache_write && five != usage.extra.end() && hour != usage.extra.end() &&
-        five->second.value <= cache_write && hour->second.value == cache_write - five->second.value) {
+      if (variable_12h) { out.unpriced.emplace_back("cache_write_12h"); complete = false; }
+    } else if (price.cache_write_1h && cache_write && split) {
       maybe_image(write.unit, five->second.value, write.value, "cache_write", price.input, image_rate_assumptions[2]);
       maybe_image("cache_write_1h", hour->second.value, price.cache_write_1h, "cache_write_1h", write.value, image_rate_assumptions[2]);
+    } else if (price.cache_write_12h && cache_write && (!write.value || *price.cache_write_12h > *write.value) &&
+               (!price.cache_write_1h || *price.cache_write_12h > *price.cache_write_1h)) {
+      assume("cache_write at cache_write_12h");
+      maybe_image("cache_write_12h", cache_write, price.cache_write_12h, "cache_write_12h", write.value ? write.value : price.cache_write_1h,
+                  image_rate_assumptions[2]);
     } else if (price.cache_write_1h && cache_write && (!write.value || *price.cache_write_1h > *write.value)) {
       assume("cache_write at cache_write_1h");
       maybe_image("cache_write_1h", cache_write, price.cache_write_1h, "cache_write_1h", write.value, image_rate_assumptions[2]);
@@ -528,6 +534,7 @@ UsageSum usage_sum(const Selection& selection, const Usage& usage, const UsageRu
       const auto compaction_write = fallback("cache_write", price.cache_write, price.input, "cache_write at input", written);
       maybe_image(compaction_write.unit, written, compaction_write.value, "cache_write", price.input, image_rate_assumptions[2]);
       variable("cache_write_1h", written);
+      variable("cache_write_12h", written);
       charge("output", compacted_output, price.output, "output");
       variable("output_image", compacted_output);
     }
@@ -661,14 +668,14 @@ Bound bounded(const ModelPrice& price, const detail::UnitKeys& variable, const B
     if (!absent) name_variable({"request", "ceiling_request"});
   } else {
     // A request that may carry an image may bill any input token at `input_image`.
-    input = price.input ? dearest({price.input, price.cache_read, price.cache_write, price.cache_write_1h, price.input_audio, price.cache_read_audio,
+    input = price.input ? dearest({price.input, price.cache_read, price.cache_write, price.cache_write_1h, price.cache_write_12h, price.input_audio, price.cache_read_audio,
                                    images ? input_image : std::nullopt})
                         : std::nullopt;
     output = price.output ? dearest({price.output, price.reasoning, price.output_image, price.output_audio}) : std::nullopt;
     fee = price.request;
     if (!input && request.input_tokens) out.unpriced.emplace_back("input");
     if (!output && request.output_tokens) out.unpriced.emplace_back("output");
-    if (request.input_tokens) name_variable({"cache_read", "cache_write", "cache_write_1h", "input_audio", "cache_read_audio"});
+    if (request.input_tokens) name_variable({"cache_read", "cache_write", "cache_write_1h", "cache_write_12h", "input_audio", "cache_read_audio"});
     if (request.input_tokens && images) name_variable({input_image_unit});
     if (request.output_tokens) name_variable({"reasoning", "output_image", "output_audio"});
     name_variable({"request"});
@@ -1119,7 +1126,7 @@ EndpointBound realtime_response_bound(const RealtimeResponseInput& in, const des
     out.lines.push_back({std::string(line), std::string(detail::key_of(selected.keys, rate->unit)), quantity, rate->value});
     sum += Wide::product(quantity, rate->value);
   };
-  if (tokens.text) charge("input", dearest({"input", "cache_read", "cache_write", "cache_write_1h"}), tokens.text);
+  if (tokens.text) charge("input", dearest({"input", "cache_read", "cache_write", "cache_write_1h", "cache_write_12h"}), tokens.text);
   // Cached audio bills at its own rate (estimate), which may be dearer than the audio input rate.
   if (tokens.audio) charge("input_audio", dearest({"input_audio", "cache_read_audio"}), tokens.audio);
   if (tokens.image) charge(input_image_unit, dearest({input_image_unit}), tokens.image);

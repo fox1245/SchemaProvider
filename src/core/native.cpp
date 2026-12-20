@@ -465,6 +465,10 @@ bool configuration_digest(const descriptor::ValidatedDescriptor& descriptor, con
       } else if constexpr (std::is_same_v<T, responses::ShellTool>) {
         hash.number(tool.environment.skills.size());
         for (const auto& skill : tool.environment.skills) hash.text(skill.skill_id);
+      } else if constexpr (std::is_same_v<T, responses::ClockTool>) {
+        // Bound by variant index above; ClockTool carries no options.
+      } else if constexpr (std::is_same_v<T, responses::VideoReadTool>) {
+        hash.text(tool.execution);
       }
     }, hosted);
   }
@@ -496,6 +500,16 @@ bool configuration_digest(const descriptor::ValidatedDescriptor& descriptor, con
         optional_text(*field);
       optional_number(config.output_compression);
     }
+  }
+  if (request.reasoning && (request.reasoning->persistent_deadline || request.reasoning->context || request.reasoning->mode)) {
+    hash.text("sp.responses.reasoning_options.v1");
+    optional_text(request.reasoning->persistent_deadline);
+    optional_text(request.reasoning->context);
+    optional_text(request.reasoning->mode);
+  }
+  if (request.background.has_value()) {
+    hash.text("sp.responses.background.v1");
+    hash.number(*request.background);
   }
   extensions_digest(hash, descriptor, request.extensions);
   return hash.finish(digest);
@@ -706,6 +720,8 @@ std::shared_ptr<const NativeContext> NativeContext::decoding_only() const {
   context->service_functions_ = service_functions_;
   context->audio_format_ = audio_format_;
   context->interaction_lifecycle_ = interaction_lifecycle_;
+  context->responses_lifecycle_ = responses_lifecycle_;
+  context->responses_background_ = responses_background_;
   return context;
 }
 NativeReplay::NativeReplay(std::shared_ptr<const NativeContext> context, StopKind stop, Digest content, bool complete)
@@ -745,8 +761,11 @@ NativeContext::NativeContext(const descriptor::ValidatedDescriptor& descriptor, 
 }
 NativeContext::NativeContext(const descriptor::ValidatedDescriptor& descriptor, const responses::Request& request, const descriptor::EffectiveChoices& choices, bool streaming)
     : family_(Family::Responses), model_(request.model), route_(bound_route(descriptor, streaming, request.model)), prefix_count_(request.messages.size()), policy_(descriptor.policy()) {
+  responses_lifecycle_ = static_cast<std::uint8_t>(request.lifecycle);
+  responses_background_ = request.background.value_or(false);
   valid_ = !route_.empty() && descriptor.family() == "openai.responses" && origin_digest(descriptor, origin_) && configuration_digest(descriptor, request, choices, prefix_);
-  if (!request_controls::extensions_replay_eligible(descriptor, request.extensions)) replay_eligible_ = false;
+  if (request.lifecycle != responses::Lifecycle::Create || !request_controls::extensions_replay_eligible(descriptor, request.extensions))
+    replay_eligible_ = false;
   if (!valid_) return;
   configuration_ = prefix_;
   if (request.previous_response_id) {
@@ -939,7 +958,7 @@ InterfaceContract core_interface_contract() noexcept {
       capability::TransportConnectionCache | capability::ModelControlFacts | capability::TypedToolChoice |
       capability::RealtimeRuntimeDefaults | capability::ChatVoiceId | capability::PricedExtensions | capability::EndpointTierAndPin |
       capability::RealtimeResponseBound | capability::CachedAudioPrice | capability::DecisionAssets | capability::ProviderFileShape |
-      capability::GatewayEndpointRows | capability::ResponseTrailers;
+      capability::GatewayEndpointRows | capability::ResponseTrailers | capability::ResponsesPersistentAndLifecycle;
   if (json::retained_size_contract() == 1) capabilities |= capability::RetainedJsonSize;
   if (custody_ops::available()) capabilities |= capability::HostArchiveCustody;
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)

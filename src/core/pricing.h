@@ -41,10 +41,11 @@ struct ModelPrice {
   std::vector<std::pair<std::string, std::uint64_t>> tool_fees;
   // A cached audio input token (`cache_read_audio`, OpenRouter's `input_audio_cache`), which no other rate stands in for.
   std::optional<std::uint64_t> cache_read_audio;
+  std::optional<std::uint64_t> cache_write_12h;
   bool empty() const noexcept {
     return !input && !output && !cache_read && !cache_write && !reasoning && !request && !cache_write_1h &&
            !output_image && !input_audio && !output_audio && !ceiling_input && !ceiling_output && !ceiling_request &&
-           tool_fees.empty() && !cache_read_audio;
+           tool_fees.empty() && !cache_read_audio && !cache_write_12h;
   }
 };
 // The entry's prices for a request in `service_tier` with `input_tokens` input tokens (cache reads and writes

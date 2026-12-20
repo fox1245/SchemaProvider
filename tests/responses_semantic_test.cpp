@@ -4,6 +4,7 @@
 #include "core/native.h"
 #include "descriptor/descriptor.h"
 #include "descriptor/policy.h"
+#include "descriptor/presets.h"
 #include "json/json.h"
 #include "sp/config_defaults.h"
 #include "support/policy_edit.h"
@@ -1447,10 +1448,213 @@ void long_streams_are_one_part_per_content_part() {
     CHECK(std::get<Text>(parts[1]).value == answer);
   }
 }
+void persistent_and_lifecycle_contracts() {
+  // 1. Persistent reasoning: deadline=24h, omitted effort & default summary, ClockTool, background, unbounded invocations.
+  {
+    auto r = request();
+    r.background = true;
+    r.store = true;
+    r.max_tool_calls = 4;
+    r.reasoning = responses::ReasoningOptions{};
+    r.reasoning->persistent_deadline = "24h";
+    r.reasoning->context = "current_turn";
+    r.reasoning->mode = "pro";
+    r.hosted_tools = {responses::ClockTool{}};
+    const auto encoded = encoded_ok(desc(), r);
+    CHECK(!encoded.model_invocation_limit.has_value());
+    const auto wire = parse(encoded.body);
+    CHECK(wire.root().get("background").as_bool() == true);
+    const auto reasoning_obj = wire.root().get("reasoning");
+    CHECK(reasoning_obj.get("experimental").get("persistent").get("deadline").as_string() == "24h");
+    CHECK(!reasoning_obj.get("effort").valid() && !reasoning_obj.get("summary").valid());
+    CHECK(reasoning_obj.get("context").as_string() == "current_turn" && reasoning_obj.get("mode").as_string() == "pro");
+    CHECK(wire.root().get("tools").at(1).get("type").as_string() == "clock");
+
+    auto with_effort = r;
+    with_effort.reasoning->effort = "high";
+    CHECK(refused(responses::encode(desc(), with_effort, false)) == ErrorKind::InvalidRequest);
+    auto bad_deadline = r;
+    bad_deadline.reasoning->persistent_deadline = "12h";
+    CHECK(refused(responses::encode(desc(), bad_deadline, false)) == ErrorKind::InvalidRequest);
+
+    // Changing persistent deadline/context/mode changes configuration digest so captured history refuses replay.
+    const std::string clock_call = R"({"id":"clk_1","call_id":"call_clk","type":"clock_call"})";
+    const std::string clock_out = R"({"id":"clko_1","call_id":"call_clk","output":"2026-12-21T00:00:00Z","type":"clock_call_output"})";
+    const std::string deadline_item = R"({"id":"rd_1","deadline":"2026-12-22T00:00:00Z","reason":"activated","type":"reasoning_deadline"})";
+    const std::string reminder = R"({"id":"tr_1","current_time":"2026-12-21T00:05:00Z","type":"current_time_reminder"})";
+    const std::string config_upd = R"({"id":"cu_1","type":"configuration_update","reasoning":{"mode":"pro"}})";
+    const std::string items = "[" + clock_call + "," + clock_out + "," + deadline_item + "," + reminder + "," + config_upd + "," + message + "]";
+
+    Accumulator acc;
+    responses::Codec codec(desc(), responses::Mode::Buffered, acc, encoded.context);
+    codec.buffered(body(items), {});
+    CHECK(acc.outcome());
+    const auto& c = completed(*acc.outcome());
+    CHECK(c.stop.kind == StopKind::EndTurn && c.messages[0].parts.size() == 6);
+    for (size_t i = 0; i < 5; ++i) CHECK(std::holds_alternative<Opaque>(c.messages[0].parts[i]));
+
+    auto next = r;
+    next.messages.push_back(c.messages[0]);
+    next.messages.push_back(Message{"", Role::User, {Text{"continue"}}});
+    const auto continued = encoded_ok(desc(), next);
+    CHECK(parse(continued.body).root().get("input").size() == 8);
+    auto changed_mode = next;
+    changed_mode.reasoning->mode = "standard";
+    CHECK(refused(responses::encode(desc(), changed_mode, false)) == ErrorKind::ReplayIneligible);
+  }
+  // 2. response.queued SSE event, queued -> in_progress -> completed, and incomplete deadline reasons.
+  {
+    auto r = request();
+    r.background = true;
+    r.store = true;
+    const auto encoded = encoded_ok(desc(), r);
+    const std::vector<Frame> frames{
+        event("response.created", ",\"sequence_number\":1,\"response\":" + body("[]", "queued", "null")),
+        event("response.queued", ",\"sequence_number\":2,\"response\":" + body("[]", "queued", "null")),
+        event("response.in_progress", ",\"sequence_number\":3,\"response\":" + body("[]", "in_progress", "null")),
+        added(0, R"({"id":"msg_1","type":"message","status":"in_progress","role":"assistant","content":[]})"),
+        event("response.content_part.added", R"(,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]})"),
+        text_delta("msg_1", 0, "done"),
+        event("response.output_text.done", R"(,"item_id":"msg_1","output_index":0,"content_index":0,"text":"done")"),
+        event("response.content_part.done", R"(,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"done","annotations":[]})"),
+        item_done(0, R"({"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"done","annotations":[]}]})"),
+        terminal(R"([{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"done","annotations":[]}]}])")};
+    Accumulator acc;
+    responses::Codec codec(desc(), responses::Mode::Sse, acc, encoded.context);
+    for (const auto& [name, data] : frames) CHECK(codec.frame(name, data));
+    codec.finish();
+    CHECK(acc.outcome() && text(completed(*acc.outcome()).messages) == "done");
+
+    for (const auto reason_name : {"reasoning_deadline_exceeded", "max_messages", "steered"}) {
+      Accumulator inc_acc;
+      responses::Codec inc(desc(), responses::Mode::Buffered, inc_acc, encoded.context);
+      inc.buffered(body("[" + message + "]", "incomplete", usage, std::string("{\"reason\":") + json::quote(reason_name) + "}"), {});
+      CHECK(inc_acc.outcome());
+      CHECK(completed(*inc_acc.outcome()).stop.kind == StopKind::Unknown && completed(*inc_acc.outcome()).stop.raw == reason_name);
+    }
+  }
+  // 3. Background create pending vs non-background buffered_not_terminal, and Lifecycle Get/Cancel/Delete.
+  {
+    auto bg = request();
+    bg.background = true;
+    bg.store = true;
+    const auto bg_enc = encoded_ok(desc(), bg);
+    Accumulator acc;
+    responses::Codec bg_codec(desc(), responses::Mode::Buffered, acc, bg_enc.context);
+    bg_codec.buffered(body("[]", "queued", "null"), {});
+    CHECK(acc.outcome() && completed(*acc.outcome()).stop.kind == StopKind::Pending && completed(*acc.outcome()).stop.raw == "queued");
+    CHECK(completed(*acc.outcome()).messages[0].id == "resp_1");
+
+    // Non-background create still refuses non-terminal buffered body.
+    CHECK(failed(buffered(body("[]", "in_progress", "null")), ErrorKind::Truncated).error.reason == "responses.buffered.not_terminal");
+
+    responses::Request get;
+    get.lifecycle = responses::Lifecycle::Get;
+    get.response_id = "resp_1";
+    const auto get_enc = responses::encode(desc(), get, false);
+    CHECK(std::holds_alternative<responses::EncodedRequest>(get_enc));
+    const auto& get_req = std::get<responses::EncodedRequest>(get_enc);
+    CHECK(get_req.method == "GET" && get_req.path == "/v1/responses/resp_1" && get_req.body.empty());
+    Accumulator get_acc;
+    responses::Codec get_codec(desc(), responses::Mode::Buffered, get_acc, get_req.context);
+    get_codec.buffered(body("[]", "in_progress", "null"), {});
+    CHECK(get_acc.outcome() && completed(*get_acc.outcome()).stop.kind == StopKind::Pending && completed(*get_acc.outcome()).stop.raw == "in_progress");
+
+    responses::Request cancel;
+    cancel.lifecycle = responses::Lifecycle::Cancel;
+    cancel.response_id = "resp_1";
+    const auto cancel_enc = std::get<responses::EncodedRequest>(responses::encode(desc(), cancel, false));
+    CHECK(cancel_enc.method == "POST" && cancel_enc.path == "/v1/responses/resp_1/cancel" && cancel_enc.body == "{}");
+    Accumulator cancel_acc;
+    responses::Codec cancel_codec(desc(), responses::Mode::Buffered, cancel_acc, cancel_enc.context);
+    cancel_codec.buffered(body("[]", "cancelled", "null"), {});
+    CHECK(cancel_acc.outcome() && completed(*cancel_acc.outcome()).stop.kind == StopKind::Unknown &&
+          completed(*cancel_acc.outcome()).stop.raw == "cancelled");
+
+    responses::Request del;
+    del.lifecycle = responses::Lifecycle::Delete;
+    del.response_id = "resp_1";
+    const auto del_enc = std::get<responses::EncodedRequest>(responses::encode(desc(), del, false));
+    CHECK(del_enc.method == "DELETE" && del_enc.path == "/v1/responses/resp_1");
+    Accumulator del_acc;
+    responses::Codec del_codec(desc(), responses::Mode::Buffered, del_acc, del_enc.context);
+    del_codec.buffered(R"({"id":"resp_1","object":"response","deleted":true})", {});
+    CHECK(del_acc.outcome() && completed(*del_acc.outcome()).stop.raw == "deleted" &&
+          completed(*del_acc.outcome()).messages.empty());
+
+    auto bad_id = get;
+    bad_id.response_id = "../etc";
+    CHECK(refused(responses::encode(desc(), bad_id, false)) == ErrorKind::InvalidRequest);
+    auto bad_stream = responses::encode(desc(), get, true);
+    CHECK(refused(bad_stream) == ErrorKind::InvalidRequest);
+  }
+  // 4. video_read (server & client), input_video_reference, and prompt_cache_options/background_options extensions.
+  {
+    auto srv = request();
+    srv.hosted_tools = {responses::VideoReadTool{"server"}};
+    srv.messages = {Message{"", Role::User, {Text{"watch"}, Media::file(MediaKind::Video, "file-vid-1", "video/mp4")}}};
+    const auto srv_wire = parse(encoded_ok(desc(), srv).body);
+    CHECK(srv_wire.root().get("tools").at(1).get("execution").as_string() == "server");
+    const auto vref = srv_wire.root().get("input").at(0).get("content").at(1);
+    CHECK(vref.get("type").as_string() == "input_video_reference" && vref.get("execution").as_string() == "server" &&
+          vref.get("file_id").as_string() == "file-vid-1");
+
+    // background + video_read requires store:false and no previous_response_id
+    auto bg_vid = srv;
+    bg_vid.background = true;
+    bg_vid.store = false;
+    encoded_ok(desc(), bg_vid);
+    bg_vid.store = true;
+    CHECK(refused(responses::encode(desc(), bg_vid, false)) == ErrorKind::InvalidRequest);
+    bg_vid.store = false;
+    bg_vid.previous_response_id = "resp_prev";
+    CHECK(refused(responses::encode(desc(), bg_vid, false)) == ErrorKind::InvalidRequest);
+
+    // Server video_read_call stays Opaque; client video_metadata_call & video_read_call become ToolCall and replay outputs.
+    auto cli = request();
+    cli.hosted_tools = {responses::VideoReadTool{"client"}};
+    cli.messages = {Message{"", Role::User, {Text{"inspect"}, Media::file(MediaKind::Video, "vid_local_1", "video/mp4")}}};
+    const auto cli_enc = encoded_ok(desc(), cli);
+    const auto cli_vref = parse(cli_enc.body).root().get("input").at(0).get("content").at(1);
+    CHECK(cli_vref.get("execution").as_string() == "client" && cli_vref.get("video_id").as_string() == "vid_local_1");
+
+    const std::string meta_call = R"({"id":"vm_1","call_id":"call_vm","execution":"client","type":"video_metadata_call","video_id":"vid_local_1"})";
+    const std::string read_call = R"({"id":"vr_1","call_id":"call_vr","status":"completed","execution":"client","type":"video_read_call","video_id":"vid_local_1"})";
+    Accumulator acc;
+    responses::Codec codec(desc(), responses::Mode::Buffered, acc, cli_enc.context);
+    codec.buffered(body("[" + meta_call + "," + read_call + "]"), {});
+    CHECK(acc.outcome());
+    const auto& ans = completed(*acc.outcome());
+    CHECK(ans.stop.kind == StopKind::ToolUse && ans.messages[0].parts.size() == 2);
+    CHECK(std::get<ToolCall>(ans.messages[0].parts[0]).wire_type == "video_metadata_call");
+    CHECK(std::get<ToolCall>(ans.messages[0].parts[1]).wire_type == "video_read_call");
+
+    auto next = cli;
+    next.messages.push_back(ans.messages[0]);
+    next.messages.push_back(Message{"", Role::Tool, {
+        ToolResult{"call_vm", R"({"duration_seconds":10,"has_audio":true,"height":720,"width":1280,"source_fps":30})"},
+        ToolResult{"call_vr", "frame fetch ok"}}});
+    const auto next_wire = parse(encoded_ok(desc(), next).body);
+    const auto input = next_wire.root().get("input");
+    CHECK(input.at(3).get("type").as_string() == "video_metadata_call_output" &&
+          input.at(3).get("output").get("duration_seconds").as_uint() == 10u);
+    CHECK(input.at(4).get("type").as_string() == "video_read_call_output" &&
+          input.at(4).get("status").as_string() == "completed" &&
+          input.at(4).get("output").as_string() == "frame fetch ok");
+
+    auto ext = request();
+    ext.extensions = owned(R"({"prompt_cache_options":{"mode":"explicit","ttl":"12h"},"background_options":{"completion_window":"2h"}})");
+    CHECK(refused(responses::encode(desc(), ext, false)) == ErrorKind::Unsupported);
+    const auto openai = std::get<descriptor::ValidatedDescriptor>(descriptor::presets::try_openai_responses());
+    const auto ext_wire = parse(encoded_ok(openai, ext).body);
+    CHECK(ext_wire.root().get("prompt_cache_options").get("ttl").as_string() == "12h");
+    CHECK(ext_wire.root().get("background_options").get("completion_window").as_string() == "2h");
+  }
+}
 int main() {
   try { empty_text_delta_is_withheld(); long_streams_are_one_part_per_content_part(); failure_reasons(); provider_money_and_snapshot_aliases(); named_error_precedence(); named_error_raw_capacity(); completed_reasoning_ciphertext_authority(); reviewed_wire_boundaries(); typed_encode(); controls_and_cursor_boundaries(); openrouter_max_price(); strict_tool_schemas(); previous_response_ownership(); grouped_native_and_owned_outcomes(); normal_close_required(); cancellation_observation_boundary(); reasoning_stream_snapshots(); tools_interleaving_and_ownership(); incomplete_and_server_items(); incomplete_reasons_from_the_table(); embedded_rows_survive_a_custom_policy(); unknown_hosted_item_ownership(); unknown_wire_observation_boundary(); usage_boundaries(); uncached_input_rule(); corruption_and_bounds();
     named_includes(); hosted_tool_options(); openrouter_server_tools_and_images(); service_item_progress_events(); computer_calls_and_mcp_approvals(); plugins_and_citations();
-    typed_tool_choice();
+    typed_tool_choice(); persistent_and_lifecycle_contracts();
     std::cout << "Responses semantic contracts passed\n"; return 0;
   } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

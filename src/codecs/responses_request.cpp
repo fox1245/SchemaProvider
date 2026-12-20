@@ -26,6 +26,8 @@ std::string_view tool_type(const HostedTool& tool) noexcept {
     else if constexpr (std::is_same_v<T, McpTool>) return "mcp";
     else if constexpr (std::is_same_v<T, ComputerTool>) return "computer";
     else if constexpr (std::is_same_v<T, ComputerUsePreviewTool>) return "computer_use_preview";
+    else if constexpr (std::is_same_v<T, ClockTool>) return "clock";
+    else if constexpr (std::is_same_v<T, VideoReadTool>) return "video_read";
     else if constexpr (std::is_same_v<T, OpenRouterServerTool> || std::is_same_v<T, GenericHostedTool>) return value.type;
     else static_assert(sizeof(T) == 0, "a hosted tool alternative has no type here");
   }, tool);
@@ -118,9 +120,48 @@ bool cursor_valid(std::string_view id) {
       (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
   return true;
 }
-// Responses input content: input_image, input_audio, input_video and input_file. Admission has
-// already established that the family and origin accept this kind and source form.
-void write_media(json::BoundedWriter& body, const Media& media) {
+// Responses input content: input_image, input_audio, input_video/input_video_reference and input_file.
+// Admission has already established that the family and origin accept this kind and source form.
+struct PcmRate {
+  bool present = false, valid = false;
+  std::uint32_t sample_rate = 0;
+};
+PcmRate parse_pcm_sample_rate(std::string_view mime) {
+  PcmRate out;
+  const auto semi = mime.find(';');
+  if (semi == std::string_view::npos) return out;
+  auto rest = mime.substr(semi);
+  while (!rest.empty()) {
+    rest.remove_prefix(1);
+    const auto next = rest.find(';');
+    auto param = rest.substr(0, next);
+    while (!param.empty() && (param.front() == ' ' || param.front() == '\t')) param.remove_prefix(1);
+    while (!param.empty() && (param.back() == ' ' || param.back() == '\t')) param.remove_suffix(1);
+    const auto eq = param.find('=');
+    if (eq != std::string_view::npos) {
+      const auto key = lower(param.substr(0, eq));
+      if (key == "rate" || key == "sample_rate") {
+        if (out.present) { out.valid = false; return out; }
+        out.present = true;
+        const auto val = param.substr(eq + 1);
+        std::uint32_t rate = 0;
+        const auto res = std::from_chars(val.data(), val.data() + val.size(), rate);
+        out.valid = !val.empty() && res.ec == std::errc{} && res.ptr == val.data() + val.size() && rate >= 8000 && rate <= 48000;
+        out.sample_rate = rate;
+      }
+    }
+    rest = next == std::string_view::npos ? std::string_view{} : rest.substr(next);
+  }
+  return out;
+}
+std::string operation_path(std::string_view route, std::string_view suffix) {
+  const auto query = route.find('?');
+  std::string path(route.substr(0, query));
+  path += suffix;
+  if (query != std::string_view::npos) path += route.substr(query);
+  return path;
+}
+void write_media(json::BoundedWriter& body, const Media& media, bool router, const VideoReadTool* video_read) {
   switch (media.kind) {
     case MediaKind::Image:
       body.raw("{\"type\":\"input_image\",");
@@ -129,13 +170,33 @@ void write_media(json::BoundedWriter& body, const Media& media) {
       body.raw(",\"detail\":").quoted(image_detail_name(media.detail)).raw("}");
       break;
     case MediaKind::Audio:
-      body.raw("{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"").raw(*media.data)
-          .raw("\",\"format\":").quoted(*media_input::audio_format(media.mime)).raw("}}");
+      if (router) {
+        body.raw("{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"").raw(*media.data)
+            .raw("\",\"format\":").quoted(*media_input::audio_format(media.mime)).raw("}}");
+      } else {
+        body.raw("{\"type\":\"input_audio\",");
+        const auto essence = lower(mime_essence(media.mime));
+        if (media.source == MediaSource::File) body.raw("\"file_id\":").quoted(media.reference);
+        else body.raw("\"audio_url\":\"data:").raw(essence).raw(";base64,").raw(*media.data).raw("\"");
+        if (!essence.empty()) {
+          body.raw(",\"format\":{\"type\":").quoted(essence);
+          if (essence == "audio/pcm")
+            body.raw(",\"sample_rate\":").raw(std::to_string(parse_pcm_sample_rate(media.mime).sample_rate));
+          body.raw("}");
+        }
+        body.raw("}");
+      }
       break;
     case MediaKind::Video:
-      body.raw("{\"type\":\"input_video\",\"video_url\":");
-      media_input::uri_or_url(body, media);
-      body.raw("}");
+      if (router) {
+        body.raw("{\"type\":\"input_video\",\"video_url\":");
+        media_input::uri_or_url(body, media);
+        body.raw("}");
+      } else {
+        body.raw("{\"type\":\"input_video_reference\",\"execution\":").quoted(video_read->execution)
+            .raw(video_read->execution == "server" ? ",\"file_id\":" : ",\"video_id\":")
+            .quoted(media.reference).raw("}");
+      }
       break;
     case MediaKind::Document:
       body.raw("{\"type\":\"input_file\",");
@@ -149,10 +210,27 @@ void write_media(json::BoundedWriter& body, const Media& media) {
       break;
   }
 }
-std::optional<Error> admit(const descriptor::ValidatedDescriptor& descriptor, const Media& media) {
+std::optional<Error> admit(const descriptor::ValidatedDescriptor& descriptor, const Media& media,
+                           bool router, const VideoReadTool* video_read) {
   if (auto error = media_input::admit(descriptor, media)) return error;
-  if (media.kind == MediaKind::Audio && !media_input::audio_format(media.mime))
-    return reason::error(ErrorKind::Unsupported, reason::responses_request::responses_input_audio_has_no_format_name_for);
+  if (media.kind == MediaKind::Audio) {
+    if (router) {
+      if (!media_input::audio_format(media.mime))
+        return reason::error(ErrorKind::Unsupported, reason::responses_request::responses_input_audio_has_no_format_name_for);
+    } else if (!media.mime.empty()) {
+      const auto essence = lower(mime_essence(media.mime));
+      const auto rate = parse_pcm_sample_rate(media.mime);
+      if (essence == "audio/pcm") {
+        if (!rate.present || !rate.valid)
+          return reason::error(ErrorKind::InvalidRequest, reason::responses_request::audio_pcm_sample_rate_invalid);
+      } else if (rate.present) {
+        return reason::error(ErrorKind::InvalidRequest, reason::responses_request::audio_container_forbids_sample_rate);
+      }
+    }
+  } else if (media.kind == MediaKind::Video && !router) {
+    if (!video_read) return reason::error(ErrorKind::InvalidRequest, reason::responses_request::video_input_requires_video_read_tool);
+    if (media.reference.size() > 64) return reason::error(ErrorKind::InvalidRequest, reason::responses_request::video_reference_id_too_long);
+  }
   return std::nullopt;
 }
 std::string_view tool_choice_name(ToolChoiceMode mode) {
@@ -205,6 +283,33 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
   auto bad = [](const reason::Reason& message) -> EncodeResult { return reason::error(ErrorKind::InvalidRequest, message); };
   auto replay_bad = []() -> EncodeResult { return reason::error(ErrorKind::ReplayIneligible, reason::responses_request::native_replay_provenance_binding_or_content); };
   if (descriptor.family() != "openai.responses") return reason::error(ErrorKind::InvalidConfig, reason::responses_request::responses_encoder_requires_responses);
+  if (request.lifecycle != Lifecycle::Create) {
+    if (!request.model.empty() || descriptor.model_routed()) {
+      if (auto refusal = descriptor::route_refusal_reason(descriptor, request.model)) return bad(std::move(*refusal));
+      if (auto refusal = descriptor::literal_route_refusal_reason(descriptor, request.model)) return reason::error(ErrorKind::InvalidConfig, *refusal);
+    }
+    if (!cursor_valid(request.response_id)) return bad(reason::responses_request::invalid_response_id);
+    if (!request.messages.empty() || streaming) return bad(reason::responses_request::lifecycle_request_invalid);
+    if (request.extensions) return bad(reason::responses_request::lifecycle_no_extensions);
+    const auto effective = descriptor::effective_defaults(descriptor, request.model);
+    auto context = std::shared_ptr<const NativeContext>(new NativeContext(descriptor, request, effective, false));
+    if (!context->valid_) return reason::error(ErrorKind::ResourceLimit, reason::responses_request::native_binding_could_not_be_captured);
+    const bool cancel = request.lifecycle == Lifecycle::Cancel;
+    EncodedRequest result{request.lifecycle == Lifecycle::Get ? "GET" : cancel ? "POST" : "DELETE",
+                          operation_path(descriptor.resolved_path(false, request.model), "/" + request.response_id + (cancel ? "/cancel" : "")),
+                          {}, {}, {}};
+    for (const auto& header : descriptor.headers()) {
+      const auto key = lower(header.first);
+      if (key != "content-type" && key != "accept") result.headers.push_back(header);
+    }
+    if (cancel) {
+      result.headers.emplace_back("Content-Type", "application/json");
+      result.body = "{}";
+    }
+    result.headers.emplace_back("Accept", "application/json");
+    result.context = std::move(context);
+    return result;
+  }
   if (request.model.empty() || request.messages.empty()) return bad(reason::responses_request::model_and_messages_are_required);
   if (auto refusal = descriptor::route_refusal_reason(descriptor, request.model)) return bad(std::move(*refusal));
   if (auto refusal = descriptor::literal_route_refusal_reason(descriptor, request.model)) return reason::error(ErrorKind::InvalidConfig, *refusal);
@@ -218,9 +323,25 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
   if (request.temperature) effective.temperature = request.temperature;
   if (request.top_p) effective.top_p = request.top_p;
   if (request.reasoning) {
-    effective.reasoning_enabled = true;
-    if (request.reasoning->effort) effective.reasoning_effort = *request.reasoning->effort;
-    if (request.reasoning->summary) effective.reasoning_summary = *request.reasoning->summary;
+    if (request.reasoning->persistent_deadline) {
+      if (*request.reasoning->persistent_deadline != "24h") return bad(reason::responses_request::invalid_persistent_deadline);
+      if (request.reasoning->effort) return bad(reason::responses_request::persistent_forbids_effort);
+    }
+    if (request.reasoning->context && *request.reasoning->context != "auto" &&
+        *request.reasoning->context != "current_turn" && *request.reasoning->context != "all_turns")
+      return bad(reason::responses_request::invalid_reasoning_context);
+    if (request.reasoning->mode && *request.reasoning->mode != "standard" && *request.reasoning->mode != "pro")
+      return bad(reason::responses_request::invalid_reasoning_mode);
+    if (request.reasoning->persistent_deadline) {
+      effective.reasoning_enabled = false;
+      effective.reasoning_effort.reset();
+      effective.reasoning_summary = request.reasoning->summary
+          ? std::optional<std::string_view>(*request.reasoning->summary) : std::nullopt;
+    } else {
+      effective.reasoning_enabled = true;
+      if (request.reasoning->effort) effective.reasoning_effort = *request.reasoning->effort;
+      if (request.reasoning->summary) effective.reasoning_summary = *request.reasoning->summary;
+    }
   }
   if (auto error = descriptor::choices_refusal(descriptor, request.model, effective)) return bad(std::move(*error));
   if (request.messages.size() > resources.request_messages || request.tools.size() > resources.request_tools ||
@@ -258,6 +379,7 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
   const bool router = descriptor::contains(descriptor.family_policy().openrouter_origins, descriptor.base_url());
   // The types of the declared MCP servers are kept apart: a server is chosen by its label, never by its type.
   std::set<std::string_view> hosted_types, mcp_labels, server_types;
+  const VideoReadTool* video_read_tool = nullptr;
   for (const auto& tool : request.hosted_tools) {
     const auto type = tool_type(tool);
     if (const auto* routed = std::get_if<OpenRouterServerTool>(&tool)) {
@@ -358,6 +480,15 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
         if (skill.skill_id.empty() || !ids.insert(skill.skill_id).second)
           return bad(reason::responses_request::shell_skill_references_must_be_nonempty_and);
     }
+    if (const auto* video_read = std::get_if<VideoReadTool>(&tool)) {
+      if (video_read->execution != "server" && video_read->execution != "client")
+        return bad(reason::responses_request::video_read_execution_invalid);
+      video_read_tool = video_read;
+    }
+  }
+  if (video_read_tool && request.background.value_or(false)) {
+    if (request.store.value_or(false)) return bad(reason::responses_request::video_read_bg_requires_store_false);
+    if (request.previous_response_id) return bad(reason::responses_request::video_read_bg_forbids_cursor);
   }
   if (!request.plugins.empty()) {
     if (!router) return reason::error(ErrorKind::Unsupported, reason::responses_request::openrouter_plugins_require_a_declared);
@@ -464,7 +595,7 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
     for (const auto& part : message.parts) {
       if (const auto* media = std::get_if<Media>(&part); media && !media_error && !message.native) {
         if (message.role != Role::User) media_error = reason::error(ErrorKind::InvalidRequest, reason::responses_request::media_inputs_require_user_role);
-        else media_error = admit(descriptor, *media);
+        else media_error = admit(descriptor, *media, router, video_read_tool);
       } else if (const auto* tool = std::get_if<ToolResult>(&part); tool && !media_error) {
         // Content beside media-only parts is a computer call result's acknowledgement; the call's kind is checked
         // when the result is encoded.
@@ -480,7 +611,7 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
             if ((media->kind == MediaKind::Audio || media->kind == MediaKind::Video) &&
                 static_cast<unsigned>(media->source) <= 2)
               media_error = reason::error(ErrorKind::Unsupported, reason::responses_request::responses_function_output_supports_images);
-            else media_error = admit(descriptor, *media);
+            else media_error = admit(descriptor, *media, router, video_read_tool);
             if (!media_error && (!media->id.empty() || !media->transcript.empty() ||
                 (media->kind == MediaKind::Image && !media->name.empty()) ||
                 (media->kind == MediaKind::Document && media->detail != ImageDetail::Auto) ||
@@ -518,6 +649,7 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
     body.raw("{").quoted(descriptor.request_model_member()).raw(":").quoted(request.model);
     body.raw(",").quoted(descriptor.request_stream_member()).raw(streaming ? ":true" : ":false");
     body.raw(",\"store\":").raw(request.store.value_or(false) ? "true" : "false");
+    if (request.background) body.raw(",\"background\":").raw(*request.background ? "true" : "false");
     if (request.previous_response_id) body.raw(",\"previous_response_id\":").quoted(*request.previous_response_id);
     if (request.parallel_tool_calls) body.raw(",\"parallel_tool_calls\":").raw(*request.parallel_tool_calls ? "true" : "false");
     if (request.truncation) body.raw(",\"truncation\":").quoted(truncation_name(*request.truncation));
@@ -554,8 +686,20 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
     if (!request.instructions.empty()) body.raw(",\"instructions\":").quoted(request.instructions);
     if (effective.max_output_tokens) body.raw(",").quoted(descriptor.max_output_tokens_member()).raw(":").raw(std::to_string(*effective.max_output_tokens));
     if (request.max_tool_calls) body.raw(",\"max_tool_calls\":").raw(std::to_string(*request.max_tool_calls));
-    if (effective.reasoning_enabled) body.raw(",\"reasoning\":{\"effort\":").quoted(*effective.reasoning_effort)
-        .raw(",\"summary\":").quoted(*effective.reasoning_summary).raw("}");
+    if (request.reasoning && request.reasoning->persistent_deadline) {
+      body.raw(",\"reasoning\":{\"experimental\":{\"persistent\":{\"deadline\":")
+          .quoted(*request.reasoning->persistent_deadline).raw("}}");
+      if (request.reasoning->summary) body.raw(",\"summary\":").quoted(*effective.reasoning_summary);
+      if (request.reasoning->context) body.raw(",\"context\":").quoted(*request.reasoning->context);
+      if (request.reasoning->mode) body.raw(",\"mode\":").quoted(*request.reasoning->mode);
+      body.raw("}");
+    } else if (effective.reasoning_enabled) {
+      body.raw(",\"reasoning\":{\"effort\":").quoted(*effective.reasoning_effort)
+          .raw(",\"summary\":").quoted(*effective.reasoning_summary);
+      if (request.reasoning && request.reasoning->context) body.raw(",\"context\":").quoted(*request.reasoning->context);
+      if (request.reasoning && request.reasoning->mode) body.raw(",\"mode\":").quoted(*request.reasoning->mode);
+      body.raw("}");
+    }
     if (effective.service_tier) body.raw(",\"service_tier\":").quoted(*effective.service_tier);
     std::set<std::string_view> tool_names;
     if (!request.tools.empty() || !request.hosted_tools.empty()) {
@@ -696,6 +840,10 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
               body.raw("]");
             }
             body.raw("}");
+          } else if constexpr (std::is_same_v<T, ClockTool>) {
+            // {"type":"clock"} carries no extra options.
+          } else if constexpr (std::is_same_v<T, VideoReadTool>) {
+            body.raw(",\"execution\":").quoted(value.execution);
           }
         }, tool);
         body.raw("}");
@@ -723,8 +871,9 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
       write_tool_choice(body, *request.tool_choice, request.hosted_tools);
     }
     body.raw(",").quoted(descriptor.request_messages_member()).raw(":[");
-    std::set<std::string_view> item_ids, call_ids, pending, computer_pending, approval_requests;
+    std::set<std::string_view> item_ids, call_ids, pending, computer_pending, video_metadata_pending, video_read_pending, approval_requests;
     const bool computer = hosted_types.contains("computer") || hosted_types.contains("computer_use_preview");
+    const bool client_video = video_read_tool && video_read_tool->execution == "client";
     bool input_comma = false;
     auto separator = [&] { if (input_comma) body.raw(","); input_comma = true; };
     auto captured = [&](const Message& message, bool emit_items) -> std::optional<Error> {
@@ -736,12 +885,19 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
             approval_requests.insert(call->id);
           } else if (call) {
             const bool action = call->wire_type == "computer_call";
-            if (call->kind != ToolCallKind::ClientExecuted || (call->wire_type != "function_call" && !action)) return reason::error(ErrorKind::Unsupported, reason::responses_request::only_client_function_calls_authorize_tool);
+            const bool video_meta = call->wire_type == "video_metadata_call";
+            const bool video_frames = call->wire_type == "video_read_call";
+            const bool video = video_meta || video_frames;
+            if (call->kind != ToolCallKind::ClientExecuted || (call->wire_type != "function_call" && !action && !video))
+              return reason::error(ErrorKind::Unsupported, reason::responses_request::only_client_function_calls_authorize_tool);
             if (action && !computer) return invalid(reason::responses_request::captured_computer_call_requires_a_declared);
-            if (call->id.empty() || !(action || tool_names.contains(call->name)) || !call->input || !call->input->root().is_object() ||
+            if (video && !client_video) return invalid(reason::responses_request::captured_video_requires_client_tool);
+            if (call->id.empty() || !(action || video || tool_names.contains(call->name)) || !call->input || !call->input->root().is_object() ||
                 !call_ids.insert(call->id).second || !calls.emplace(call->id, call).second) return invalid(reason::responses_request::captured_client_call_has_invalid_or);
             pending.insert(call->id);
             if (action) computer_pending.insert(call->id);
+            if (video_meta) video_metadata_pending.insert(call->id);
+            if (video_frames) video_read_pending.insert(call->id);
           } else if (!std::holds_alternative<Text>(part) && !std::holds_alternative<Refusal>(part) &&
               !std::holds_alternative<Reasoning>(part) && !std::holds_alternative<Opaque>(part) &&
               !std::holds_alternative<Media>(part)) {
@@ -754,18 +910,21 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
           if (!item.is_object() || !item.get("type").is_string()) return invalid(reason::responses_request::captured_output_item_must_have_a_type);
           const auto id = item.get("id");
           if (id.valid() && (!id.is_string() || id.as_string().empty() || !item_ids.insert(id.as_string()).second)) return invalid(reason::responses_request::captured_output_item_ids_must_be_unique_and);
-          if (item.get("type").as_string() == "function_call") {
+          const auto item_type = item.get("type").as_string();
+          if (item_type == "function_call") {
             const auto call_id = item.get("call_id"), name = item.get("name"), arguments = item.get("arguments");
             if (!id.is_string() || !call_id.is_string() || !name.is_string() || !arguments.is_string()) return invalid(reason::responses_request::captured_function_item_lacks_its_original);
             const auto found = calls.find(call_id.as_string());
             if (found == calls.end() || found->second->name != name.as_string()) return invalid(reason::responses_request::captured_function_item_lacks_unique_client);
             calls.erase(found);
-          } else if (item.get("type").as_string() == "computer_call") {
+          } else if (item_type == "computer_call" ||
+                     ((item_type == "video_metadata_call" || item_type == "video_read_call") &&
+                      item.get("execution").is_string() && item.get("execution").as_string() == "client")) {
             const auto call_id = item.get("call_id");
             const auto found = call_id.is_string() ? calls.find(call_id.as_string()) : calls.end();
-            if (!id.is_string() || found == calls.end() || found->second->wire_type != "computer_call") return invalid(reason::responses_request::captured_function_item_lacks_unique_client);
+            if (!id.is_string() || found == calls.end() || found->second->wire_type != item_type) return invalid(reason::responses_request::captured_function_item_lacks_unique_client);
             calls.erase(found);
-          } else if (item.get("type").as_string() == "mcp_approval_request" && id.is_string()) {
+          } else if (item_type == "mcp_approval_request" && id.is_string()) {
             approval_requests.insert(id.as_string());
           }
           if (emit_items) { separator(); body.value(item, 2); }
@@ -812,6 +971,24 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
               body.raw("}");
               continue;
             }
+            const bool video_meta = video_metadata_pending.erase(tool_result->tool_use_id) > 0;
+            const bool video_read = !video_meta && video_read_pending.erase(tool_result->tool_use_id) > 0;
+            if (video_meta || video_read) {
+              if (!tool_result->content_parts.empty()) return invalid(reason::responses_request::video_call_result_forbids_parts);
+              std::optional<json::Document> parsed_output;
+              auto parsed = json::parse(tool_result->content, {resources.request_bytes, resources.json_depth});
+              if (auto* doc = std::get_if<json::Document>(&parsed); doc && doc->root().is_object()) parsed_output = std::move(*doc);
+              separator();
+              body.raw("{\"type\":").quoted(video_meta ? "video_metadata_call_output" : "video_read_call_output")
+                  .raw(",\"call_id\":").quoted(tool_result->tool_use_id)
+                  .raw(",\"execution\":\"client\"");
+              if (video_read) body.raw(",\"status\":\"completed\"");
+              body.raw(",\"output\":");
+              if (parsed_output) body.value(parsed_output->root(), 3);
+              else body.quoted(tool_result->content);
+              body.raw("}");
+              continue;
+            }
             if (!tool_result->content_parts.empty() && !tool_result->content.empty())
               return invalid(reason::responses_request::tool_result_content_and_content_parts_are);
             separator(); body.raw("{\"type\":\"function_call_output\",\"call_id\":").quoted(tool_result->tool_use_id).raw(",\"output\":");
@@ -823,7 +1000,7 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
                 nested_comma = true;
                 if (const auto* text = std::get_if<Text>(&nested))
                   body.raw("{\"type\":\"input_text\",\"text\":").quoted(text->value).raw("}");
-                else write_media(body, std::get<Media>(nested));
+                else write_media(body, std::get<Media>(nested), router, video_read_tool);
                 if (!body.ok()) return limit_error();
               }
               body.raw("]");
@@ -840,7 +1017,7 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
             if (const auto* text = std::get_if<Text>(&part)) {
               body.raw("{\"type\":\"input_text\",\"text\":").quoted(text->value).raw("}");
             } else if (const auto* media = std::get_if<Media>(&part)) {
-              write_media(body, *media);
+              write_media(body, *media, router, video_read_tool);
             } else return reason::error(ErrorKind::Unsupported, reason::responses_request::plain_responses_input_supports_typed_text);
             if (!body.ok()) return limit_error();
           }
@@ -872,7 +1049,9 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
   result.context = std::move(context);
   result.max_output_tokens = effective.max_output_tokens;
   result.cache_marks = mark_report;
-  if (!request.hosted_tools.empty()) {
+  if (request.reasoning && request.reasoning->persistent_deadline) {
+    result.model_invocation_limit.reset();
+  } else if (!request.hosted_tools.empty()) {
     if (!request.max_tool_calls || *request.max_tool_calls == std::numeric_limits<std::uint64_t>::max())
       result.model_invocation_limit.reset();
     else result.model_invocation_limit = *request.max_tool_calls + 1;

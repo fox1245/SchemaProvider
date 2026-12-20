@@ -34,6 +34,10 @@ class NativeContext final {
   std::string_view audio_format() const noexcept { return audio_format_; }
   // The Interactions operation the request performed (interactions::Lifecycle), Create for every other family.
   std::uint8_t interaction_lifecycle() const noexcept { return interaction_lifecycle_; }
+  // The Responses operation the request performed (responses::Lifecycle), Create for every other family.
+  std::uint8_t responses_lifecycle() const noexcept { return responses_lifecycle_; }
+  // Whether the Responses request asked for background execution.
+  bool responses_background() const noexcept { return responses_background_; }
  private:
   enum class Family { Messages, Responses, Gemini, Interactions, Chat };
   static std::string_view family_name(Family);
@@ -63,6 +67,8 @@ class NativeContext final {
   bool service_functions_ = false;
   std::string audio_format_;
   std::uint8_t interaction_lifecycle_ = 0;
+  std::uint8_t responses_lifecycle_ = 0;
+  bool responses_background_ = false;
   std::vector<std::pair<std::string, std::string>> pending_server_tools_;
   std::vector<std::string> client_tools_;
   friend messages::EncodeResult messages::encode(const descriptor::ValidatedDescriptor&, const messages::Request&, bool);

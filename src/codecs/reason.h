@@ -369,6 +369,8 @@ inline constexpr Reason usage_object_invalid{"responses.usage.object_invalid", "
 inline constexpr Reason usage_details_invalid{"responses.usage.details_invalid", "usage details must be object or null"};
 inline constexpr Reason usage_total_overflow{"responses.usage.total_overflow", "usage total overflow"};
 inline constexpr Reason terminal_missing{"responses.terminal.missing", "missing Responses terminal evidence"};
+inline constexpr Reason delete_unconfirmed{"responses.delete.unconfirmed", "response deletion was not confirmed"};
+inline constexpr Reason item_video_call_invalid{"responses.item.video_call_invalid", "invalid client video call item fields"};
 // Every constant of the source, for the enumeration test.
 inline constexpr Reason all[]{
     retained_metadata_limit, retained_metadata_invalid, buffered_unexpected, stream_frame_unexpected,
@@ -396,6 +398,7 @@ inline constexpr Reason all[]{
     content_item_contradiction, content_index_gap, item_done_mismatch, item_done_identity_mismatch,
     item_status_changed, item_image_snapshot_changed, item_function_snapshot_contradiction, usage_counter_invalid,
     usage_leaf_invalid, usage_object_invalid, usage_details_invalid, usage_total_overflow, terminal_missing,
+    delete_unconfirmed, item_video_call_invalid,
 };
 }  // namespace responses
 namespace gemini {
@@ -989,6 +992,22 @@ inline constexpr Reason foreign_or_invalid_part_cannot_be_replayed{"request.resp
 inline constexpr Reason responses_tool_results_have_no_typed_is{"request.responses.responses_tool_results_have_no_typed_is", "Responses tool results have no typed is_error field"};
 inline constexpr Reason request_exceeds_json_byte_depth_or_encoding{"request.responses.request_exceeds_json_byte_depth_or_encoding", "request exceeds JSON byte, depth or encoding limits"};
 inline constexpr Reason plain_responses_input_supports_typed_text{"request.responses.plain_responses_input_supports_typed_text", "plain Responses input supports typed text and media only"};
+inline constexpr Reason invalid_response_id{"request.responses.invalid_response_id", "invalid response id"};
+inline constexpr Reason lifecycle_request_invalid{"request.responses.lifecycle_request_invalid", "lifecycle request must have no messages and must not stream"};
+inline constexpr Reason lifecycle_no_extensions{"request.responses.lifecycle_no_extensions", "a response lifecycle request carries no extensions"};
+inline constexpr Reason invalid_persistent_deadline{"request.responses.invalid_persistent_deadline", "reasoning persistent deadline must be 24h"};
+inline constexpr Reason persistent_forbids_effort{"request.responses.persistent_forbids_effort", "persistent reasoning forbids reasoning.effort"};
+inline constexpr Reason invalid_reasoning_context{"request.responses.invalid_reasoning_context", "invalid reasoning context mode"};
+inline constexpr Reason invalid_reasoning_mode{"request.responses.invalid_reasoning_mode", "invalid reasoning execution mode"};
+inline constexpr Reason video_read_execution_invalid{"request.responses.video_read_execution_invalid", "video_read execution must be server or client"};
+inline constexpr Reason video_read_bg_requires_store_false{"request.responses.video_read_bg_requires_store_false", "background requests using video_read require store false"};
+inline constexpr Reason video_read_bg_forbids_cursor{"request.responses.video_read_bg_forbids_cursor", "background requests using video_read forbid previous_response_id"};
+inline constexpr Reason audio_pcm_sample_rate_invalid{"request.responses.audio_pcm_sample_rate_invalid", "PCM audio input requires an integer sample_rate between 8000 and 48000"};
+inline constexpr Reason audio_container_forbids_sample_rate{"request.responses.audio_container_forbids_sample_rate", "encoded container audio input must not specify sample_rate"};
+inline constexpr Reason video_input_requires_video_read_tool{"request.responses.video_input_requires_video_read_tool", "video reference inputs require a declared video_read tool"};
+inline constexpr Reason video_reference_id_too_long{"request.responses.video_reference_id_too_long", "video reference id must be at most 64 bytes"};
+inline constexpr Reason captured_video_requires_client_tool{"request.responses.captured_video_requires_client_tool", "captured client video call requires a declared client video_read tool"};
+inline constexpr Reason video_call_result_forbids_parts{"request.responses.video_call_result_forbids_parts", "video call outputs use content rather than content_parts"};
 // Every constant of the source, for the enumeration test.
 inline constexpr Reason all[]{
     an_openrouter_server_tool_is_not_admitted_by, openrouter_server_tool_parameters_do_not_match,
@@ -1036,6 +1055,11 @@ inline constexpr Reason all[]{
     native_binding_could_not_be_captured, only_client_function_calls_authorize_tool,
     foreign_or_invalid_part_cannot_be_replayed, responses_tool_results_have_no_typed_is,
     request_exceeds_json_byte_depth_or_encoding, plain_responses_input_supports_typed_text,
+    invalid_response_id, lifecycle_request_invalid, lifecycle_no_extensions, invalid_persistent_deadline,
+    persistent_forbids_effort, invalid_reasoning_context, invalid_reasoning_mode, video_read_execution_invalid,
+    video_read_bg_requires_store_false, video_read_bg_forbids_cursor, audio_pcm_sample_rate_invalid,
+    audio_container_forbids_sample_rate, video_input_requires_video_read_tool, video_reference_id_too_long,
+    captured_video_requires_client_tool, video_call_result_forbids_parts,
 };
 }  // namespace responses_request
 namespace gemini_request {

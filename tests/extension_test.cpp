@@ -406,7 +406,7 @@ void owned_keys_cover_encoder_output() {
   {
     const auto d = load("openai.responses", "https://openrouter.ai", policy);
     auto r = responses::Request::simple("fixture-model", "hi", 64, "instructions"); r.temperature = 0.5; r.top_p = 0.9; r.store = true;
-    r.reasoning = responses::ReasoningOptions{std::string("low"), std::string("auto")}; r.service_tier = "auto"; r.max_tool_calls = 3;
+    r.background = true; r.reasoning = responses::ReasoningOptions{std::string("low"), std::string("auto")}; r.service_tier = "auto"; r.max_tool_calls = 3;
     r.parallel_tool_calls = true; r.verbosity = responses::Verbosity::Low; r.truncation = responses::Truncation::Auto; r.response_format = ResponseFormat{};
     r.plugins = {{"response-healing", {}}}; r.modalities = {responses::OutputModality::Image}; r.image_config = OpenRouterImageConfig{};
     r.provider = OpenRouterRouting{}; r.required_tool = "lookup"; r.previous_response_id = "resp_1";
@@ -457,9 +457,9 @@ void admitted_options() {
   r.hosted_tools = {responses::OpenRouterServerTool{"openrouter:datetime", owned(R"({"unlisted":1})")}}; CHECK(refused(responses::encode(responses_d, r, false)) == ErrorKind::InvalidRequest);
   // A generic tool: a type the SDK has no struct for, admitted with the schema of its members.
   std::string text(config_defaults::descriptor_policy_json);
-  const std::string last = R"("type":"computer_use_preview"}])";
+  const std::string last = R"("type":"video_read"}])";
   const auto at = text.find(last); CHECK(at != std::string::npos);
-  text.replace(at, last.size(), R"("type":"computer_use_preview"},{"generic":true,"max_uses":false,"name":"apply_patch","options":{"type":"object","properties":{"mode":{"type":"enum","values":["diff"]}}},"type":"apply_patch"}])");
+  text.replace(at, last.size(), R"("type":"video_read"},{"generic":true,"max_uses":false,"name":"apply_patch","options":{"type":"object","properties":{"mode":{"type":"enum","values":["diff"]}}},"type":"apply_patch"}])");
   auto loaded = descriptor::load_policy(text, config_defaults::codec_defaults_json);
   CHECK(std::holds_alternative<descriptor::PolicySnapshot>(loaded));
   const auto patch_d = load("openai.responses", "https://api.openai.com", std::get<descriptor::PolicySnapshot>(loaded));
@@ -472,7 +472,7 @@ void admitted_options() {
   r.hosted_tools = {responses::GenericHostedTool{"web_search", {}}}; CHECK(refused(responses::encode(patch_d, r, false)) == ErrorKind::Unsupported);
   // A generic fact needs options, and a typed one may not have them.
   text = std::string(config_defaults::descriptor_policy_json);
-  text.replace(text.find(last), last.size(), R"("type":"computer_use_preview"},{"generic":true,"max_uses":false,"name":"apply_patch","type":"apply_patch"}])");
+  text.replace(text.find(last), last.size(), R"("type":"video_read"},{"generic":true,"max_uses":false,"name":"apply_patch","type":"apply_patch"}])");
   CHECK(std::holds_alternative<descriptor::ConfigError>(descriptor::load_policy(text, config_defaults::codec_defaults_json)));
 }
 // What each guard that names the members an encoder owns answers, for every member name any of them holds. A name
