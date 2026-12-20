@@ -1102,7 +1102,8 @@ void live_duplex_interactions() {
   CHECK(codec);
   const auto open1 = frames_of(codec->open(s));
   CHECK(open1.size() == 1);
-  const auto j1 = document(open1[0])->root();
+  const auto j1_doc = document(open1[0]);
+  const auto j1 = j1_doc->root();
   CHECK(j1.get("event_type").as_string() == "interaction.create");
   CHECK(j1.get("model").as_string() == "gemini-live-duplex-1");
   CHECK(!j1.get("store").as_bool());
@@ -1119,20 +1120,23 @@ void live_duplex_interactions() {
   auto codec2 = realtime::make_codec(d);
   const auto open2 = frames_of(codec2->open(s2));
   CHECK(open2.size() == 1);
-  const auto j2 = document(open2[0])->root();
+  const auto j2_doc = document(open2[0]);
+  const auto j2 = j2_doc->root();
   CHECK(j2.get("event_type").as_string() == "interaction.connect" && j2.get("id").as_string() == "int_duplex_123=" &&
         j2.get("background").as_bool());
 
   // Outbound encoding across all Live Interactions client events & encode_batch.
   const std::string audio_frame = frames_of(codec->encode(realtime::Audio{std::string(4, '\x01')})).at(0);
-  const auto aj = document(audio_frame)->root();
+  const auto aj_doc = document(audio_frame);
+  const auto aj = aj_doc->root();
   CHECK(aj.get("event_type").as_string() == "input.audio.append" && aj.get("data").is_string() && !aj.get("mime_type").valid());
   CHECK(document(frames_of(codec->encode(realtime::EndAudio{})).at(0))->root().get("event_type").as_string() == "input.audio.stop");
   CHECK(document(frames_of(codec->encode(realtime::ActivityStart{})).at(0))->root().get("event_type").as_string() == "input.audio.activity_start");
   CHECK(document(frames_of(codec->encode(realtime::ActivityEnd{})).at(0))->root().get("event_type").as_string() == "input.audio.activity_end");
 
   const std::string tiny_jpeg_b64 = base64_encode(std::string("\xff\xd8\xff\xd9", 4));
-  const auto vj = document(frames_of(codec->encode(realtime::video(tiny_jpeg_b64, "screen", "image/jpeg"))).at(0))->root();
+  const auto vj_doc = document(frames_of(codec->encode(realtime::video(tiny_jpeg_b64, "screen", "image/jpeg"))).at(0));
+  const auto vj = vj_doc->root();
   CHECK(vj.get("event_type").as_string() == "input.video.append" && vj.get("stream_id").as_string() == "screen" &&
         vj.get("mime_type").as_string() == "image/jpeg" && vj.get("data").as_string() == tiny_jpeg_b64);
   CHECK(std::get<Error>(codec->encode(realtime::VideoFrame{"not-base64!", "image/jpeg", "camera"})).reason ==
@@ -1141,7 +1145,8 @@ void live_duplex_interactions() {
         "request.realtime.video_frame_invalid");
 
   CHECK(document(frames_of(codec->encode(realtime::Text{"hi"})).at(0))->root().get("event_type").as_string() == "input");
-  const auto fr = document(frames_of(codec->encode(realtime::ToolResult{"call_1", "lookup", document(R"({"ok":true})"), true})).at(0))->root();
+  const auto fr_doc = document(frames_of(codec->encode(realtime::ToolResult{"call_1", "lookup", document(R"({"ok":true})"), true})).at(0));
+  const auto fr = fr_doc->root();
   CHECK(fr.get("event_type").as_string() == "function_result" && fr.get("is_error").as_bool());
   CHECK(document(frames_of(codec->encode(realtime::UpdateConfig{"New inst", {}})).at(0))->root().get("event_type").as_string() ==
         "interaction.update");
