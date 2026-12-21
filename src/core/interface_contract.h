@@ -148,13 +148,15 @@ inline constexpr std::uint64_t OpenAISkillsAndContainers = 1ULL << 35;
 // OpenAI Realtime Translations (/v1/realtime/translations, client_secrets) and OpenAI Videos (/v1/videos,
 // jobs::State progress/metadata, jobs::Download::variant).
 inline constexpr std::uint64_t OpenAITranslationsAndVideos = 1ULL << 36;
+// OpenAI Conversations (/v1/conversations, items) and Voices/Voice Consents (/v1/audio/voices, /v1/audio/voice_consents).
+inline constexpr std::uint64_t OpenAIConversationsAndVoices = 1ULL << 37;
 inline constexpr std::uint64_t RequiredProvider = TypedRuntime | PreparedAdmission |
     NullableUsage | All5Native | TrustedArchive | OrderedWireEvents | NativeSocketRuntime |
     RetainedJsonSize | CompleteAttemptEvidence | OpenRouterRoutingMaxPrice | ErrorReason | PolicyAdmittedExtensions |
     CompletionSecret | PartCacheMarks | ServedByUpstream | TransportConnectionCache | ModelControlFacts | TypedToolChoice |
     RealtimeRuntimeDefaults | ChatVoiceId | PricedExtensions | EndpointTierAndPin | RealtimeResponseBound | CachedAudioPrice | DecisionAssets | ProviderFileShape |
     GatewayEndpointRows | ResponseTrailers | ResponsesPersistentAndLifecycle | LiveInteractionsDuplex | OpenAILiveSessions |
-    ResponsesToolsParity | OpenAISkillsAndContainers | OpenAITranslationsAndVideos;
+    ResponsesToolsParity | OpenAISkillsAndContainers | OpenAITranslationsAndVideos | OpenAIConversationsAndVoices;
 }
 InterfaceContract core_interface_contract() noexcept;
 std::uint32_t codec_interface_revision() noexcept;

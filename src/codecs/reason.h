@@ -2077,6 +2077,87 @@ inline constexpr Reason all[]{
     order_invalid, download_limit_invalid,
 };
 }  // namespace containers_request
+namespace conversations {
+inline constexpr Reason endpoint_not_admitted{"conversations.endpoint.not_admitted", "conversations endpoints are not admitted at this origin"};
+inline constexpr Reason response_json_invalid{"conversations.response.json_invalid", "invalid conversations response JSON"};
+inline constexpr Reason response_not_object{"conversations.response.not_object", "conversations response must be an object"};
+inline constexpr Reason response_remote_error{"conversations.response.remote_error", "remote error property"};
+inline constexpr Reason conversation_invalid{"conversations.conversation.invalid", "invalid conversation object"};
+inline constexpr Reason conversation_id_mismatch{"conversations.conversation.id_mismatch", "conversation id does not match requested id"};
+inline constexpr Reason item_invalid{"conversations.item.invalid", "invalid conversation item object"};
+inline constexpr Reason item_id_mismatch{"conversations.item.id_mismatch", "conversation item id does not match requested id"};
+inline constexpr Reason page_list_required{"conversations.page.list_required", "conversation items page requires a data array"};
+inline constexpr Reason page_limit{"conversations.page.limit", "conversation items page exceeds the part limit"};
+inline constexpr Reason page_cursor_invalid{"conversations.page.cursor_invalid", "conversation items page cursor must be a string"};
+inline constexpr Reason page_cursor_missing{"conversations.page.cursor_missing", "conversation items page reports more results without last_id"};
+inline constexpr Reason delete_unconfirmed{"conversations.delete.unconfirmed", "conversation deletion was not confirmed"};
+inline constexpr Reason all[]{
+    endpoint_not_admitted, response_json_invalid, response_not_object, response_remote_error,
+    conversation_invalid, conversation_id_mismatch, item_invalid, item_id_mismatch,
+    page_list_required, page_limit, page_cursor_invalid, page_cursor_missing, delete_unconfirmed,
+};
+}  // namespace conversations
+namespace conversations_request {
+inline constexpr Reason endpoint_not_admitted{"request.conversations.endpoint_not_admitted", "conversations endpoints are not admitted at this origin"};
+inline constexpr Reason path_missing{"request.conversations.path_missing", "the conversations endpoint has no path for this operation"};
+inline constexpr Reason id_invalid{"request.conversations.id_invalid", "invalid conversation id"};
+inline constexpr Reason item_id_invalid{"request.conversations.item_id_invalid", "invalid conversation item id"};
+inline constexpr Reason metadata_invalid{"request.conversations.metadata_invalid", "invalid conversation metadata"};
+inline constexpr Reason items_invalid{"request.conversations.items_invalid", "invalid conversation items"};
+inline constexpr Reason include_invalid{"request.conversations.include_invalid", "invalid conversation include field"};
+inline constexpr Reason limit_invalid{"request.conversations.limit_invalid", "conversation items list limit must be positive"};
+inline constexpr Reason cursor_invalid{"request.conversations.cursor_invalid", "conversation items list cursor is invalid"};
+inline constexpr Reason order_invalid{"request.conversations.order_invalid", "conversation items list order must be asc or desc"};
+inline constexpr Reason size_limit{"request.conversations.size_limit", "conversation request exceeds the request size limit"};
+inline constexpr Reason all[]{
+    endpoint_not_admitted, path_missing, id_invalid, item_id_invalid, metadata_invalid,
+    items_invalid, include_invalid, limit_invalid, cursor_invalid, order_invalid, size_limit,
+};
+}  // namespace conversations_request
+namespace voices {
+inline constexpr Reason endpoint_not_admitted{"voices.endpoint.not_admitted", "voices endpoints are not admitted at this origin"};
+inline constexpr Reason response_json_invalid{"voices.response.json_invalid", "invalid voices response JSON"};
+inline constexpr Reason response_not_object{"voices.response.not_object", "voices response must be an object"};
+inline constexpr Reason response_remote_error{"voices.response.remote_error", "remote error property"};
+inline constexpr Reason voice_invalid{"voices.voice.invalid", "invalid voice object"};
+inline constexpr Reason voice_id_mismatch{"voices.voice.id_mismatch", "voice id does not match requested id"};
+inline constexpr Reason consent_invalid{"voices.consent.invalid", "invalid voice consent object"};
+inline constexpr Reason consent_id_mismatch{"voices.consent.id_mismatch", "voice consent id does not match requested id"};
+inline constexpr Reason page_list_required{"voices.page.list_required", "voices page requires a data array"};
+inline constexpr Reason page_limit{"voices.page.limit", "voices page exceeds the part limit"};
+inline constexpr Reason page_cursor_invalid{"voices.page.cursor_invalid", "voices page cursor must be a string"};
+inline constexpr Reason page_cursor_missing{"voices.page.cursor_missing", "voices page reports more results without last_id"};
+inline constexpr Reason delete_unconfirmed{"voices.delete.unconfirmed", "voice or consent deletion was not confirmed"};
+inline constexpr Reason all[]{
+    endpoint_not_admitted, response_json_invalid, response_not_object, response_remote_error,
+    voice_invalid, voice_id_mismatch, consent_invalid, consent_id_mismatch,
+    page_list_required, page_limit, page_cursor_invalid, page_cursor_missing, delete_unconfirmed,
+};
+}  // namespace voices
+namespace voices_request {
+inline constexpr Reason endpoint_not_admitted{"request.voices.endpoint_not_admitted", "voices endpoints are not admitted at this origin"};
+inline constexpr Reason path_missing{"request.voices.path_missing", "the voices endpoint has no path for this operation"};
+inline constexpr Reason id_invalid{"request.voices.id_invalid", "invalid voice id"};
+inline constexpr Reason consent_id_invalid{"request.voices.consent_id_invalid", "invalid voice consent id"};
+inline constexpr Reason name_invalid{"request.voices.name_invalid", "invalid voice or consent name"};
+inline constexpr Reason language_invalid{"request.voices.language_invalid", "invalid voice consent language tag"};
+inline constexpr Reason prompt_invalid{"request.voices.prompt_invalid", "invalid voice prompt"};
+inline constexpr Reason model_invalid{"request.voices.model_invalid", "invalid voice model"};
+inline constexpr Reason script_hint_invalid{"request.voices.script_hint_invalid", "invalid voice script_hint"};
+inline constexpr Reason mode_fields_mismatch{"request.voices.mode_fields_mismatch", "voice creation fields do not match the selected mode"};
+inline constexpr Reason source_invalid{"request.voices.source_invalid", "invalid voice audio source"};
+inline constexpr Reason filename_invalid{"request.voices.filename_invalid", "invalid voice upload filename"};
+inline constexpr Reason mime_invalid{"request.voices.mime_invalid", "invalid voice upload MIME type"};
+inline constexpr Reason boundary_unavailable{"request.voices.boundary_unavailable", "multipart boundary entropy unavailable"};
+inline constexpr Reason limit_invalid{"request.voices.limit_invalid", "voices list limit must be positive"};
+inline constexpr Reason cursor_invalid{"request.voices.cursor_invalid", "voices list cursor is invalid"};
+inline constexpr Reason size_limit{"request.voices.size_limit", "voices request exceeds the request size limit"};
+inline constexpr Reason all[]{
+    endpoint_not_admitted, path_missing, id_invalid, consent_id_invalid, name_invalid, language_invalid,
+    prompt_invalid, model_invalid, script_hint_invalid, mode_fields_mismatch, source_invalid,
+    filename_invalid, mime_invalid, boundary_unavailable, limit_invalid, cursor_invalid, size_limit,
+};
+}  // namespace voices_request
 // The transport's texts for an abnormal close. The failure is the transport's, so it has no code.
 namespace transport {
 inline constexpr Reason response_close{"", "abnormal response close"};
@@ -2146,6 +2227,10 @@ inline constexpr Constants sources[]{
     {"skills", skills::all},
     {"request.skills", skills_request::all},
     {"containers", containers::all},
-    {"request.containers", containers_request::all}
+    {"request.containers", containers_request::all},
+    {"conversations", conversations::all},
+    {"request.conversations", conversations_request::all},
+    {"voices", voices::all},
+    {"request.voices", voices_request::all}
 };
 }  // namespace sp::reason

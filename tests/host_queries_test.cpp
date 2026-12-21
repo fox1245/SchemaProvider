@@ -1597,7 +1597,24 @@ constexpr BuiltinBilling builtin_billing[]{
     {"containers", "openai", "file_get", Billing::None},
     {"containers", "openai", "file_list", Billing::None},
     {"containers", "openai", "file_delete", Billing::None},
-    {"containers", "openai", "file_content", Billing::None}};
+    {"containers", "openai", "file_content", Billing::None},
+    {"conversations", "openai", "create", Billing::None},
+    {"conversations", "openai", "get", Billing::None},
+    {"conversations", "openai", "update", Billing::None},
+    {"conversations", "openai", "delete", Billing::None},
+    {"conversations", "openai", "item_create", Billing::None},
+    {"conversations", "openai", "item_get", Billing::None},
+    {"conversations", "openai", "item_list", Billing::None},
+    {"conversations", "openai", "item_delete", Billing::None},
+    {"voices", "openai", "create", Billing::None},
+    {"voices", "openai", "get", Billing::None},
+    {"voices", "openai", "list", Billing::None},
+    {"voices", "openai", "delete", Billing::None},
+    {"voices", "openai", "consent_create", Billing::None},
+    {"voices", "openai", "consent_get", Billing::None},
+    {"voices", "openai", "consent_list", Billing::None},
+    {"voices", "openai", "consent_update", Billing::None},
+    {"voices", "openai", "consent_delete", Billing::None}};
 
 void endpoint_billing_builtin() {
   const auto policy = descriptor::builtin_policy();
@@ -1716,6 +1733,42 @@ void endpoint_facts_of_prepared_calls() {
   reports(direct.prepare(videos::Delete{"video_1"}), "videos", "delete", Billing::None);
   reports(direct.prepare(videos::Remix{"video_1", "Make it brighter."}), "videos", "remix", Billing::Unpriced);
   reports(direct.prepare(realtime_translations::CreateClientSecret{}), "realtime_translations", "create_client_secret", Billing::None);
+  reports(direct.prepare(conversations::Create{}), "conversations", "create", Billing::None);
+  reports(direct.prepare(conversations::Get{"conv_1"}), "conversations", "get", Billing::None);
+  reports(direct.prepare(conversations::Update{"conv_1", {{"k", "v"}}}), "conversations", "update", Billing::None);
+  reports(direct.prepare(conversations::Delete{"conv_1"}), "conversations", "delete", Billing::None);
+  {
+    auto item_doc = json::parse(R"({"type":"message","role":"user","content":"hi"})");
+    CHECK(std::holds_alternative<json::Document>(item_doc));
+    auto item_ptr = std::make_shared<const json::Document>(std::move(std::get<json::Document>(item_doc)));
+    reports(direct.prepare(conversations::CreateItems{"conv_1", {item_ptr}}), "conversations", "item_create", Billing::None);
+  }
+  reports(direct.prepare(conversations::GetItem{"conv_1", "item_1"}), "conversations", "item_get", Billing::None);
+  reports(direct.prepare(conversations::ListItems{"conv_1"}), "conversations", "item_list", Billing::None);
+  reports(direct.prepare(conversations::DeleteItem{"conv_1", "item_1"}), "conversations", "item_delete", Billing::None);
+  {
+    voices::Create vc;
+    vc.mode = voices::Mode::Prompt;
+    vc.name = "warm-narrator";
+    vc.prompt = "A warm calm narrator.";
+    reports(direct.prepare(vc), "voices", "create", Billing::None);
+  }
+  reports(direct.prepare(voices::Get{"voice_1"}), "voices", "get", Billing::None);
+  reports(direct.prepare(voices::List{}), "voices", "list", Billing::None);
+  reports(direct.prepare(voices::Delete{"voice_1"}), "voices", "delete", Billing::None);
+  {
+    voices::CreateConsent cc;
+    cc.name = "speaker";
+    cc.language = "en-US";
+    cc.recording.bytes = bytes(4);
+    cc.filename = "consent.mp3";
+    cc.mime = "audio/mpeg";
+    reports(direct.prepare(cc), "voices", "consent_create", Billing::None);
+  }
+  reports(direct.prepare(voices::GetConsent{"cons_1"}), "voices", "consent_get", Billing::None);
+  reports(direct.prepare(voices::ListConsents{}), "voices", "consent_list", Billing::None);
+  reports(direct.prepare(voices::UpdateConsent{"cons_1", "updated"}), "voices", "consent_update", Billing::None);
+  reports(direct.prepare(voices::DeleteConsent{"cons_1"}), "voices", "consent_delete", Billing::None);
   auto responses = client_of(descriptor_of("openai.responses"));
   reports(responses.prepare(tokens::Count{responses::Request::simple("zz-count", "hi", 16)}), "tokens", "count", Billing::None, "zz-count");
 

@@ -835,6 +835,11 @@ class PolicyLoader {
                     "version_delete", "version_content"};
           if (endpoint == "containers" && shape == "openai")
             return {"create", "get", "list", "delete", "file_create", "file_get", "file_list", "file_delete", "file_content"};
+          if (endpoint == "conversations" && shape == "openai")
+            return {"create", "get", "update", "delete", "item_create", "item_get", "item_list", "item_delete"};
+          if (endpoint == "voices" && shape == "openai")
+            return {"create", "get", "list", "delete", "consent_create", "consent_get", "consent_list",
+                    "consent_update", "consent_delete"};
           return {};
         };
         // What an operation's billing may be: `none` for any; `model` where the call's request names the model it bills

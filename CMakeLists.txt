@@ -428,6 +428,8 @@ add_library(sp_codecs src/codecs/accumulator.cpp src/codecs/request_routing.cpp 
             src/codecs/live_sessions.cpp src/codecs/live_sessions_request.cpp
             src/codecs/skills.cpp src/codecs/skills_request.cpp
             src/codecs/containers.cpp src/codecs/containers_request.cpp
+            src/codecs/conversations.cpp src/codecs/conversations_request.cpp
+            src/codecs/voices.cpp src/codecs/voices_request.cpp
             src/codecs/endpoint.cpp)
 target_compile_options(sp_codecs PRIVATE ${SP_WARNING_OPTIONS})
 target_link_libraries(sp_codecs PUBLIC sp_core sp_json sp_descriptor)
@@ -752,6 +754,12 @@ if(SP_BUILD_TESTS)
   add_executable(sp_containers_tests tests/containers_test.cpp)
   target_link_libraries(sp_containers_tests PRIVATE sp_runtime sp_transport sp_codecs sp_core sp_descriptor sp_json)
   target_compile_options(sp_containers_tests PRIVATE ${SP_WARNING_OPTIONS})
+  add_executable(sp_conversations_tests tests/conversations_test.cpp)
+  target_link_libraries(sp_conversations_tests PRIVATE sp_runtime sp_transport sp_codecs sp_core sp_descriptor sp_json)
+  target_compile_options(sp_conversations_tests PRIVATE ${SP_WARNING_OPTIONS})
+  add_executable(sp_voices_tests tests/voices_test.cpp)
+  target_link_libraries(sp_voices_tests PRIVATE sp_runtime sp_transport sp_codecs sp_core sp_descriptor sp_json)
+  target_compile_options(sp_voices_tests PRIVATE ${SP_WARNING_OPTIONS})
   add_executable(sp_batches_tests tests/batches_test.cpp)
   target_link_libraries(sp_batches_tests PRIVATE sp_codecs sp_descriptor sp_json)
   add_executable(sp_tokens_tests tests/tokens_test.cpp)
@@ -892,6 +900,8 @@ if(SP_BUILD_TESTS)
   add_test(NAME stores_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_stores_tests>)
   add_test(NAME skills_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_skills_tests>)
   add_test(NAME containers_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_containers_tests>)
+  add_test(NAME conversations_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_conversations_tests>)
+  add_test(NAME voices_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_voices_tests>)
   add_test(NAME tokens_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_tokens_tests>)
   add_test(NAME webhooks_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_webhooks_tests>)
   add_test(NAME provider_limits COMMAND ${sp_test_runner} $<TARGET_FILE:sp_provider_limits_tests>)

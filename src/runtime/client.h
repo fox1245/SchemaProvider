@@ -26,6 +26,8 @@
 #include "codecs/live_sessions.h"
 #include "codecs/skills.h"
 #include "codecs/containers.h"
+#include "codecs/conversations.h"
+#include "codecs/voices.h"
 #include "descriptor/presets.h"
 #include "runtime/host.h"
 #include "runtime/policy.h"
@@ -281,6 +283,14 @@ inline containers::ContainerOutcome typed_outcome(const sp::Outcome& outcome, co
 inline containers::FileOutcome typed_outcome(const sp::Outcome& outcome, const containers::FileOutcome*) { return containers::typed_file(outcome); }
 inline containers::PageOutcome typed_outcome(const sp::Outcome& outcome, const containers::PageOutcome*) { return containers::typed_page(outcome); }
 inline containers::DeleteOutcome typed_outcome(const sp::Outcome& outcome, const containers::DeleteOutcome*) { return containers::typed_deleted(outcome); }
+inline conversations::ConversationOutcome typed_outcome(const sp::Outcome& outcome, const conversations::ConversationOutcome*) { return conversations::typed_conversation(outcome); }
+inline conversations::ItemOutcome typed_outcome(const sp::Outcome& outcome, const conversations::ItemOutcome*) { return conversations::typed_item(outcome); }
+inline conversations::PageOutcome typed_outcome(const sp::Outcome& outcome, const conversations::PageOutcome*) { return conversations::typed_page(outcome); }
+inline conversations::DeleteOutcome typed_outcome(const sp::Outcome& outcome, const conversations::DeleteOutcome*) { return conversations::typed_deleted(outcome); }
+inline voices::VoiceOutcome typed_outcome(const sp::Outcome& outcome, const voices::VoiceOutcome*) { return voices::typed_voice(outcome); }
+inline voices::ConsentOutcome typed_outcome(const sp::Outcome& outcome, const voices::ConsentOutcome*) { return voices::typed_consent(outcome); }
+inline voices::PageOutcome typed_outcome(const sp::Outcome& outcome, const voices::PageOutcome*) { return voices::typed_page(outcome); }
+inline voices::DeleteOutcome typed_outcome(const sp::Outcome& outcome, const voices::DeleteOutcome*) { return voices::typed_deleted(outcome); }
 }  // namespace detail
 // A started non-chat endpoint call. Like an Operation, destruction requests cancellation and detach relinquishes it;
 // join waits for the typed outcome, the one the callback received; like Operation::join it is refused at once, as a
@@ -585,6 +595,58 @@ class Client {
   EndpointCall<containers::FileOutcome> start(PreparedEndpoint<containers::FileOutcome>, std::function<void(containers::FileOutcome)> on_outcome = {});
   EndpointCall<containers::PageOutcome> start(PreparedEndpoint<containers::PageOutcome>, std::function<void(containers::PageOutcome)> on_outcome = {});
   EndpointCall<containers::DeleteOutcome> start(PreparedEndpoint<containers::DeleteOutcome>, std::function<void(containers::DeleteOutcome)> on_outcome = {});
+  // OpenAI Conversations (`/v1/conversations` and `/v1/conversations/{id}/items`).
+  PreparedEndpoint<conversations::ConversationOutcome> prepare(conversations::Create, RunOptions = {});
+  PreparedEndpoint<conversations::ConversationOutcome> prepare(conversations::Get, RunOptions = {});
+  PreparedEndpoint<conversations::ConversationOutcome> prepare(conversations::Update, RunOptions = {});
+  PreparedEndpoint<conversations::DeleteOutcome> prepare(conversations::Delete, RunOptions = {});
+  PreparedEndpoint<conversations::PageOutcome> prepare(conversations::CreateItems, RunOptions = {});
+  PreparedEndpoint<conversations::ItemOutcome> prepare(conversations::GetItem, RunOptions = {});
+  PreparedEndpoint<conversations::PageOutcome> prepare(conversations::ListItems, RunOptions = {});
+  PreparedEndpoint<conversations::ConversationOutcome> prepare(conversations::DeleteItem, RunOptions = {});
+  conversations::ConversationOutcome complete(conversations::Create, RunOptions = {});
+  conversations::ConversationOutcome complete(conversations::Get, RunOptions = {});
+  conversations::ConversationOutcome complete(conversations::Update, RunOptions = {});
+  conversations::DeleteOutcome complete(conversations::Delete, RunOptions = {});
+  conversations::PageOutcome complete(conversations::CreateItems, RunOptions = {});
+  conversations::ItemOutcome complete(conversations::GetItem, RunOptions = {});
+  conversations::PageOutcome complete(conversations::ListItems, RunOptions = {});
+  conversations::ConversationOutcome complete(conversations::DeleteItem, RunOptions = {});
+  conversations::ConversationOutcome complete(PreparedEndpoint<conversations::ConversationOutcome>);
+  conversations::ItemOutcome complete(PreparedEndpoint<conversations::ItemOutcome>);
+  conversations::PageOutcome complete(PreparedEndpoint<conversations::PageOutcome>);
+  conversations::DeleteOutcome complete(PreparedEndpoint<conversations::DeleteOutcome>);
+  EndpointCall<conversations::ConversationOutcome> start(PreparedEndpoint<conversations::ConversationOutcome>, std::function<void(conversations::ConversationOutcome)> on_outcome = {});
+  EndpointCall<conversations::ItemOutcome> start(PreparedEndpoint<conversations::ItemOutcome>, std::function<void(conversations::ItemOutcome)> on_outcome = {});
+  EndpointCall<conversations::PageOutcome> start(PreparedEndpoint<conversations::PageOutcome>, std::function<void(conversations::PageOutcome)> on_outcome = {});
+  EndpointCall<conversations::DeleteOutcome> start(PreparedEndpoint<conversations::DeleteOutcome>, std::function<void(conversations::DeleteOutcome)> on_outcome = {});
+  // OpenAI Voices & Voice Consents (`/v1/audio/voices`, `/v1/audio/voice_consents`).
+  PreparedEndpoint<voices::VoiceOutcome> prepare(voices::Create, RunOptions = {});
+  PreparedEndpoint<voices::VoiceOutcome> prepare(voices::Get, RunOptions = {});
+  PreparedEndpoint<voices::PageOutcome> prepare(voices::List, RunOptions = {});
+  PreparedEndpoint<voices::DeleteOutcome> prepare(voices::Delete, RunOptions = {});
+  PreparedEndpoint<voices::ConsentOutcome> prepare(voices::CreateConsent, RunOptions = {});
+  PreparedEndpoint<voices::ConsentOutcome> prepare(voices::GetConsent, RunOptions = {});
+  PreparedEndpoint<voices::PageOutcome> prepare(voices::ListConsents, RunOptions = {});
+  PreparedEndpoint<voices::ConsentOutcome> prepare(voices::UpdateConsent, RunOptions = {});
+  PreparedEndpoint<voices::DeleteOutcome> prepare(voices::DeleteConsent, RunOptions = {});
+  voices::VoiceOutcome complete(voices::Create, RunOptions = {});
+  voices::VoiceOutcome complete(voices::Get, RunOptions = {});
+  voices::PageOutcome complete(voices::List, RunOptions = {});
+  voices::DeleteOutcome complete(voices::Delete, RunOptions = {});
+  voices::ConsentOutcome complete(voices::CreateConsent, RunOptions = {});
+  voices::ConsentOutcome complete(voices::GetConsent, RunOptions = {});
+  voices::PageOutcome complete(voices::ListConsents, RunOptions = {});
+  voices::ConsentOutcome complete(voices::UpdateConsent, RunOptions = {});
+  voices::DeleteOutcome complete(voices::DeleteConsent, RunOptions = {});
+  voices::VoiceOutcome complete(PreparedEndpoint<voices::VoiceOutcome>);
+  voices::ConsentOutcome complete(PreparedEndpoint<voices::ConsentOutcome>);
+  voices::PageOutcome complete(PreparedEndpoint<voices::PageOutcome>);
+  voices::DeleteOutcome complete(PreparedEndpoint<voices::DeleteOutcome>);
+  EndpointCall<voices::VoiceOutcome> start(PreparedEndpoint<voices::VoiceOutcome>, std::function<void(voices::VoiceOutcome)> on_outcome = {});
+  EndpointCall<voices::ConsentOutcome> start(PreparedEndpoint<voices::ConsentOutcome>, std::function<void(voices::ConsentOutcome)> on_outcome = {});
+  EndpointCall<voices::PageOutcome> start(PreparedEndpoint<voices::PageOutcome>, std::function<void(voices::PageOutcome)> on_outcome = {});
+  EndpointCall<voices::DeleteOutcome> start(PreparedEndpoint<voices::DeleteOutcome>, std::function<void(voices::DeleteOutcome)> on_outcome = {});
   // Ephemeral client secrets for OpenAI Realtime Translations (`POST /v1/realtime/translations/client_secrets`).
   PreparedEndpoint<realtime_translations::Outcome> prepare(realtime_translations::CreateClientSecret, RunOptions = {});
   realtime_translations::Outcome complete(realtime_translations::CreateClientSecret, RunOptions = {});

@@ -675,6 +675,18 @@
               "file_content":"/v1/containers/{id}/files/{file_id}/content"},
      "billing":{"create":"unpriced","get":"none","list":"none","delete":"none",
                 "file_create":"none","file_get":"none","file_list":"none","file_delete":"none","file_content":"none"},
-     "charge_on_accept":true}
+     "charge_on_accept":true},
+    {"endpoint":"conversations","shape":"openai","origins":["https://api.openai.com"],
+     "paths":{"create":"/v1/conversations","get":"/v1/conversations/{id}","update":"/v1/conversations/{id}",
+              "delete":"/v1/conversations/{id}","item_create":"/v1/conversations/{id}/items",
+              "item_get":"/v1/conversations/{id}/items/{item_id}","item_list":"/v1/conversations/{id}/items",
+              "item_delete":"/v1/conversations/{id}/items/{item_id}"},
+     "billing":"none"},
+    {"endpoint":"voices","shape":"openai","origins":["https://api.openai.com"],
+     "paths":{"create":"/v1/audio/voices","get":"/v1/audio/voices/{id}","list":"/v1/audio/voices",
+              "delete":"/v1/audio/voices/{id}","consent_create":"/v1/audio/voice_consents",
+              "consent_get":"/v1/audio/voice_consents/{id}","consent_list":"/v1/audio/voice_consents",
+              "consent_update":"/v1/audio/voice_consents/{id}","consent_delete":"/v1/audio/voice_consents/{id}"},
+     "billing":"none"}
   ]
 }

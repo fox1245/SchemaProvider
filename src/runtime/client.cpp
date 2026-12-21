@@ -2259,6 +2259,59 @@ EndpointCall<containers::ContainerOutcome> Client::start(PreparedEndpoint<contai
 EndpointCall<containers::FileOutcome> Client::start(PreparedEndpoint<containers::FileOutcome> call, std::function<void(containers::FileOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
 EndpointCall<containers::PageOutcome> Client::start(PreparedEndpoint<containers::PageOutcome> call, std::function<void(containers::PageOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
 EndpointCall<containers::DeleteOutcome> Client::start(PreparedEndpoint<containers::DeleteOutcome> call, std::function<void(containers::DeleteOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+// OpenAI Conversations (`/v1/conversations`).
+#define SP_CONVERSATIONS_CALL(Request, Outcome, codec)                                                                        \
+  PreparedEndpoint<conversations::Outcome> Client::prepare(conversations::Request request, RunOptions options) {              \
+    auto client = state_;                                                                                                     \
+    return PreparedEndpoint<conversations::Outcome>(prepare_endpoint<conversations::Encoded>(std::move(options), codec,       \
+        [&] { return conversations::encode(client->descriptor, request); },                                                   \
+        [&] { return endpoints::call_facts(client->descriptor, "conversations", conversations::operation(request), {}); }));  \
+  }                                                                                                                           \
+  conversations::Outcome Client::complete(conversations::Request request, RunOptions options) { return complete(prepare(std::move(request), std::move(options))); }
+SP_CONVERSATIONS_CALL(Create, ConversationOutcome, "conversations")
+SP_CONVERSATIONS_CALL(Get, ConversationOutcome, "conversations")
+SP_CONVERSATIONS_CALL(Update, ConversationOutcome, "conversations")
+SP_CONVERSATIONS_CALL(Delete, DeleteOutcome, "conversations.delete")
+SP_CONVERSATIONS_CALL(CreateItems, PageOutcome, "conversations.items")
+SP_CONVERSATIONS_CALL(GetItem, ItemOutcome, "conversations.item")
+SP_CONVERSATIONS_CALL(ListItems, PageOutcome, "conversations.items")
+SP_CONVERSATIONS_CALL(DeleteItem, ConversationOutcome, "conversations")
+#undef SP_CONVERSATIONS_CALL
+conversations::ConversationOutcome Client::complete(PreparedEndpoint<conversations::ConversationOutcome> call) { return complete_endpoint(std::move(call)); }
+conversations::ItemOutcome Client::complete(PreparedEndpoint<conversations::ItemOutcome> call) { return complete_endpoint(std::move(call)); }
+conversations::PageOutcome Client::complete(PreparedEndpoint<conversations::PageOutcome> call) { return complete_endpoint(std::move(call)); }
+conversations::DeleteOutcome Client::complete(PreparedEndpoint<conversations::DeleteOutcome> call) { return complete_endpoint(std::move(call)); }
+EndpointCall<conversations::ConversationOutcome> Client::start(PreparedEndpoint<conversations::ConversationOutcome> call, std::function<void(conversations::ConversationOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+EndpointCall<conversations::ItemOutcome> Client::start(PreparedEndpoint<conversations::ItemOutcome> call, std::function<void(conversations::ItemOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+EndpointCall<conversations::PageOutcome> Client::start(PreparedEndpoint<conversations::PageOutcome> call, std::function<void(conversations::PageOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+EndpointCall<conversations::DeleteOutcome> Client::start(PreparedEndpoint<conversations::DeleteOutcome> call, std::function<void(conversations::DeleteOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+// OpenAI Voices & Voice Consents (`/v1/audio/voices`, `/v1/audio/voice_consents`).
+#define SP_VOICES_CALL(Request, Outcome, codec)                                                                               \
+  PreparedEndpoint<voices::Outcome> Client::prepare(voices::Request request, RunOptions options) {                            \
+    auto client = state_;                                                                                                     \
+    return PreparedEndpoint<voices::Outcome>(prepare_endpoint<voices::Encoded>(std::move(options), codec,                     \
+        [&] { return voices::encode(client->descriptor, request); },                                                          \
+        [&] { return endpoints::call_facts(client->descriptor, "voices", voices::operation(request), {}); }));                \
+  }                                                                                                                           \
+  voices::Outcome Client::complete(voices::Request request, RunOptions options) { return complete(prepare(std::move(request), std::move(options))); }
+SP_VOICES_CALL(Create, VoiceOutcome, "voices")
+SP_VOICES_CALL(Get, VoiceOutcome, "voices")
+SP_VOICES_CALL(List, PageOutcome, "voices.list")
+SP_VOICES_CALL(Delete, DeleteOutcome, "voices.delete")
+SP_VOICES_CALL(CreateConsent, ConsentOutcome, "voices.consent")
+SP_VOICES_CALL(GetConsent, ConsentOutcome, "voices.consent")
+SP_VOICES_CALL(ListConsents, PageOutcome, "voices.consents")
+SP_VOICES_CALL(UpdateConsent, ConsentOutcome, "voices.consent")
+SP_VOICES_CALL(DeleteConsent, DeleteOutcome, "voices.delete")
+#undef SP_VOICES_CALL
+voices::VoiceOutcome Client::complete(PreparedEndpoint<voices::VoiceOutcome> call) { return complete_endpoint(std::move(call)); }
+voices::ConsentOutcome Client::complete(PreparedEndpoint<voices::ConsentOutcome> call) { return complete_endpoint(std::move(call)); }
+voices::PageOutcome Client::complete(PreparedEndpoint<voices::PageOutcome> call) { return complete_endpoint(std::move(call)); }
+voices::DeleteOutcome Client::complete(PreparedEndpoint<voices::DeleteOutcome> call) { return complete_endpoint(std::move(call)); }
+EndpointCall<voices::VoiceOutcome> Client::start(PreparedEndpoint<voices::VoiceOutcome> call, std::function<void(voices::VoiceOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+EndpointCall<voices::ConsentOutcome> Client::start(PreparedEndpoint<voices::ConsentOutcome> call, std::function<void(voices::ConsentOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+EndpointCall<voices::PageOutcome> Client::start(PreparedEndpoint<voices::PageOutcome> call, std::function<void(voices::PageOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+EndpointCall<voices::DeleteOutcome> Client::start(PreparedEndpoint<voices::DeleteOutcome> call, std::function<void(voices::DeleteOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
 PreparedEndpoint<realtime_translations::Outcome> Client::prepare(realtime_translations::CreateClientSecret create, RunOptions options) {
   auto client = state_;
   return PreparedEndpoint<realtime_translations::Outcome>(prepare_endpoint<realtime_translations::Encoded>(std::move(options), "realtime_translations.client_secret",

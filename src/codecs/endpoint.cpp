@@ -5,6 +5,8 @@
 #include "codecs/live_sessions.h"
 #include "codecs/skills.h"
 #include "codecs/containers.h"
+#include "codecs/conversations.h"
+#include "codecs/voices.h"
 #include "codecs/decisions.h"
 #include "codecs/embeddings.h"
 #include "codecs/files.h"
@@ -135,6 +137,19 @@ std::unique_ptr<Codec> make_codec(std::string_view name, const descriptor::Valid
                                              std::pair{"containers.list", ContainerKind::Containers}, std::pair{"containers.files", ContainerKind::Files},
                                              std::pair{"containers.delete", ContainerKind::Deleted}})
     if (name == container_name) return std::make_unique<containers::Codec>(descriptor, accumulator, kind, std::move(requested), limits);
+  using ConversationKind = conversations::Codec::Kind;
+  for (const auto& [conv_name, kind] : {std::pair{"conversations", ConversationKind::Conversation},
+                                        std::pair{"conversations.item", ConversationKind::Item},
+                                        std::pair{"conversations.items", ConversationKind::Items},
+                                        std::pair{"conversations.delete", ConversationKind::Deleted}})
+    if (name == conv_name) return std::make_unique<conversations::Codec>(descriptor, accumulator, kind, std::move(requested), limits);
+  using VoiceKind = voices::Codec::Kind;
+  for (const auto& [voice_name, kind] : {std::pair{"voices", VoiceKind::Voice},
+                                         std::pair{"voices.consent", VoiceKind::Consent},
+                                         std::pair{"voices.list", VoiceKind::Voices},
+                                         std::pair{"voices.consents", VoiceKind::Consents},
+                                         std::pair{"voices.delete", VoiceKind::Deleted}})
+    if (name == voice_name) return std::make_unique<voices::Codec>(descriptor, accumulator, kind, std::move(requested), limits);
   return nullptr;
 }
 EndpointFacts call_facts(const descriptor::ValidatedDescriptor& descriptor, std::string_view fact, std::string_view operation, std::string_view model) {
