@@ -663,6 +663,79 @@ int main(int argc, char** argv) {
       oai_sess.close();
       CHECK(!oai_sess.next_event(200ms).has_value());
       (void)oai_sess.join();
+
+      // 5. Genie 4 interactive world streaming: 2-step connect, WorldSetup, VideoDelta + 48 kHz stereo AudioDelta,
+      // cumulative usage renewal on step.stop and step.delta.metadata.total_usage, UserAction, post-Complete guard,
+      // and inbound VideoDelta overflow protection.
+      {
+        const auto genie_before = received().size();
+        realtime::Setup gs;
+        gs.interaction_id = "int_genie_local";
+        auto genie_renews = std::make_shared<std::atomic<int>>(0);
+        auto wait_renews = [&](int want) {
+          for (const auto until = std::chrono::steady_clock::now() + 2s;
+               genie_renews->load() < want && std::chrono::steady_clock::now() < until;)
+            std::this_thread::sleep_for(5ms);
+          return genie_renews->load();
+        };
+        realtime::Options g_opts;
+        g_opts.renew = [genie_renews](const Usage& u) {
+          if (u.extra.contains("output_tokens_by_modality.video")) ++(*genie_renews);
+          return true;
+        };
+        auto gsess = opened(transport, dl, g_opts, gs);
+        CHECK(await<realtime::Ready>(gsess).has_value());
+        CHECK(gsess.send(realtime::world_setup("Starry canal bridge")));
+        bool saw_video1 = false, saw_audio48 = false, saw_step_stop_usage = false;
+        for (int i = 0; i < 20 && !(saw_video1 && saw_audio48 && saw_step_stop_usage); ++i) {
+          auto ev = gsess.next_event(2s);
+          if (!ev) break;
+          if (const auto* v = std::get_if<realtime::VideoDelta>(&*ev)) {
+            CHECK(v->mime == "image/jpeg" && v->resolution == "medium" && v->data.size() == 4);
+            saw_video1 = true;
+          } else if (const auto* a = std::get_if<realtime::AudioDelta>(&*ev)) {
+            CHECK(a->mime == "audio/l16" && a->sample_rate == 48000u && a->channels == 2u);
+            saw_audio48 = true;
+          } else if (const auto* st = std::get_if<realtime::StatusUpdate>(&*ev);
+                     st && !st->terminal && st->usage && st->usage->output_total && st->usage->output_total->value == 960u) {
+            saw_step_stop_usage = true;
+          }
+        }
+        CHECK(saw_video1 && saw_audio48 && saw_step_stop_usage && wait_renews(1) == 1);
+        CHECK(gsess.send(realtime::user_action(realtime::UserActionKind::KeyDown, realtime::UserActionKey::KeyW)));
+        CHECK(gsess.send(realtime::user_action(realtime::UserActionKind::KeyUp, realtime::UserActionKey::KeyW)));
+        CHECK(gsess.send(realtime::Text{"Gentle rain begins"}));
+        bool saw_video2 = false, saw_delta_usage = false;
+        for (int i = 0; i < 20 && !(saw_video2 && saw_delta_usage); ++i) {
+          auto ev = gsess.next_event(2s);
+          if (!ev) break;
+          if (const auto* v = std::get_if<realtime::VideoDelta>(&*ev); v && v->event_id == "gv2") saw_video2 = true;
+          else if (const auto* st = std::get_if<realtime::StatusUpdate>(&*ev);
+                   st && !st->terminal && st->usage && st->usage->output_total && st->usage->output_total->value == 1920u) {
+            saw_delta_usage = true;
+          }
+        }
+        CHECK(saw_video2 && saw_delta_usage && wait_renews(2) == 2);
+        CHECK(gsess.send(realtime::Complete{}));
+        CHECK(!gsess.send(realtime::world_setup("Blocked after complete")));
+        CHECK(!gsess.send(realtime::user_action(realtime::UserActionKind::KeyClick, realtime::UserActionKey::Space)));
+        const auto gout = ended_within(gsess);
+        CHECK(!gout.error && gout.clean && gout.close_code == 1000);
+        const auto genie_seen = recorded(received, [&](const std::vector<std::string>& events) {
+          return std::count(events.begin() + static_cast<std::ptrdiff_t>(genie_before), events.end(), "interaction.complete") >= 1;
+        });
+        CHECK(std::count(genie_seen.begin() + static_cast<std::ptrdiff_t>(genie_before), genie_seen.end(), "world_setup") == 1);
+        CHECK(std::count(genie_seen.begin() + static_cast<std::ptrdiff_t>(genie_before), genie_seen.end(), "user_action") == 2);
+        CHECK(std::count(genie_seen.begin() + static_cast<std::ptrdiff_t>(genie_before), genie_seen.end(), "input") == 1);
+
+        realtime::Options vf_opts;
+        vf_opts.inbound_media_bytes = 200000;
+        auto vflood = opened(transport, dl, vf_opts, gs);
+        CHECK(vflood.send(realtime::world_setup("flood-video")));
+        const auto vout = ended_within(vflood);
+        CHECK(vout.error && vout.error->reason == "runtime.realtime.inbound_overflow" &&
+              vout.error->kind == ErrorKind::ResourceLimit);
+      }
     }
 
     // OpenAI GPT-Live (D8-rev3): Primary (usage renew + lease refusal), Sideband (no session.start, pause/resume, DTMF, no keepalive), and Fork.

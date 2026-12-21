@@ -214,6 +214,14 @@
       "source": "verified"
     },
     {
+      "id": "genie-4",
+      "families": ["google.interactions"],
+      "origins": ["https://generativelanguage.googleapis.com"],
+      "input_limit": 1048576,
+      "output_limit": 65536,
+      "source": "verified"
+    },
+    {
       "id": "gpt-5",
       "match": "prefix",
       "families": ["openai.chat", "openai.responses"],

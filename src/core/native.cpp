@@ -1072,7 +1072,7 @@ InterfaceContract core_interface_contract() noexcept {
       capability::LiveInteractionsDuplex | capability::OpenAILiveSessions | capability::ResponsesToolsParity |
       capability::OpenAISkillsAndContainers | capability::OpenAITranslationsAndVideos |
       capability::OpenAIConversationsAndVoices | capability::OpenAIResponsesWebSocket |
-      capability::GoogleAudioAndImageParity;
+      capability::GoogleAudioAndImageParity | capability::GenieWorldStreaming;
   if (json::retained_size_contract() == 1) capabilities |= capability::RetainedJsonSize;
   if (custody_ops::available()) capabilities |= capability::HostArchiveCustody;
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)

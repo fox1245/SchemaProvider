@@ -117,6 +117,12 @@ void builtin_catalogue_is_data() {
       const auto found = builtin->find("google.interactions", "https://generativelanguage.googleapis.com", id);
       CHECK(found.entry && found.relation == ModelRelation::Exact && found.family_listed);
     }
+    const auto genie = builtin->find("google.interactions", "https://generativelanguage.googleapis.com", "genie-4");
+    CHECK(genie.entry && genie.relation == ModelRelation::Exact && genie.family_listed &&
+          genie.entry->origins == std::vector<std::string>({"https://generativelanguage.googleapis.com"}) &&
+          genie.entry->input_limit == 1048576u && genie.entry->output_limit == 65536u && genie.entry->pricing.empty());
+    const auto genie_gen = builtin->find("google.generate", "https://generativelanguage.googleapis.com", "genie-4");
+    CHECK(genie_gen.entry && genie_gen.relation == ModelRelation::Exact && !genie_gen.family_listed);
     // The canonical text reads back as the same catalogue.
     auto again = load_catalogue(builtin->to_json());
     CHECK(std::holds_alternative<CatalogueSnapshot>(again) && std::get<CatalogueSnapshot>(again)->digest() == builtin->digest());

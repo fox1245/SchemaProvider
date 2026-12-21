@@ -43,6 +43,56 @@ bool header_token_valid(std::string_view value) {
   });
 }
 std::string text_of(json::Value value) { return value.is_string() ? std::string(value.as_string()) : std::string(); }
+std::optional<std::uint64_t> optional_u64(json::Value value) {
+  return value.is_uint() ? std::optional<std::uint64_t>(value.as_uint()) : std::nullopt;
+}
+std::string_view user_action_kind_name(UserActionKind kind) noexcept {
+  switch (kind) {
+    case UserActionKind::KeyDown: return "key_down";
+    case UserActionKind::KeyUp: return "key_up";
+    case UserActionKind::KeyClick: return "key_click";
+  }
+  return {};
+}
+std::string_view user_action_key_name(UserActionKey key) noexcept {
+  switch (key) {
+    case UserActionKey::KeyW: return "key_w";
+    case UserActionKey::KeyA: return "key_a";
+    case UserActionKey::KeyS: return "key_s";
+    case UserActionKey::KeyD: return "key_d";
+    case UserActionKey::ArrowUp: return "arrow_up";
+    case UserActionKey::ArrowDown: return "arrow_down";
+    case UserActionKey::ArrowLeft: return "arrow_left";
+    case UserActionKey::ArrowRight: return "arrow_right";
+    case UserActionKey::KeyE: return "key_e";
+    case UserActionKey::Space: return "space";
+  }
+  return {};
+}
+bool world_reference_uri_valid(std::string_view uri) noexcept {
+  if (uri.empty() || uri.size() > 4096) return false;
+  const bool valid_chars = std::all_of(uri.begin(), uri.end(), [](unsigned char c) {
+    return c >= 0x21 && c <= 0x7e && c != '"' && c != '\\';
+  });
+  if (!valid_chars) return false;
+  if (uri.starts_with("files/")) {
+    const auto id = uri.substr(6);
+    return token(id) && id != "." && id.find("..") == std::string_view::npos;
+  }
+  std::size_t prefix = 0;
+  if (uri.starts_with("https://")) prefix = 8;
+  else if (uri.starts_with("gs://")) prefix = 5;
+  else return false;
+  return uri.size() > prefix && uri[prefix] != '/';
+}
+bool valid_image_mime(std::string_view mime) noexcept {
+  return !mime.empty() && mime.find_first_of("#%") == std::string_view::npos && mime_kind(mime) == MediaKind::Image;
+}
+bool has_non_whitespace(std::string_view text) noexcept {
+  return std::any_of(text.begin(), text.end(), [](char c) {
+    return c != ' ' && c != '\t' && c != '\r' && c != '\n';
+  });
+}
 std::optional<Count> counter(json::Value value) {
   if (!value.is_uint()) return std::nullopt;
   return Count{value.as_uint(), Evidence::Reported};
@@ -924,6 +974,63 @@ class GoogleLiveInteractionsCodec final : public FormatCodec {
       }
       return std::vector<Frame>{{false, out + "}"}};
     }
+    if (const auto* ws = std::get_if<WorldSetup>(&command)) {
+      if (!ws->prompt && !ws->reference_image) return bad(reason::realtime_request::world_setup_invalid);
+      const auto& resources = descriptor_.policy()->resources();
+      if (ws->prompt) {
+        if (ws->prompt->size() > resources.request_bytes)
+          return refusal(ErrorKind::ResourceLimit, reason::realtime_request::setup_bounds);
+        if (ws->prompt->empty() || !has_non_whitespace(*ws->prompt) || !media_input::valid_utf8(*ws->prompt))
+          return bad(reason::realtime_request::world_setup_invalid);
+      }
+      if (ws->reference_image) {
+        const auto& img = *ws->reference_image;
+        const bool has_data = !img.data.empty();
+        const bool has_uri = !img.uri.empty();
+        if (has_data == has_uri) return bad(reason::realtime_request::world_setup_invalid);
+        if (has_data) {
+          if (img.data.size() > resources.request_bytes ||
+              (img.data.size() >= 4 && (img.data.size() / 4) * 3 - 2 > resources.image_decoded_bytes))
+            return refusal(ErrorKind::ResourceLimit, reason::realtime_request::setup_bounds);
+          if (!canonical_base64(img.data) || base64_decoded_size(img.data) == 0)
+            return bad(reason::realtime_request::world_setup_invalid);
+          if (!valid_image_mime(img.mime_type)) return bad(reason::realtime_request::world_setup_invalid);
+          if (base64_decoded_size(img.data) > resources.image_decoded_bytes)
+            return refusal(ErrorKind::ResourceLimit, reason::realtime_request::setup_bounds);
+          if (!media_signature_matches(mime_essence(img.mime_type), img.data))
+            return bad(reason::realtime_request::world_setup_invalid);
+        } else {
+          if (!world_reference_uri_valid(img.uri)) return bad(reason::realtime_request::world_setup_invalid);
+          if (!img.mime_type.empty() && !valid_image_mime(img.mime_type))
+            return bad(reason::realtime_request::world_setup_invalid);
+        }
+      }
+      std::string out;
+      json::BoundedWriter w({resources.request_bytes, resources.json_depth}, &out);
+      w.raw("{\"event_type\":\"world_setup\"");
+      if (ws->prompt) w.raw(",\"world_prompt\":{\"text\":").quoted(*ws->prompt).raw("}");
+      if (ws->reference_image) {
+        const auto& img = *ws->reference_image;
+        w.raw(",\"reference_image\":{");
+        if (!img.data.empty()) {
+          w.raw("\"mime_type\":").quoted(img.mime_type).raw(",\"data\":").quoted(img.data);
+        } else {
+          w.raw("\"uri\":").quoted(img.uri);
+          if (!img.mime_type.empty()) w.raw(",\"mime_type\":").quoted(img.mime_type);
+        }
+        w.raw("}");
+      }
+      w.raw("}");
+      if (!w.ok()) return refusal(ErrorKind::ResourceLimit, reason::realtime_request::setup_bounds);
+      return std::vector<Frame>{{false, std::move(out)}};
+    }
+    if (const auto* ua = std::get_if<UserAction>(&command)) {
+      const auto action = user_action_kind_name(ua->action);
+      const auto input = user_action_key_name(ua->input);
+      if (action.empty() || input.empty()) return bad(reason::realtime_request::user_action_invalid);
+      return std::vector<Frame>{{false, "{\"event_type\":\"user_action\",\"action\":" + json::quote(action) +
+                                        ",\"input\":" + json::quote(input) + "}"}};
+    }
     if (std::holds_alternative<Complete>(command))
       return std::vector<Frame>{{false, "{\"event_type\":\"interaction.complete\"}"}};
     if (std::holds_alternative<Cancel>(command))
@@ -943,7 +1050,17 @@ class GoogleLiveInteractionsCodec final : public FormatCodec {
     }
     if (items.empty()) return std::vector<Frame>{};
     if (items.size() == 1) return std::vector<Frame>{{false, std::move(items.front())}};
-    std::string out = "{\"events\":[";
+    const std::size_t limit = descriptor_.policy()->resources().request_bytes;
+    std::size_t total = 13;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      const std::size_t extra = (i ? 1u : 0u) + items[i].size();
+      if (extra > limit || total > limit - extra)
+        return refusal(ErrorKind::ResourceLimit, reason::realtime_request::setup_bounds);
+      total += extra;
+    }
+    std::string out;
+    out.reserve(total);
+    out = "{\"events\":[";
     for (std::size_t i = 0; i < items.size(); ++i) {
       if (i) out += ',';
       out += items[i];
@@ -1062,10 +1179,65 @@ class GoogleLiveInteractionsCodec final : public FormatCodec {
         events.push_back(ToolCallEvent{std::move(cid), text_of(item.get("name")), std::move(doc)});
       } else if (ev == "step.delta") {
         const auto d = item.get("delta");
-        if (d.is_object() && text_of(d.get("type")) == "text" && d.get("text").is_string())
-          events.push_back(TextDelta{std::string(d.get("text").as_string())});
-      } else if (ev == "step.start" || ev == "step.stop") {
+        if (d.is_object()) {
+          const auto dtype = text_of(d.get("type"));
+          if (dtype == "text" && d.get("text").is_string()) {
+            events.push_back(TextDelta{std::string(d.get("text").as_string())});
+          } else if (dtype == "video") {
+            std::string bytes;
+            const auto data_val = d.get("data");
+            if (data_val.valid() && !data_val.is_null()) {
+              if (!data_val.is_string() || !base64_decode(data_val.as_string(), bytes))
+                return reject(ErrorKind::ProtocolCorrupt, reason::realtime::video_not_base64);
+            }
+            std::string uri = text_of(d.get("uri"));
+            if (!bytes.empty() || !uri.empty()) {
+              events.push_back(VideoDelta{std::move(bytes), text_of(d.get("mime_type")), std::move(uri),
+                                          text_of(d.get("resolution")), optional_u64(item.get("index")),
+                                          text_of(item.get("event_id"))});
+            }
+          } else if (dtype == "audio") {
+            std::string pcm;
+            const auto data_val = d.get("data");
+            if (data_val.valid() && !data_val.is_null()) {
+              if (!data_val.is_string() || !base64_decode(data_val.as_string(), pcm))
+                return reject(ErrorKind::ProtocolCorrupt, reason::realtime::audio_not_base64);
+            }
+            if (!pcm.empty()) {
+              AudioDelta delta{std::move(pcm), text_of(d.get("mime_type"))};
+              if (const auto sr = optional_u64(d.get("sample_rate"));
+                  sr && *sr >= 1 && *sr <= std::numeric_limits<std::uint32_t>::max())
+                delta.sample_rate = static_cast<std::uint32_t>(*sr);
+              if (const auto ch = optional_u64(d.get("channels"));
+                  ch && *ch >= 1 && *ch <= std::numeric_limits<std::uint32_t>::max())
+                delta.channels = static_cast<std::uint32_t>(*ch);
+              events.push_back(std::move(delta));
+            }
+          }
+        }
+        if (const auto meta = item.get("metadata"); meta.is_object()) {
+          if (const auto u = meta.get("total_usage"); u.is_object()) {
+            StatusUpdate update;
+            update.interaction_id = text_of(item.get("interaction_id"));
+            if (update.interaction_id.empty()) update.interaction_id = interaction_id_;
+            update.status = "in_progress";
+            update.event_id = text_of(item.get("event_id"));
+            update.usage = interactions_usage(u, false);
+            events.push_back(std::move(update));
+          }
+        }
+      } else if (ev == "step.start") {
         // Recognised step lifecycle framing; content arrives in transcripts, audio, or step.delta.
+      } else if (ev == "step.stop") {
+        if (const auto u = item.get("usage"); u.is_object()) {
+          StatusUpdate update;
+          update.interaction_id = text_of(item.get("interaction_id"));
+          if (update.interaction_id.empty()) update.interaction_id = interaction_id_;
+          update.status = "in_progress";
+          update.event_id = text_of(item.get("event_id"));
+          update.usage = interactions_usage(u, false);
+          events.push_back(std::move(update));
+        }
       } else {
         events.push_back(Unmodelled{batched ? document(item.dump(), limits_) : wire});
       }
@@ -1100,9 +1272,6 @@ class GoogleLiveInteractionsCodec final : public FormatCodec {
 
 // OpenAI GPT-Live (`/v1/live/sessions`, `/attach`, `/fork`): turnless full-duplex protocol (D8-rev3).
 // Transport-free codec reusable over WebSocket or host-supplied WebRTC DataChannels.
-std::optional<std::uint64_t> optional_u64(json::Value value) {
-  return value.is_uint() ? std::optional<std::uint64_t>(value.as_uint()) : std::nullopt;
-}
 struct ParsedSeconds {
   double raw = 0.0;
   std::uint64_t ceiled = 0;

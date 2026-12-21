@@ -1901,13 +1901,225 @@ void google_live_translate_and_transcribe_extras() {
   }
 }
 
+void genie_world_streaming() {
+  const auto gd = descriptor::presets::google_interactions();
+  auto codec = realtime::make_codec(gd);
+  CHECK(codec);
+  const auto jpeg_b64 = base64_encode(std::string("\xff\xd8\xff\xd9", 4));
+  const auto png_b64 = base64_encode(std::string("\x89PNG\r\n\x1a\n", 8));
+
+  // 1. control() / turn_marker() lane classification.
+  CHECK(realtime::control(realtime::WorldSetup{}));
+  CHECK(realtime::control(realtime::UserAction{}));
+  CHECK(!realtime::turn_marker(realtime::WorldSetup{}));
+  CHECK(!realtime::turn_marker(realtime::UserAction{}));
+
+  // 2. Valid WorldSetup variants: text-only, text+base64 JPEG, image-only base64, URI variants.
+  {
+    const auto f = frames_of(codec->encode(realtime::world_setup("Cobblestone canal bridge at twilight")));
+    CHECK(f.size() == 1);
+    const auto doc = document(f[0]);
+    const auto r = doc->root();
+    CHECK(r.get("event_type").as_string() == "world_setup" &&
+          r.get("world_prompt").is_object() &&
+          r.get("world_prompt").get("text").as_string() == "Cobblestone canal bridge at twilight" &&
+          !r.get("world_prompt").get("type").valid() &&
+          !r.get("reference_image").valid());
+  }
+  {
+    realtime::WorldReferenceImage img{jpeg_b64, "image/jpeg", {}};
+    const auto f = frames_of(codec->encode(realtime::world_setup("Cliffside path", img)));
+    const auto doc = document(f[0]);
+    const auto r = doc->root();
+    const auto ri = r.get("reference_image");
+    CHECK(r.get("event_type").as_string() == "world_setup" &&
+          r.get("world_prompt").get("text").as_string() == "Cliffside path" &&
+          !r.get("world_prompt").get("reference_image").valid() &&
+          ri.is_object() && !ri.get("type").valid() &&
+          ri.get("mime_type").as_string() == "image/jpeg" &&
+          ri.get("data").as_string() == jpeg_b64 &&
+          !ri.get("uri").valid());
+  }
+  {
+    realtime::WorldSetup img_only;
+    img_only.reference_image = realtime::WorldReferenceImage{jpeg_b64, "image/jpeg", {}};
+    const auto doc = document(frames_of(codec->encode(img_only))[0]);
+    const auto r = doc->root();
+    CHECK(!r.get("world_prompt").valid() && r.get("reference_image").get("data").as_string() == jpeg_b64);
+  }
+  for (const std::string_view uri : {"https://example.test/start.jpg", "gs://bucket/start.png", "files/abc123"}) {
+    realtime::WorldSetup ws_uri;
+    ws_uri.reference_image = realtime::WorldReferenceImage{{}, {}, std::string(uri)};
+    const auto doc1 = document(frames_of(codec->encode(ws_uri))[0]);
+    const auto ri1 = doc1->root().get("reference_image");
+    CHECK(ri1.get("uri").as_string() == uri && !ri1.get("mime_type").valid() && !ri1.get("data").valid());
+
+    ws_uri.reference_image->mime_type = "image/jpeg";
+    const auto doc2 = document(frames_of(codec->encode(ws_uri))[0]);
+    const auto ri2 = doc2->root().get("reference_image");
+    CHECK(ri2.get("uri").as_string() == uri && ri2.get("mime_type").as_string() == "image/jpeg");
+  }
+
+  // 3. Invalid WorldSetup refusals.
+  const auto expect_ws_err = [&](const realtime::WorldSetup& ws, ErrorKind kind, std::string_view reason) {
+    const auto res = codec->encode(ws);
+    CHECK(std::holds_alternative<Error>(res) &&
+          std::get<Error>(res).kind == kind &&
+          std::get<Error>(res).reason == reason);
+  };
+  expect_ws_err(realtime::WorldSetup{}, ErrorKind::InvalidRequest, "request.realtime.world_setup_invalid");
+  expect_ws_err(realtime::WorldSetup{std::string(""), std::nullopt}, ErrorKind::InvalidRequest, "request.realtime.world_setup_invalid");
+  expect_ws_err(realtime::WorldSetup{std::string(" \t\r\n"), std::nullopt}, ErrorKind::InvalidRequest, "request.realtime.world_setup_invalid");
+  expect_ws_err(realtime::WorldSetup{std::string("bad\xffutf8"), std::nullopt}, ErrorKind::InvalidRequest, "request.realtime.world_setup_invalid");
+  expect_ws_err(realtime::WorldSetup{std::nullopt, realtime::WorldReferenceImage{}}, ErrorKind::InvalidRequest, "request.realtime.world_setup_invalid");
+  expect_ws_err(realtime::WorldSetup{std::nullopt, realtime::WorldReferenceImage{jpeg_b64, "image/jpeg", "https://example.test/a.jpg"}},
+                ErrorKind::InvalidRequest, "request.realtime.world_setup_invalid");
+  expect_ws_err(realtime::WorldSetup{std::nullopt, realtime::WorldReferenceImage{"not-base64!", "image/jpeg", {}}},
+                ErrorKind::InvalidRequest, "request.realtime.world_setup_invalid");
+  expect_ws_err(realtime::WorldSetup{std::nullopt, realtime::WorldReferenceImage{jpeg_b64, "", {}}},
+                ErrorKind::InvalidRequest, "request.realtime.world_setup_invalid");
+  expect_ws_err(realtime::WorldSetup{std::nullopt, realtime::WorldReferenceImage{jpeg_b64, "video/mp4", {}}},
+                ErrorKind::InvalidRequest, "request.realtime.world_setup_invalid");
+  expect_ws_err(realtime::WorldSetup{std::nullopt, realtime::WorldReferenceImage{png_b64, "image/jpeg", {}}},
+                ErrorKind::InvalidRequest, "request.realtime.world_setup_invalid");
+  for (const std::string_view bad_uri : {"http://example.test/a.jpg", "file:///tmp/a.jpg", "https://", "gs://", "files/",
+                                         "https:///foo", "gs:///foo", "files/.", "files/..", "files/../models",
+                                         "files/a/b", "files/a?b#c", "https://example.test/a b.jpg"}) {
+    expect_ws_err(realtime::WorldSetup{std::nullopt, realtime::WorldReferenceImage{{}, "image/jpeg", std::string(bad_uri)}},
+                  ErrorKind::InvalidRequest, "request.realtime.world_setup_invalid");
+  }
+  expect_ws_err(realtime::WorldSetup{std::nullopt, realtime::WorldReferenceImage{{}, "text/plain", "https://example.test/a.jpg"}},
+                ErrorKind::InvalidRequest, "request.realtime.world_setup_invalid");
+  {
+    const auto& resources = gd.policy()->resources();
+    expect_ws_err(realtime::WorldSetup{std::string(resources.request_bytes + 1, 'a'), std::nullopt},
+                  ErrorKind::ResourceLimit, "request.realtime.setup_bounds");
+    std::string big_jpeg = "\xff\xd8\xff";
+    big_jpeg.resize(resources.image_decoded_bytes + 1, '\0');
+    expect_ws_err(realtime::WorldSetup{std::nullopt, realtime::WorldReferenceImage{base64_encode(big_jpeg), "image/jpeg", {}}},
+                  ErrorKind::ResourceLimit, "request.realtime.setup_bounds");
+  }
+
+  // 4. All 3 UserActionKind x 10 UserActionKey values + invalid enum casts.
+  const std::pair<realtime::UserActionKind, std::string_view> kinds[]{
+      {realtime::UserActionKind::KeyDown, "key_down"},
+      {realtime::UserActionKind::KeyUp, "key_up"},
+      {realtime::UserActionKind::KeyClick, "key_click"},
+  };
+  const std::pair<realtime::UserActionKey, std::string_view> keys[]{
+      {realtime::UserActionKey::KeyW, "key_w"},
+      {realtime::UserActionKey::KeyA, "key_a"},
+      {realtime::UserActionKey::KeyS, "key_s"},
+      {realtime::UserActionKey::KeyD, "key_d"},
+      {realtime::UserActionKey::ArrowUp, "arrow_up"},
+      {realtime::UserActionKey::ArrowDown, "arrow_down"},
+      {realtime::UserActionKey::ArrowLeft, "arrow_left"},
+      {realtime::UserActionKey::ArrowRight, "arrow_right"},
+      {realtime::UserActionKey::KeyE, "key_e"},
+      {realtime::UserActionKey::Space, "space"},
+  };
+  for (const auto& [kind, kname] : kinds) {
+    for (const auto& [key, iname] : keys) {
+      const auto doc = document(frames_of(codec->encode(realtime::user_action(kind, key)))[0]);
+      const auto r = doc->root();
+      CHECK(r.get("event_type").as_string() == "user_action" &&
+            r.get("action").as_string() == kname &&
+            r.get("input").as_string() == iname);
+    }
+  }
+  {
+    const auto bad_k = codec->encode(realtime::UserAction{static_cast<realtime::UserActionKind>(99), realtime::UserActionKey::KeyW});
+    CHECK(std::holds_alternative<Error>(bad_k) && std::get<Error>(bad_k).reason == "request.realtime.user_action_invalid");
+    const auto bad_i = codec->encode(realtime::UserAction{realtime::UserActionKind::KeyDown, static_cast<realtime::UserActionKey>(99)});
+    CHECK(std::holds_alternative<Error>(bad_i) && std::get<Error>(bad_i).reason == "request.realtime.user_action_invalid");
+  }
+
+  // 5. encode_batch coalesces WorldSetup, UserAction, and Text into one {"events":[...]} frame.
+  {
+    const auto batched = frames_of(codec->encode_batch({
+        realtime::world_setup("Start"),
+        realtime::user_action(realtime::UserActionKind::KeyDown, realtime::UserActionKey::KeyW),
+        realtime::Text{"Snow falls"},
+    }));
+    CHECK(batched.size() == 1);
+    const auto doc = document(batched[0]);
+    const auto evs = doc->root().get("events");
+    CHECK(evs.is_array() && evs.size() == 3 &&
+          evs.at(0).get("event_type").as_string() == "world_setup" &&
+          evs.at(1).get("event_type").as_string() == "user_action" &&
+          evs.at(2).get("event_type").as_string() == "input");
+  }
+
+  // 6. All other codecs refuse WorldSetup and UserAction as Unsupported.
+  const auto legacy_g = realtime::make_codec(descriptor::presets::google_generate());
+  const auto legacy_o = realtime::make_codec(descriptor::presets::openai_chat());
+  const auto oai_live = realtime::make_codec(descriptor::presets::openai_chat(), realtime::Endpoint::OpenAILive);
+  const auto oai_tr = realtime::make_codec(descriptor::presets::openai_chat(), realtime::Endpoint::OpenAITranslations);
+  for (realtime::Codec* other : {legacy_g.get(), legacy_o.get(), oai_live.get(), oai_tr.get()}) {
+    for (const realtime::Command& cmd : {realtime::world_setup("x"),
+                                         realtime::user_action(realtime::UserActionKind::KeyDown, realtime::UserActionKey::KeyW)}) {
+      const auto res = other->encode(cmd);
+      CHECK(std::holds_alternative<Error>(res) &&
+            std::get<Error>(res).kind == ErrorKind::Unsupported &&
+            std::get<Error>(res).reason == "request.realtime.command_unsupported");
+    }
+  }
+
+  // 7. Server decode: step.delta video/audio, metadata.total_usage, step.stop usage, batch lifecycle, error paths.
+  {
+    const std::string pcm48_bytes = std::string(16, '\x07');
+    const std::string pcm48_b64 = base64_encode(pcm48_bytes);
+    const std::string batch_wire =
+        std::string(R"({"events":[)") +
+        R"({"event_type":"interaction.created","interaction_id":"int_genie_1"},)" +
+        R"({"event_type":"step.start","index":0,"step":{"type":"model_output"}},)" +
+        R"({"event_type":"step.delta","event_id":"ev_v1","index":0,"delta":{"type":"video","mime_type":"image/jpeg","resolution":"medium","data":")" + jpeg_b64 + R"("}},)" +
+        R"({"event_type":"step.delta","event_id":"ev_v2","index":0,"delta":{"type":"video","uri":"https://example.test/frame.jpg"}},)" +
+        R"({"event_type":"step.delta","index":0,"delta":{"type":"video"}},)" +
+        R"({"event_type":"step.delta","event_id":"ev_a1","index":0,"delta":{"type":"audio","mime_type":"audio/l16","sample_rate":48000,"channels":2,"data":")" + pcm48_b64 + R"("}},)" +
+        R"({"event_type":"step.delta","event_id":"ev_v3","index":0,"delta":{"type":"video","data":")" + jpeg_b64 + R"("},"metadata":{"total_usage":{"total_input_tokens":40,"total_output_tokens":960,"output_tokens_by_modality":[{"modality":"video","tokens":960}]}}},)" +
+        R"({"event_type":"step.stop","event_id":"ev_s0","index":0,"step_usage":{"total_output_tokens":240}},)" +
+        R"({"event_type":"step.stop","event_id":"ev_s1","index":1,"usage":{"total_input_tokens":50,"total_output_tokens":1920,"output_tokens_by_modality":[{"modality":"video","tokens":1920}]}}]})";
+    const auto evs = std::get<std::vector<realtime::Event>>(codec->decode(false, batch_wire));
+    const auto vids = all<realtime::VideoDelta>(evs);
+    CHECK(vids.size() == 3);
+    CHECK(vids[0]->data == std::string("\xff\xd8\xff\xd9", 4) && vids[0]->mime == "image/jpeg" &&
+          vids[0]->resolution == "medium" && vids[0]->step_index == 0u && vids[0]->event_id == "ev_v1");
+    CHECK(vids[1]->data.empty() && vids[1]->uri == "https://example.test/frame.jpg" &&
+          vids[1]->mime.empty() && vids[1]->event_id == "ev_v2");
+    CHECK(vids[2]->data.size() == 4 && vids[2]->mime.empty() && vids[2]->event_id == "ev_v3");
+    const auto auds = all<realtime::AudioDelta>(evs);
+    CHECK(auds.size() == 1 && auds[0]->pcm == pcm48_bytes && auds[0]->mime == "audio/l16" &&
+          auds[0]->sample_rate == 48000u && auds[0]->channels == 2u);
+    const auto stats = all<realtime::StatusUpdate>(evs);
+    // Only metadata.total_usage and step.stop.usage emit StatusUpdate (step_usage alone does not).
+    CHECK(stats.size() == 2);
+    CHECK(!stats[0]->terminal && stats[0]->interaction_id == "int_genie_1" && stats[0]->event_id == "ev_v3" &&
+          stats[0]->usage && stats[0]->usage->output_total->value == 960u &&
+          stats[0]->usage->extra.at("output_tokens_by_modality.video").value == 960u);
+    CHECK(!stats[1]->terminal && stats[1]->interaction_id == "int_genie_1" && stats[1]->event_id == "ev_s1" &&
+          stats[1]->usage && stats[1]->usage->output_total->value == 1920u &&
+          stats[1]->usage->extra.at("output_tokens_by_modality.video").value == 1920u);
+
+    // Corrupt / non-string base64 video & audio deltas reject cleanly.
+    CHECK(std::get<Error>(codec->decode(false, R"({"event_type":"step.delta","index":0,"delta":{"type":"video","data":"!!!"}})")).reason ==
+          "realtime.video.not_base64");
+    CHECK(std::get<Error>(codec->decode(false, R"({"event_type":"step.delta","index":0,"delta":{"type":"video","data":123}})")).reason ==
+          "realtime.video.not_base64");
+    CHECK(std::get<Error>(codec->decode(false, R"({"event_type":"step.delta","index":0,"delta":{"type":"audio","data":"!!!"}})")).reason ==
+          "realtime.audio.not_base64");
+    CHECK(std::get<Error>(codec->decode(false, R"({"event_type":"step.delta","index":0,"delta":{"type":"audio","data":123}})")).reason ==
+          "realtime.audio.not_base64");
+  }
+}
+
 int main(int argc, char** argv) {
   try {
     if (argc != 2) throw std::runtime_error("usage: sp_realtime_tests <fixture directory>");
     fixtures = argv[1];
     google_live(); openai_realtime(); response_statuses(); usage_details(); tool_turn_usage(); turn_usage_is_priced(); audio_formats(); policy_facts(); transcription();
     response_bounds(); live_cached_audio_turns(); live_duplex_interactions(); openai_live_codec(); openai_translations();
-    google_live_translate_and_transcribe_extras();
+    google_live_translate_and_transcribe_extras(); genie_world_streaming();
     std::cout << "realtime properties passed\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "realtime test failed: " << error.what() << '\n'; return 1; }

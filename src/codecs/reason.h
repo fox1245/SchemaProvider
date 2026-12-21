@@ -1596,10 +1596,11 @@ namespace realtime {
 inline constexpr Reason turn_unassembled{"realtime.turn.unassembled", "a turn did not assemble"};
 inline constexpr Reason message_invalid{"realtime.message.invalid", "a realtime message is a JSON object"};
 inline constexpr Reason audio_not_base64{"realtime.audio.not_base64", "realtime audio is base64"};
+inline constexpr Reason video_not_base64{"realtime.video.not_base64", "realtime video is base64"};
 inline constexpr Reason session_provider_error{"realtime.session.provider_error", "the provider reported an error in the session"};
 // Every constant of the source, for the enumeration test.
 inline constexpr Reason all[]{
-    turn_unassembled, message_invalid, audio_not_base64, session_provider_error,
+    turn_unassembled, message_invalid, audio_not_base64, video_not_base64, session_provider_error,
 };
 }  // namespace realtime
 namespace realtime_request {
@@ -1645,6 +1646,8 @@ inline constexpr Reason target_language_invalid{"request.realtime.target_languag
 inline constexpr Reason noise_reduction_invalid{"request.realtime.noise_reduction_invalid", "noise reduction must be near_field, far_field or off"};
 inline constexpr Reason output_speed_invalid{"request.realtime.output_speed_invalid", "translation output speed must be finite and between 0.25 and 1.5"};
 inline constexpr Reason transcription_config_invalid{"request.realtime.transcription_config_invalid", "invalid live transcription language codes or custom vocabulary"};
+inline constexpr Reason world_setup_invalid{"request.realtime.world_setup_invalid", "world_setup requires a valid prompt or reference_image"};
+inline constexpr Reason user_action_invalid{"request.realtime.user_action_invalid", "user_action requires a valid action and input key"};
 // Every constant of the source, for the enumeration test.
 inline constexpr Reason all[]{
     endpoint_not_admitted, path_missing, model_invalid, transcription_setup_invalid, audio_format_invalid,
@@ -1656,7 +1659,7 @@ inline constexpr Reason all[]{
     triggers_invalid, initial_input_invalid, client_config_invalid, event_id_invalid, decision_event_id_duplicate,
     fixture_audio_invalid, context_content_invalid, item_invalid, item_id_invalid, dtmf_invalid,
     role_command_unsupported, translation_setup_invalid, target_language_invalid, noise_reduction_invalid,
-    output_speed_invalid, transcription_config_invalid,
+    output_speed_invalid, transcription_config_invalid, world_setup_invalid, user_action_invalid,
 };
 }  // namespace realtime_request
 namespace realtime_translations {

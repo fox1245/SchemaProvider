@@ -329,6 +329,29 @@ function upgrade(socket, target, headers, rest, owned) {
               ]
             })));
           }
+        } else if (event.event_type === 'world_setup') {
+          if (event.world_prompt?.text === 'flood-video') {
+            const bigFrame = Buffer.alloc(65536, 9).toString('base64');
+            for (let i = 0; i < 8; ++i)
+              write(frame(1, JSON.stringify({ event_type: 'step.delta', index: 0, delta: { type: 'video', mime_type: 'image/jpeg', data: bigFrame } })));
+          } else {
+            const jpegFrame = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+            write(frame(1, JSON.stringify({
+              events: [
+                { event_type: 'step.start', index: 0, step: { type: 'model_output' } },
+                { event_type: 'step.delta', event_id: 'gv1', index: 0, delta: { type: 'video', mime_type: 'image/jpeg', resolution: 'medium', data: jpegFrame } },
+                { event_type: 'step.delta', event_id: 'ga1', index: 0, delta: { type: 'audio', mime_type: 'audio/l16', sample_rate: 48000, channels: 2, data: PCM } },
+                { event_type: 'step.stop', event_id: 'gs0', index: 0, usage: { total_input_tokens: 40, total_output_tokens: 960, output_tokens_by_modality: [{ modality: 'video', tokens: 960 }] } }
+              ]
+            })));
+          }
+        } else if (event.event_type === 'user_action' && event.action === 'key_down' && event.input === 'key_w') {
+          const jpegFrame = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+          write(frame(1, JSON.stringify({
+            event_type: 'step.delta', event_id: 'gv2', index: 1,
+            delta: { type: 'video', mime_type: 'image/jpeg', data: jpegFrame },
+            metadata: { total_usage: { total_input_tokens: 50, total_output_tokens: 1920, output_tokens_by_modality: [{ modality: 'video', tokens: 1920 }] } }
+          })));
         } else if (event.event_type === 'interaction.complete') {
           write(frame(1, JSON.stringify({ event_type: 'interaction.completed', status: 'completed', usage: { total_audio_seconds: 6 } })));
           sendClose(1000, 'done');

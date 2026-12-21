@@ -187,12 +187,41 @@ struct SendDtmf {
   std::string key;
   std::optional<std::string> event_id{};
 };
+// Live Interactions world-model commands (e.g. Genie 4 `world_setup` and `user_action`).
+struct WorldReferenceImage {
+  // Canonical base64-encoded image bytes (`data`) or image URI (`uri`), mutually exclusive.
+  std::string data{};
+  // Required (`image/*`) when `data` is set; optional (`image/*` when set) with `uri`.
+  std::string mime_type{};
+  std::string uri{};
+};
+struct WorldSetup {
+  std::optional<std::string> prompt{};
+  std::optional<WorldReferenceImage> reference_image{};
+};
+enum class UserActionKind { KeyDown, KeyUp, KeyClick };
+enum class UserActionKey {
+  KeyW, KeyA, KeyS, KeyD,
+  ArrowUp, ArrowDown, ArrowLeft, ArrowRight,
+  KeyE, Space
+};
+struct UserAction {
+  UserActionKind action = UserActionKind::KeyDown;
+  UserActionKey input = UserActionKey::KeyW;
+};
 using Command = std::variant<Audio, EndAudio, Text, ToolResult, Respond, Cancel,
                              VideoFrame, ActivityStart, ActivityEnd, Complete, Disconnect, UpdateConfig,
                              InputAudioMute, PlayAudioFixture, AppendContext, CreateDecision,
-                             CreateDecisionItem, DeleteDecisionItem, CreateResponseItem, SendDtmf>;
+                             CreateDecisionItem, DeleteDecisionItem, CreateResponseItem, SendDtmf,
+                             WorldSetup, UserAction>;
 inline Command video(std::string base64_data, std::string stream_id = "camera", std::string mime_type = "image/jpeg") {
   return VideoFrame{std::move(base64_data), std::move(mime_type), std::move(stream_id)};
+}
+inline Command world_setup(std::string prompt, std::optional<WorldReferenceImage> reference_image = std::nullopt) {
+  return WorldSetup{std::move(prompt), std::move(reference_image)};
+}
+inline Command user_action(UserActionKind action, UserActionKey input) {
+  return UserAction{action, input};
 }
 
 // A WebSocket message.
@@ -215,6 +244,17 @@ struct AudioDelta {
   bool input = false;
   std::optional<std::uint64_t> start_ms{};
   std::optional<std::uint64_t> end_ms{};
+  std::optional<std::uint32_t> sample_rate{};
+  std::optional<std::uint32_t> channels{};
+};
+// Server-streamed video frame (Live Interactions `step.delta` with `delta.type == "video"`, e.g. Genie 4 24 fps JPEG).
+struct VideoDelta {
+  std::string data;
+  std::string mime{};
+  std::string uri{};
+  std::string resolution{};
+  std::optional<std::uint64_t> step_index{};
+  std::string event_id{};
 };
 struct TextDelta { std::string text; };
 struct Transcript {
@@ -337,9 +377,10 @@ struct Unmodelled { std::shared_ptr<const json::Document> raw; };
 using Event = std::variant<Ready, AudioDelta, TextDelta, Transcript, ToolCallEvent, ToolCallsCancelled, SpeechStarted, SpeechStopped,
                            TurnAborted, TurnCommitted, ResumptionUpdate, DrainNotice, ProviderError, Unmodelled,
                            MediaState, StatusUpdate,
-                           DelegationCreated, DelegatedResponseEvent, DelegatedDecisionEvent, LiveNotice, TransportEvent>;
+                           DelegationCreated, DelegatedResponseEvent, DelegatedDecisionEvent, LiveNotice, TransportEvent,
+                           VideoDelta>;
 // Control that goes ahead of queued audio: a tool result, a cancel, manual activity markers, session lifecycle/update,
-// and OpenAI GPT-Live commands.
+// OpenAI GPT-Live commands, and Live Interactions world-model setup/action commands.
 inline bool control(const Command& command) {
   return std::holds_alternative<ToolResult>(command) || std::holds_alternative<Cancel>(command) ||
          std::holds_alternative<ActivityStart>(command) || std::holds_alternative<ActivityEnd>(command) ||
@@ -348,7 +389,8 @@ inline bool control(const Command& command) {
          std::holds_alternative<InputAudioMute>(command) || std::holds_alternative<PlayAudioFixture>(command) ||
          std::holds_alternative<AppendContext>(command) || std::holds_alternative<CreateDecision>(command) ||
          std::holds_alternative<CreateDecisionItem>(command) || std::holds_alternative<DeleteDecisionItem>(command) ||
-         std::holds_alternative<CreateResponseItem>(command) || std::holds_alternative<SendDtmf>(command);
+         std::holds_alternative<CreateResponseItem>(command) || std::holds_alternative<SendDtmf>(command) ||
+         std::holds_alternative<WorldSetup>(command) || std::holds_alternative<UserAction>(command);
 }
 // A turn marker: a command the audio queued before it must reach the provider first (the end of the audio, a text
 // turn, a request to answer).

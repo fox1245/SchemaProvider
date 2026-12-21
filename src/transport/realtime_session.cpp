@@ -80,6 +80,10 @@ Held held_by(const Event& event) {
   if (const auto* ready = std::get_if<Ready>(&event))
     held.other += ready->session_id.size() + (ready->session ? ready->session->retained_bytes() : 0);
   else if (const auto* audio = std::get_if<AudioDelta>(&event)) held.media = audio->pcm.size();
+  else if (const auto* video = std::get_if<VideoDelta>(&event)) {
+    held.media = video->data.size();
+    held.other += video->mime.size() + video->uri.size() + video->resolution.size() + video->event_id.size();
+  }
   else if (const auto* text = std::get_if<TextDelta>(&event)) held.other += text->text.size();
   else if (const auto* transcript = std::get_if<Transcript>(&event))
     held.other += transcript->text.size() + transcript->transcript_id.size() + transcript->stream_id.size() + transcript->event_id.size();
@@ -249,6 +253,8 @@ bool Session::send(Command command) {
     auto& s = *state_;
     if (s.done || s.closing) return false;
     if (control(command)) {
+      if (s.lifecycle_ended && (std::holds_alternative<WorldSetup>(command) || std::holds_alternative<UserAction>(command)))
+        return false;
       // Lane 1: control goes ahead of queued audio and video.
       auto frames = s.codec->encode(command);
       if (auto* failure = std::get_if<Error>(&frames)) { s.last_error = *failure; return false; }
