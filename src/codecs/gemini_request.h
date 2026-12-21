@@ -31,7 +31,10 @@ struct SpeechConfig {
   std::vector<SpeakerVoiceConfig> speaker_voice_configs;
   std::optional<std::string> language_code;
 };
-struct ImageConfig { std::optional<std::string> aspect_ratio, image_size; };
+struct ImageConfig {
+  std::optional<std::string> aspect_ratio, image_size;
+  std::optional<std::string> background{}, task{}, person_generation{};
+};
 enum class TranscriptionMode { Verbatim, Smart };
 struct AudioTranscriptionConfig {
   std::vector<std::string> language_codes, custom_vocabulary;

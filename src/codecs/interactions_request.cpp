@@ -70,6 +70,7 @@ void write_format(json::BoundedWriter& body, const ResponseFormat& format, size_
       if (value.mime_type) body.raw(",\"mime_type\":").quoted(*value.mime_type);
       if (value.aspect_ratio) body.raw(",\"aspect_ratio\":").quoted(*value.aspect_ratio);
       if (value.image_size) body.raw(",\"image_size\":").quoted(*value.image_size);
+      if (value.background) body.raw(",\"background\":").quoted(*value.background);
       write_delivery(body, value.delivery);
     } else if constexpr (std::is_same_v<T, VideoResponseFormat>) {
       body.raw("{\"type\":\"video\"");
@@ -190,7 +191,13 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
     return !value.empty() && value.size() <= 64 &&
            std::all_of(value.begin(), value.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
   };
+  const auto image_option_token = [](std::string_view value) {
+    return !value.empty() && value.size() <= 64 && std::all_of(value.begin(), value.end(), [](char c) {
+      return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+    });
+  };
   if (request.video_task && !token(*request.video_task)) return bad(reason::interactions_request::video_task_must_be_a_lower_case_token);
+  if (request.image_task && !image_option_token(*request.image_task)) return bad(reason::interactions_request::image_task_invalid);
   for (const auto& tool : request.builtin_tools)
     if (const auto* search = std::get_if<GoogleSearchTool>(&tool)) {
       if (search->search_types.size() > 8) return bad(reason::interactions_request::google_search_search_types_must_be_bounded);
@@ -220,6 +227,7 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
         if (value.mime_type && (!mime_syntax(*value.mime_type) || mime_kind(*value.mime_type) != MediaKind::Image)) error = &reason::interactions_request::image_output_mime_type_must_be_an_image;
         if (value.aspect_ratio && !request_controls::aspect_ratio_syntax(*value.aspect_ratio)) error = &reason::interactions_request::image_aspect_ratio_must_be_w_h;
         if (value.image_size && !request_controls::size_token(*value.image_size)) error = &reason::interactions_request::image_size_must_be_a_short_token;
+        if (value.background && !image_option_token(*value.background)) error = &reason::interactions_request::image_background_invalid;
       } else if constexpr (std::is_same_v<T, VideoResponseFormat>) {
         if (value.aspect_ratio && !request_controls::aspect_ratio_syntax(*value.aspect_ratio)) error = &reason::interactions_request::video_aspect_ratio_must_be_w_h;
         if (value.resolution && !request_controls::size_token(*value.resolution)) error = &reason::interactions_request::video_resolution_must_be_a_short_token;
@@ -414,6 +422,11 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
     if (request.video_task) {
       if (generation_comma) body.raw(",");
       body.raw("\"video_config\":{\"task\":").quoted(*request.video_task).raw("}");
+      generation_comma = true;
+    }
+    if (request.image_task) {
+      if (generation_comma) body.raw(",");
+      body.raw("\"image_config\":{\"task\":").quoted(*request.image_task).raw("}");
       generation_comma = true;
     }
     if (request.required_tool) {

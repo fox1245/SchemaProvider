@@ -152,6 +152,10 @@ inline constexpr std::uint64_t OpenAITranslationsAndVideos = 1ULL << 36;
 inline constexpr std::uint64_t OpenAIConversationsAndVoices = 1ULL << 37;
 // OpenAI Responses WebSocket (wss://api.openai.com/v1/responses: multiplexing, steering, content_part_buffer).
 inline constexpr std::uint64_t OpenAIResponsesWebSocket = 1ULL << 38;
+// Google Live Translate (echo_target_language), Google Transcribe Live (transcription_language_codes,
+// transcription_vocabulary), and Nano Banana 3 image controls (gemini::ImageConfig background/task/person_generation,
+// interactions::ImageResponseFormat::background, interactions::Request::image_task).
+inline constexpr std::uint64_t GoogleAudioAndImageParity = 1ULL << 39;
 inline constexpr std::uint64_t RequiredProvider = TypedRuntime | PreparedAdmission |
     NullableUsage | All5Native | TrustedArchive | OrderedWireEvents | NativeSocketRuntime |
     RetainedJsonSize | CompleteAttemptEvidence | OpenRouterRoutingMaxPrice | ErrorReason | PolicyAdmittedExtensions |
@@ -159,7 +163,7 @@ inline constexpr std::uint64_t RequiredProvider = TypedRuntime | PreparedAdmissi
     RealtimeRuntimeDefaults | ChatVoiceId | PricedExtensions | EndpointTierAndPin | RealtimeResponseBound | CachedAudioPrice | DecisionAssets | ProviderFileShape |
     GatewayEndpointRows | ResponseTrailers | ResponsesPersistentAndLifecycle | LiveInteractionsDuplex | OpenAILiveSessions |
     ResponsesToolsParity | OpenAISkillsAndContainers | OpenAITranslationsAndVideos | OpenAIConversationsAndVoices |
-    OpenAIResponsesWebSocket;
+    OpenAIResponsesWebSocket | GoogleAudioAndImageParity;
 }
 InterfaceContract core_interface_contract() noexcept;
 std::uint32_t codec_interface_revision() noexcept;

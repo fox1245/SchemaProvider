@@ -17,6 +17,7 @@ struct AudioResponseFormat {
 struct ImageResponseFormat {
   std::optional<std::string> mime_type, aspect_ratio, image_size;
   std::optional<Delivery> delivery;
+  std::optional<std::string> background{};
 };
 struct VideoResponseFormat {
   std::optional<std::string> aspect_ratio, resolution, duration, gcs_uri;
@@ -83,6 +84,8 @@ struct Request {
   std::optional<bool> store;
   // generation_config.video_config.task: text_to_video, image_to_video, reference_to_video, edit or extend.
   std::optional<std::string> video_task;
+  // generation_config.image_config.task: e.g. upscale, svg_layering.
+  std::optional<std::string> image_task{};
   // The service runs the interaction in the background and answers at once with a Pending result; it needs `store`.
   std::optional<bool> background;
   // An agent (deep-research-..., for example) runs the interaction instead of `model`; leave `model` empty.

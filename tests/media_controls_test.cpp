@@ -86,6 +86,42 @@ void gemini_boundaries_and_binding() {
   encoded = gemini::encode(descriptor, value, false); CHECK(std::holds_alternative<gemini::EncodedRequest>(encoded));
   next = value; next.messages.push_back(gemini_reply(descriptor, std::get<gemini::EncodedRequest>(encoded))); next.messages.push_back(Message{"", Role::User, {Text{"again"}}});
   changed = next; changed.image_config->image_size = "4K"; replay_rejected(gemini::encode(descriptor, changed, false));
+  // Nano Banana 3 imageConfig options (background, task, personGeneration) + digest sensitivity.
+  value = request<gemini::Request>(); value.response_modalities = {gemini::ResponseModality::Image};
+  value.image_config = gemini::ImageConfig{std::string("16:9"), std::string("2K"), std::string("TRANSPARENT"), std::string("UPSCALE"), std::string("allow_adult")};
+  encoded = gemini::encode(descriptor, value, false); CHECK(std::holds_alternative<gemini::EncodedRequest>(encoded));
+  {
+    const auto img_doc = parse(std::get<gemini::EncodedRequest>(encoded).body);
+    const auto img_wire = img_doc.root().get("generationConfig").get("imageConfig");
+    CHECK(img_wire.get("aspectRatio").as_string() == "16:9" && img_wire.get("imageSize").as_string() == "2K" &&
+          img_wire.get("background").as_string() == "TRANSPARENT" && img_wire.get("task").as_string() == "UPSCALE" &&
+          img_wire.get("personGeneration").as_string() == "allow_adult");
+    auto n2 = value; n2.messages.push_back(gemini_reply(descriptor, std::get<gemini::EncodedRequest>(encoded))); n2.messages.push_back(Message{"", Role::User, {Text{"again"}}});
+    auto c2 = n2; c2.image_config->background = "OPAQUE"; replay_rejected(gemini::encode(descriptor, c2, false));
+    c2 = n2; c2.image_config->task = "SVG_LAYERING"; replay_rejected(gemini::encode(descriptor, c2, false));
+    c2 = n2; c2.image_config->person_generation = "disallow"; replay_rejected(gemini::encode(descriptor, c2, false));
+    auto bad_img = value; bad_img.image_config->background = "bad value";
+    auto err = gemini::encode(descriptor, bad_img, false);
+    CHECK(std::holds_alternative<Error>(err) && std::get<Error>(err).reason == "request.generate.image_config_option_invalid");
+    bad_img = value; bad_img.image_config->task = "bad/task";
+    err = gemini::encode(descriptor, bad_img, false);
+    CHECK(std::holds_alternative<Error>(err) && std::get<Error>(err).reason == "request.generate.image_config_option_invalid");
+    bad_img = value; bad_img.image_config->person_generation = "bad person";
+    err = gemini::encode(descriptor, bad_img, false);
+    CHECK(std::holds_alternative<Error>(err) && std::get<Error>(err).reason == "request.generate.image_config_option_invalid");
+    // Single-field background without aspect_ratio/image_size produces valid JSON, and unset->set changes digest.
+    auto only_bg = request<gemini::Request>(); only_bg.response_modalities = {gemini::ResponseModality::Image};
+    only_bg.image_config = gemini::ImageConfig{}; only_bg.image_config->background = "TRANSPARENT";
+    auto bg_enc = gemini::encode(descriptor, only_bg, false); CHECK(std::holds_alternative<gemini::EncodedRequest>(bg_enc));
+    CHECK(parse(std::get<gemini::EncodedRequest>(bg_enc).body).root().get("generationConfig").get("imageConfig").get("background").as_string() == "TRANSPARENT");
+    auto base_g = request<gemini::Request>(); base_g.response_modalities = {gemini::ResponseModality::Image};
+    auto base_g_enc = gemini::encode(descriptor, base_g, false); CHECK(std::holds_alternative<gemini::EncodedRequest>(base_g_enc));
+    auto g_next = only_bg; g_next.image_config.reset();
+    g_next.messages.push_back(gemini_reply(descriptor, std::get<gemini::EncodedRequest>(base_g_enc)));
+    g_next.messages.push_back(Message{"", Role::User, {Text{"again"}}});
+    g_next.image_config = gemini::ImageConfig{}; g_next.image_config->background = "TRANSPARENT";
+    replay_rejected(gemini::encode(descriptor, g_next, false));
+  }
   value = request<gemini::Request>(); value.audio_transcription_config = gemini::AudioTranscriptionConfig{{"en-US"}, {}, true, true, gemini::TranscriptionMode::Verbatim};
   encoded = gemini::encode(descriptor, value, false); CHECK(std::holds_alternative<gemini::EncodedRequest>(encoded));
   wire = parse(std::get<gemini::EncodedRequest>(encoded).body); CHECK(wire.root().get("generationConfig").get("audioTranscriptionConfig").get("wordTimestamp").as_bool());
@@ -439,6 +475,59 @@ void open_value_shapes() {
   CHECK(std::holds_alternative<interactions::EncodedRequest>(interactions::encode(interactions_descriptor, ask, false)));
   auto bad_ask = ask; std::get<interactions::VideoResponseFormat>(bad_ask.response_format[0]).resolution = "8 k"; invalid(interactions::encode(interactions_descriptor, bad_ask, false));
   bad_ask = ask; std::get<interactions::ImageResponseFormat>(bad_ask.response_format[1]).mime_type = "audio/wav"; invalid(interactions::encode(interactions_descriptor, bad_ask, false));
+  // Nano Banana 3 Interactions response_format.background and generation_config.image_config.task.
+  {
+    auto nb3 = request<interactions::Request>();
+    interactions::ImageResponseFormat fmt;
+    fmt.mime_type = "image/png";
+    fmt.image_size = "2K";
+    fmt.background = "transparent";
+    nb3.response_format = {fmt};
+    nb3.image_task = "svg_layering";
+    auto nb3_enc = interactions::encode(interactions_descriptor, nb3, false);
+    CHECK(std::holds_alternative<interactions::EncodedRequest>(nb3_enc));
+    const auto nb3_wire = parse(std::get<interactions::EncodedRequest>(nb3_enc).body);
+    CHECK(nb3_wire.root().get("response_format").get("background").as_string() == "transparent");
+    CHECK(nb3_wire.root().get("generation_config").get("image_config").get("task").as_string() == "svg_layering");
+    auto only_task = request<interactions::Request>();
+    only_task.image_task = "upscale";
+    const auto ot_enc = interactions::encode(interactions_descriptor, only_task, false);
+    CHECK(std::holds_alternative<interactions::EncodedRequest>(ot_enc));
+    CHECK(parse(std::get<interactions::EncodedRequest>(ot_enc).body).root().get("generation_config").get("image_config").get("task").as_string() == "upscale");
+    auto bad_bg = nb3;
+    std::get<interactions::ImageResponseFormat>(bad_bg.response_format[0]).background = "not valid";
+    auto bg_err = interactions::encode(interactions_descriptor, bad_bg, false);
+    CHECK(std::holds_alternative<Error>(bg_err) && std::get<Error>(bg_err).reason == "request.interactions.image_background_invalid");
+    auto bad_task = nb3;
+    bad_task.image_task = "bad/task";
+    auto task_err = interactions::encode(interactions_descriptor, bad_task, false);
+    CHECK(std::holds_alternative<Error>(task_err) && std::get<Error>(task_err).reason == "request.interactions.image_task_invalid");
+    // Native digest sensitivity for background and image_task.
+    auto nb3_next = nb3;
+    nb3_next.messages.push_back(interaction_reply(interactions_descriptor, std::get<interactions::EncodedRequest>(nb3_enc)));
+    nb3_next.messages.push_back(Message{"", Role::User, {Text{"again"}}});
+    auto nb3_changed = nb3_next;
+    std::get<interactions::ImageResponseFormat>(nb3_changed.response_format[0]).background = "opaque";
+    replay_rejected(interactions::encode(interactions_descriptor, nb3_changed, false));
+    nb3_changed = nb3_next;
+    nb3_changed.image_task = "upscale";
+    replay_rejected(interactions::encode(interactions_descriptor, nb3_changed, false));
+    // Multi-element response_format with background on non-first element.
+    auto multi = request<interactions::Request>();
+    multi.response_format = {interactions::TextResponseFormat{}, fmt};
+    auto multi_enc = interactions::encode(interactions_descriptor, multi, false);
+    CHECK(std::holds_alternative<interactions::EncodedRequest>(multi_enc));
+    CHECK(parse(std::get<interactions::EncodedRequest>(multi_enc).body).root().get("response_format").at(1).get("background").as_string() == "transparent");
+    // Unset->set image_task digest transition.
+    auto plain_i = request<interactions::Request>();
+    auto plain_enc = interactions::encode(interactions_descriptor, plain_i, false);
+    CHECK(std::holds_alternative<interactions::EncodedRequest>(plain_enc));
+    auto i_next = plain_i;
+    i_next.messages.push_back(interaction_reply(interactions_descriptor, std::get<interactions::EncodedRequest>(plain_enc)));
+    i_next.messages.push_back(Message{"", Role::User, {Text{"again"}}});
+    i_next.image_task = "upscale";
+    replay_rejected(interactions::encode(interactions_descriptor, i_next, false));
+  }
   // Chat names a new audio encoding and passes a schema keyword the SDK does not know.
   auto chat_descriptor = descriptor_for("openai.chat"); chat::Request speak; speak.model = "fixture-model";
   speak.messages.push_back({Role::User, "Speak"}); speak.modalities = {chat::OutputModality::Audio}; speak.audio = chat::AudioOutput{"alloy", "ogg"};

@@ -92,3 +92,12 @@ OpenAI GPT-Live (`gpt-live-1`, `gpt-live-1.1`, `gpt-live-1.2`) is a turnless ful
 - Transport-free codec `sp::responses_ws::Codec` (`<codecs/responses_ws.h>`) encodes `response.create` (optional `stream_id` multiplexing, `generate: false` warm-up, `conversation`, `extra_input_items`; strips `stream`, forbids `background`/non-`Create` lifecycles and `conversation`+`previous_response_id` conflict), `response.steer` (strictly `type`, `previous_response_id`, `input`; never `stream_id`), and `content_part_buffer.{create,append,delete}` (256 KiB decoded / 512 KiB JSON chunk bounds).
 - Incoming `response.*` frames are routed per `stream_id` lane (bounded at 64 lanes / 64 pending turns per lane) through `responses::Codec`. Turns using `generate: false`, `conversation`, `extra_input_items`, or steering continuations strip `Message::native` so WS-only state never grants client-held native replay authority.
 - `sp::responses_ws::Session` (`<transport/responses_ws_session.h>`) mirrors `realtime::Session`: bounded pull queue (`inbound_event_bytes`), `renew` outside the lock after each completed `ResponseTerminal`, blocking refusal on host-pumped/I/O threads, provider close-code classification, and no automatic reconnect.
+
+---
+
+## Revision 5 — Google Live Translate & Transcribe Live 1 Extensions
+
+- Status: FIRM, 2026-12-22. Extends `GoogleCodec` (`BidiGenerateContent`) without altering default 16 kHz behavior or OpenAI/Live Interactions endpoints.
+- **Live Translate (`gemini-4-live-translate`).** `Setup::target_language` and `Setup::echo_target_language` serialize as `setup.generationConfig.translationConfig.{targetLanguageCode,echoTargetLanguage}` when `output = {Audio}` with no instructions/tools. `noise_reduction` and `output_speed` stay refused on Google.
+- **Transcribe Live 1 (`gemini-transcribe-live-1`).** Policy endpoint `"realtime"` (`shape: "google"`) appends `audio/pcm;rate=8000` after `audio/pcm;rate=16000` (keeping 16 kHz default). `Setup::transcription_language_codes` (<= 32 unique language tokens) and `Setup::transcription_vocabulary` (<= 1,000 unique valid UTF-8 terms without control chars) serialize under `setup.inputAudioTranscription.{languageCodes,customVocabulary}` when `input_transcription` is enabled or `output` is empty.
+- Non-Google endpoints and `live_interactions` refuse `echo_target_language` and `transcription_language_codes`/`transcription_vocabulary`. Capability bit 39 (`sp::capability::GoogleAudioAndImageParity`) marks these fields alongside Nano Banana 3 image controls.

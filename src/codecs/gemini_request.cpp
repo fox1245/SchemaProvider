@@ -218,8 +218,17 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
   }
   if (request.image_config) {
     const auto& image = *request.image_config;
+    const auto image_option_token = [](std::string_view v) {
+      return !v.empty() && v.size() <= 64 && std::all_of(v.begin(), v.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+      });
+    };
     if (image.aspect_ratio && !request_controls::aspect_ratio_syntax(*image.aspect_ratio)) return bad(reason::gemini_request::image_aspect_ratio_must_be_w_h);
     if (image.image_size && !request_controls::size_token(*image.image_size)) return bad(reason::gemini_request::image_size_must_be_a_short_token);
+    if ((image.background && !image_option_token(*image.background)) ||
+        (image.task && !image_option_token(*image.task)) ||
+        (image.person_generation && !image_option_token(*image.person_generation)))
+      return bad(reason::gemini_request::image_config_option_invalid);
   }
   if (request.audio_transcription_config) {
     const auto& transcription = *request.audio_transcription_config;
@@ -355,8 +364,18 @@ EncodeResult encode(const descriptor::ValidatedDescriptor& descriptor, const Req
       if (generation_comma) w.raw(",");
       const auto& image = *request.image_config;
       w.raw("\"imageConfig\":{");
-      if (image.aspect_ratio) w.raw("\"aspectRatio\":").quoted(*image.aspect_ratio);
-      if (image.image_size) { if (image.aspect_ratio) w.raw(","); w.raw("\"imageSize\":").quoted(*image.image_size); }
+      bool img_comma = false;
+      auto emit_img = [&](std::string_view key, const std::optional<std::string>& val) {
+        if (!val) return;
+        if (img_comma) w.raw(",");
+        w.quoted(key).raw(":").quoted(*val);
+        img_comma = true;
+      };
+      emit_img("aspectRatio", image.aspect_ratio);
+      emit_img("imageSize", image.image_size);
+      emit_img("background", image.background);
+      emit_img("task", image.task);
+      emit_img("personGeneration", image.person_generation);
       w.raw("}"); generation_comma = true;
     }
     if (request.audio_transcription_config) {

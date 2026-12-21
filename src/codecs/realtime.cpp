@@ -73,7 +73,60 @@ bool valid_voice_text(std::string_view value) noexcept {
   return std::all_of(value.begin(), value.end(), [](unsigned char c) { return c >= 0x20 && c != 0x7f; });
 }
 bool has_translation_setup_fields(const Setup& setup) noexcept {
-  return setup.target_language.has_value() || setup.noise_reduction.has_value() || setup.output_speed.has_value();
+  return setup.target_language.has_value() || setup.echo_target_language.has_value() ||
+         setup.noise_reduction.has_value() || setup.output_speed.has_value();
+}
+bool has_google_live_transcription_options(const Setup& setup) noexcept {
+  return !setup.transcription_language_codes.empty() || !setup.transcription_vocabulary.empty();
+}
+std::optional<Error> validate_google_bidi_extras(const descriptor::ValidatedDescriptor& descriptor,
+                                                 const Setup& setup) {
+  if (setup.noise_reduction || setup.output_speed)
+    return unsupported(reason::realtime_request::translation_setup_invalid);
+  if (setup.target_language || setup.echo_target_language) {
+    if (setup.target_language && !valid_target_language(*setup.target_language))
+      return bad(reason::realtime_request::target_language_invalid);
+    if (setup.output.size() != 1 || setup.output.front() != Modality::Audio ||
+        !setup.instructions.empty() || !setup.tools.empty())
+      return bad(reason::realtime_request::translation_setup_invalid);
+  }
+  if (has_google_live_transcription_options(setup)) {
+    if (!setup.input_transcription && !setup.output.empty())
+      return bad(reason::realtime_request::transcription_config_invalid);
+    const auto& resources = descriptor.policy()->resources();
+    if (setup.transcription_language_codes.size() > 32 ||
+        setup.transcription_language_codes.size() > resources.request_parts)
+      return bad(reason::realtime_request::transcription_config_invalid);
+    {
+      std::set<std::string_view> seen;
+      for (const auto& code : setup.transcription_language_codes)
+        if (!valid_target_language(code) || !seen.insert(code).second)
+          return bad(reason::realtime_request::transcription_config_invalid);
+    }
+    if (descriptor::over_limit(descriptor, "transcription_vocabulary", setup.transcription_vocabulary.size()) ||
+        setup.transcription_vocabulary.size() > resources.request_parts)
+      return bad(reason::realtime_request::transcription_config_invalid);
+    {
+      std::set<std::string_view> seen;
+      for (const auto& term : setup.transcription_vocabulary) {
+        if (term.empty() || term.size() > 256 || !media_input::valid_utf8(term))
+          return bad(reason::realtime_request::transcription_config_invalid);
+        bool has_non_space = false;
+        for (std::size_t i = 0; i < term.size(); ++i) {
+          const auto c = static_cast<unsigned char>(term[i]);
+          if (c < 0x20 || c == 0x7f) return bad(reason::realtime_request::transcription_config_invalid);
+          if (c == 0xc2 && i + 1 < term.size()) {
+            const auto next = static_cast<unsigned char>(term[i + 1]);
+            if (next >= 0x80 && next <= 0x9f) return bad(reason::realtime_request::transcription_config_invalid);
+          }
+          if (c != ' ') has_non_space = true;
+        }
+        if (!has_non_space || !seen.insert(term).second)
+          return bad(reason::realtime_request::transcription_config_invalid);
+      }
+    }
+  }
+  return std::nullopt;
 }
 bool has_translation_update_fields(const UpdateConfig& update) noexcept {
   return update.target_language.has_value() || update.voice.has_value() || update.noise_reduction.has_value() ||
@@ -364,33 +417,81 @@ class GoogleCodec final : public FormatCodec {
  public:
   GoogleCodec(const descriptor::ValidatedDescriptor& descriptor, const descriptor::EndpointFact& fact, SemanticLimits limits) : FormatCodec(descriptor, fact, limits) {}
   std::variant<std::vector<Frame>, Error> open(const Setup& setup) override {
-    if (has_translation_setup_fields(setup)) return unsupported(reason::realtime_request::translation_setup_invalid);
+    if (auto err = validate_google_bidi_extras(descriptor_, setup)) return *err;
     if (auto error = choose(setup)) return *error;
     if (!setup.turn_detection) return unsupported(reason::realtime_request::turn_detection_unsupported);
     // A transcription model answers in text only; it refuses AUDIO.
     transcribing_ = setup.output.empty();
-    std::string out = "{\"setup\":{\"model\":" + json::quote("models/" + setup.model) + ",\"generationConfig\":{\"responseModalities\":[";
-    for (std::size_t i = 0; i < setup.output.size(); ++i) out.append(i ? "," : "").append(setup.output[i] == Modality::Audio ? "\"AUDIO\"" : "\"TEXT\"");
-    if (transcribing_) out += "\"TEXT\"";
-    out += "]";
-    if (!setup.voice.empty()) out += ",\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":" + json::quote(setup.voice) + "}}}";
-    out += "}";
-    if (!setup.instructions.empty()) out += ",\"systemInstruction\":{\"parts\":[{\"text\":" + json::quote(setup.instructions) + "}],\"role\":\"user\"}";
-    if (setup.input_transcription || transcribing_) out += ",\"inputAudioTranscription\":{}";
-    if (setup.output_transcription) out += ",\"outputAudioTranscription\":{}";
-    if (setup.resume) out += setup.resume->empty() ? ",\"sessionResumption\":{}" : ",\"sessionResumption\":{\"handle\":" + json::quote(*setup.resume) + "}";
+    const auto& resources = descriptor_.policy()->resources();
+    std::string out;
+    json::BoundedWriter w({resources.request_bytes, resources.json_depth}, &out);
+    w.raw("{\"setup\":{\"model\":").quoted("models/" + setup.model).raw(",\"generationConfig\":{\"responseModalities\":[");
+    for (std::size_t i = 0; i < setup.output.size(); ++i)
+      w.raw(i ? "," : "").raw(setup.output[i] == Modality::Audio ? "\"AUDIO\"" : "\"TEXT\"");
+    if (transcribing_) w.raw("\"TEXT\"");
+    w.raw("]");
+    if (!setup.voice.empty())
+      w.raw(",\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":").quoted(setup.voice).raw("}}}");
+    if (setup.target_language || setup.echo_target_language) {
+      w.raw(",\"translationConfig\":{");
+      bool tc_comma = false;
+      if (setup.target_language) {
+        w.raw("\"targetLanguageCode\":").quoted(*setup.target_language);
+        tc_comma = true;
+      }
+      if (setup.echo_target_language) {
+        if (tc_comma) w.raw(",");
+        w.raw(*setup.echo_target_language ? "\"echoTargetLanguage\":true" : "\"echoTargetLanguage\":false");
+      }
+      w.raw("}");
+    }
+    w.raw("}");
+    if (!setup.instructions.empty())
+      w.raw(",\"systemInstruction\":{\"parts\":[{\"text\":").quoted(setup.instructions).raw("}],\"role\":\"user\"}");
+    if (setup.input_transcription || transcribing_) {
+      w.raw(",\"inputAudioTranscription\":{");
+      bool tx_comma = false;
+      if (!setup.transcription_language_codes.empty()) {
+        w.raw("\"languageCodes\":[");
+        for (std::size_t i = 0; i < setup.transcription_language_codes.size(); ++i) {
+          if (i) w.raw(",");
+          w.quoted(setup.transcription_language_codes[i]);
+        }
+        w.raw("]");
+        tx_comma = true;
+      }
+      if (!setup.transcription_vocabulary.empty()) {
+        if (tx_comma) w.raw(",");
+        w.raw("\"customVocabulary\":[");
+        for (std::size_t i = 0; i < setup.transcription_vocabulary.size(); ++i) {
+          if (i) w.raw(",");
+          w.quoted(setup.transcription_vocabulary[i]);
+        }
+        w.raw("]");
+      }
+      w.raw("}");
+    }
+    if (setup.output_transcription) w.raw(",\"outputAudioTranscription\":{}");
+    if (setup.resume) {
+      if (setup.resume->empty()) w.raw(",\"sessionResumption\":{}");
+      else w.raw(",\"sessionResumption\":{\"handle\":").quoted(*setup.resume).raw("}");
+    }
     if (!setup.tools.empty()) {
-      out += ",\"tools\":[{\"functionDeclarations\":[";
+      w.raw(",\"tools\":[{\"functionDeclarations\":[");
       for (std::size_t i = 0; i < setup.tools.size(); ++i) {
         const auto& tool = setup.tools[i];
-        out.append(i ? "," : "").append("{\"name\":").append(json::quote(tool.name)).append(",\"description\":").append(json::quote(tool.description));
-        if (tool.parameters) out.append(",\"parameters\":").append(tool.parameters->root().dump());
-        out += "}";
+        w.raw(i ? "," : "").raw("{\"name\":").quoted(tool.name).raw(",\"description\":").quoted(tool.description);
+        if (tool.parameters) w.raw(",\"parameters\":").value(tool.parameters->root(), 5);
+        w.raw("}");
       }
-      out += "]}]";
+      w.raw("]}]");
     }
-    if (setup.extensions) for (auto member : setup.extensions->root().members()) out += "," + json::quote(member.key) + ":" + member.value.dump();
-    return std::vector<Frame>{{false, out + "}}"}};
+    if (setup.extensions)
+      for (auto member : setup.extensions->root().members())
+        w.raw(",").quoted(member.key).raw(":").value(member.value, 2);
+    w.raw("}}");
+    if (!w.ok()) return refusal(ErrorKind::ResourceLimit, reason::realtime_request::setup_bounds);
+    return std::vector<Frame>{{false, std::move(out)}};
   }
   std::variant<std::vector<Frame>, Error> encode(const Command& command) override {
     if (const auto* audio = std::get_if<Audio>(&command))
@@ -534,6 +635,7 @@ class OpenAICodec final : public FormatCodec {
   OpenAICodec(const descriptor::ValidatedDescriptor& descriptor, const descriptor::EndpointFact& fact, SemanticLimits limits) : FormatCodec(descriptor, fact, limits) {}
   std::variant<std::vector<Frame>, Error> open(const Setup& setup) override {
     if (has_translation_setup_fields(setup)) return unsupported(reason::realtime_request::translation_setup_invalid);
+    if (has_google_live_transcription_options(setup)) return unsupported(reason::realtime_request::transcription_config_invalid);
     if (auto error = choose(setup)) return *error;
     transcribing_ = setup.output.empty();
     if (transcribing_) {
@@ -704,6 +806,7 @@ class GoogleLiveInteractionsCodec final : public FormatCodec {
       : FormatCodec(descriptor, fact, limits) {}
   std::variant<std::vector<Frame>, Error> open(const Setup& setup) override {
     if (has_translation_setup_fields(setup)) return unsupported(reason::realtime_request::translation_setup_invalid);
+    if (has_google_live_transcription_options(setup)) return unsupported(reason::realtime_request::transcription_config_invalid);
     if (auto error = choose(setup)) return *error;
     if (setup.output.empty()) return bad(reason::realtime_request::transcription_setup_invalid);
     if (setup.resume) return unsupported(reason::realtime_request::resume_unsupported);
@@ -1062,6 +1165,7 @@ std::optional<Error> validate_openai_live_setup(const descriptor::ValidatedDescr
                                                 const Setup& setup) {
   if (setup.output.empty()) return bad(reason::realtime_request::transcription_setup_invalid);
   if (has_translation_setup_fields(setup)) return unsupported(reason::realtime_request::translation_setup_invalid);
+  if (has_google_live_transcription_options(setup)) return unsupported(reason::realtime_request::transcription_config_invalid);
   if (setup.resume) return unsupported(reason::realtime_request::resume_unsupported);
   if (!setup.turn_detection) return unsupported(reason::realtime_request::turn_detection_unsupported);
   if (!setup.tools.empty() || !setup.transcription_model.empty())
@@ -1529,6 +1633,8 @@ std::optional<Error> validate_openai_translations_setup(const descriptor::Valida
       setup.safety_identifier || setup.delegation || setup.triggers || setup.initial_input ||
       setup.client_config || setup.start_event_id)
     return bad(reason::realtime_request::translation_setup_invalid);
+  if (setup.echo_target_language) return unsupported(reason::realtime_request::translation_setup_invalid);
+  if (has_google_live_transcription_options(setup)) return unsupported(reason::realtime_request::transcription_config_invalid);
   if (!format_of(fact.audio_input, setup.input_audio) || !format_of(fact.audio_output, setup.output_audio))
     return bad(reason::realtime_request::audio_format_invalid);
   if (setup.target_language && !valid_target_language(*setup.target_language))
@@ -1888,8 +1994,13 @@ std::variant<Connection, Error> connect(const descriptor::ValidatedDescriptor& d
     for (const auto& header : fact->headers) connection.headers.push_back(header);
     return connection;
   }
-  if (!openai_live && has_translation_setup_fields(setup))
-    return unsupported(reason::realtime_request::translation_setup_invalid);
+  const bool google_bidi = fact->shape == "google" && !live_interactions;
+  if (google_bidi) {
+    if (auto err = validate_google_bidi_extras(descriptor, setup)) return *err;
+  } else if (!openai_live) {
+    if (has_translation_setup_fields(setup)) return unsupported(reason::realtime_request::translation_setup_invalid);
+    if (has_google_live_transcription_options(setup)) return unsupported(reason::realtime_request::transcription_config_invalid);
+  }
   if (openai_live) {
     if (auto err = validate_openai_live_setup(descriptor, *fact, setup)) return *err;
     if (setup.live_role == LiveRole::Sideband || setup.live_role == LiveRole::Fork) {

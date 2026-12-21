@@ -648,6 +648,11 @@ bool configuration_digest(const descriptor::ValidatedDescriptor& descriptor, con
     hash.text("sp.gemini.audio_format.v1");
     optional_text(format.mime_type); optional_number(format.sample_rate); optional_number(format.bit_rate); optional_text(format.delivery);
   }
+  if (request.image_config && (request.image_config->background || request.image_config->task || request.image_config->person_generation)) {
+    const auto& image = *request.image_config;
+    hash.text("sp.gemini.image_config.v2");
+    optional_text(image.background); optional_text(image.task); optional_text(image.person_generation);
+  }
   if (!request.builtin_tools.empty() || !request.mcp_servers.empty()) {
     hash.text("sp.gemini.service_tools.v1");
     hash.number(request.builtin_tools.size());
@@ -744,6 +749,21 @@ bool configuration_digest(const descriptor::ValidatedDescriptor& descriptor, con
     }
     hash.number(request.store.has_value()); if (request.store) hash.number(*request.store);
     hash.number(request.video_task.has_value()); if (request.video_task) hash.text(*request.video_task);
+  }
+  const bool has_image_bg = std::any_of(request.response_format.begin(), request.response_format.end(), [](const auto& format) {
+    const auto* img = std::get_if<interactions::ImageResponseFormat>(&format);
+    return img && img->background.has_value();
+  });
+  if (has_image_bg || request.image_task) {
+    hash.text("sp.interactions.image_config.v2");
+    hash.number(request.response_format.size());
+    for (const auto& format : request.response_format) {
+      const auto* img = std::get_if<interactions::ImageResponseFormat>(&format);
+      hash.number(img && img->background.has_value());
+      if (img && img->background) hash.text(*img->background);
+    }
+    hash.number(request.image_task.has_value());
+    if (request.image_task) hash.text(*request.image_task);
   }
   if (request.input_mode) {
     hash.text("sp.interactions.input_mode.v1");
@@ -1051,7 +1071,8 @@ InterfaceContract core_interface_contract() noexcept {
       capability::GatewayEndpointRows | capability::ResponseTrailers | capability::ResponsesPersistentAndLifecycle |
       capability::LiveInteractionsDuplex | capability::OpenAILiveSessions | capability::ResponsesToolsParity |
       capability::OpenAISkillsAndContainers | capability::OpenAITranslationsAndVideos |
-      capability::OpenAIConversationsAndVoices | capability::OpenAIResponsesWebSocket;
+      capability::OpenAIConversationsAndVoices | capability::OpenAIResponsesWebSocket |
+      capability::GoogleAudioAndImageParity;
   if (json::retained_size_contract() == 1) capabilities |= capability::RetainedJsonSize;
   if (custody_ops::available()) capabilities |= capability::HostArchiveCustody;
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)

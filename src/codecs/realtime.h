@@ -29,7 +29,7 @@ struct Setup {
   std::string model;
   // What the model answers with. Empty: a transcription session. The model answers nothing, and the user's audio
   // comes back as transcripts, a turn per utterance. The model is a transcription model (Google
-  // `gemini-3.5-transcribe-live`, OpenAI `gpt-live-transcribe`); a session takes no voice, instructions, tools or
+  // `gemini-3.5-transcribe-live`, `gemini-transcribe-live-1`, OpenAI `gpt-live-transcribe`); a session takes no voice, instructions, tools or
   // output transcription. At OpenAI the host ends each utterance with `EndAudio`.
   std::vector<Modality> output{Modality::Audio};
   std::string instructions{};
@@ -93,6 +93,11 @@ struct Setup {
   std::optional<std::string> noise_reduction{};
   // Output speech speed in `[0.25, 1.5]`.
   std::optional<double> output_speed{};
+  // Google Gemini 4 Live Translate (`BidiGenerateContent` `generationConfig.translationConfig.echoTargetLanguage`).
+  std::optional<bool> echo_target_language{};
+  // Google Gemini Transcribe Live (`BidiGenerateContent` `inputAudioTranscription.{languageCodes,customVocabulary}`).
+  std::vector<std::string> transcription_language_codes{};
+  std::vector<std::string> transcription_vocabulary{};
 };
 
 // Client commands.

@@ -443,7 +443,7 @@ void audio_formats() {
     CHECK(std::get<Error>(realtime::connect(d, foreign, "key")).reason == "request.realtime.audio_format_invalid");
   }
   {
-    // Google has one input format; the chunk names it.
+    // Google defaults to 16 kHz input (and also accepts 8 kHz PCM); the chunk names the chosen format.
     const auto d = descriptor::presets::google_generate();
     auto [codec, opened] = session(d, {}, {});
     CHECK(codec->input_rate() == 16000 && codec->input_bytes_per_second() == 32000);
@@ -511,7 +511,8 @@ void policy_facts() {
   CHECK(std::holds_alternative<descriptor::PolicySnapshot>(policy_with(fact(good, R"(,"headers":{"OpenAI-Beta":"realtime=v1"})"))));
   // The shipped facts pin the formats.
   const auto* google = descriptor::builtin_policy()->endpoint("realtime", "https://generativelanguage.googleapis.com");
-  CHECK(google && google->audio_input.size() == 1 && google->audio_input[0].mime == "audio/pcm;rate=16000" && google->audio_output.at(0).rate == 24000);
+  CHECK(google && google->audio_input.size() == 2 && google->audio_input[0].mime == "audio/pcm;rate=16000" &&
+        google->audio_input[1].mime == "audio/pcm;rate=8000" && google->audio_output.at(0).rate == 24000);
   const auto* openai = descriptor::builtin_policy()->endpoint("realtime", "https://api.openai.com");
   CHECK(openai && openai->audio_input.size() == 3 && openai->audio_input.at(0).mime == "audio/pcm;rate=24000" && openai->audio_input.at(1).mime == "audio/pcmu" &&
         openai->audio_input.at(1).sample_bytes == 1);
@@ -1749,12 +1750,164 @@ void openai_translations() {
   }
 }
 
+void google_live_translate_and_transcribe_extras() {
+  const auto gd = descriptor::presets::google_generate();
+  const auto gid = descriptor::presets::google_interactions();
+  const auto od = descriptor::presets::openai_chat();
+
+  // 1. Google Gemini 4 Live Translate setup JSON & validation.
+  {
+    realtime::Setup tr;
+    tr.model = "gemini-4-live-translate";
+    tr.target_language = "en";
+    tr.echo_target_language = false;
+    tr.input_transcription = true;
+    tr.output_transcription = true;
+    const auto conn = realtime::connect(gd, tr, "gk-test");
+    CHECK(std::holds_alternative<realtime::Connection>(conn));
+    auto codec = realtime::make_codec(gd);
+    const auto opened = frames_of(codec->open(tr));
+    CHECK(opened.size() == 1);
+    const auto doc = document(opened[0]);
+    const auto tc = doc->root().get("setup").get("generationConfig").get("translationConfig");
+    CHECK(tc.get("targetLanguageCode").as_string() == "en" &&
+          tc.get("echoTargetLanguage").is_bool() && !tc.get("echoTargetLanguage").as_bool());
+
+    auto check_bad = [&](auto mutate, std::string_view expected_reason) {
+      auto bad = tr;
+      mutate(bad);
+      const auto c = realtime::connect(gd, bad, "gk-test");
+      CHECK(std::holds_alternative<Error>(c) && std::get<Error>(c).reason == expected_reason);
+      const auto o = realtime::make_codec(gd)->open(bad);
+      CHECK(std::holds_alternative<Error>(o) && std::get<Error>(o).reason == expected_reason);
+    };
+    check_bad([](realtime::Setup& s) { s.instructions = "no"; }, "request.realtime.translation_setup_invalid");
+    check_bad([](realtime::Setup& s) { s.tools = {weather(R"({"type":"object"})")}; }, "request.realtime.translation_setup_invalid");
+    check_bad([](realtime::Setup& s) { s.output = {realtime::Modality::Text}; }, "request.realtime.translation_setup_invalid");
+    check_bad([](realtime::Setup& s) { s.noise_reduction = "near_field"; }, "request.realtime.translation_setup_invalid");
+    check_bad([](realtime::Setup& s) { s.output_speed = 1.1; }, "request.realtime.translation_setup_invalid");
+    check_bad([](realtime::Setup& s) { s.target_language = "en/US"; }, "request.realtime.target_language_invalid");
+
+    // target_language-only and echo_target_language-only forms serialize cleanly.
+    {
+      realtime::Setup only_lang;
+      only_lang.model = "gemini-4-live-translate";
+      only_lang.target_language = "ko";
+      const auto d1 = document(frames_of(realtime::make_codec(gd)->open(only_lang))[0]);
+      const auto tc1 = d1->root().get("setup").get("generationConfig").get("translationConfig");
+      CHECK(tc1.get("targetLanguageCode").as_string() == "ko" && !tc1.get("echoTargetLanguage").valid());
+      realtime::Setup only_echo;
+      only_echo.model = "gemini-4-live-translate";
+      only_echo.echo_target_language = true;
+      const auto d2 = document(frames_of(realtime::make_codec(gd)->open(only_echo))[0]);
+      const auto tc2 = d2->root().get("setup").get("generationConfig").get("translationConfig");
+      CHECK(!tc2.get("targetLanguageCode").valid() && tc2.get("echoTargetLanguage").as_bool());
+    }
+
+    // echo_target_language-only refused on OpenAI Realtime, OpenAI Live, OpenAI Translations, and Google Live Interactions.
+    auto check_refused = [&](const descriptor::ValidatedDescriptor& d, realtime::Endpoint ep) {
+      realtime::Setup bad;
+      bad.model = "m";
+      bad.endpoint = ep;
+      bad.echo_target_language = false;
+      const auto c = realtime::connect(d, bad, "k");
+      CHECK(std::holds_alternative<Error>(c) && std::get<Error>(c).kind == ErrorKind::Unsupported);
+      const auto o = realtime::make_codec(d, ep)->open(bad);
+      CHECK(std::holds_alternative<Error>(o) && std::get<Error>(o).kind == ErrorKind::Unsupported);
+    };
+    check_refused(od, realtime::Endpoint::Auto);
+    check_refused(od, realtime::Endpoint::OpenAILive);
+    check_refused(od, realtime::Endpoint::OpenAITranslations);
+    check_refused(gid, realtime::Endpoint::Auto);
+  }
+
+  // 2. Google Gemini Transcribe Live 1 (8 kHz PCM + languageCodes + customVocabulary).
+  {
+    realtime::Setup tx;
+    tx.model = "gemini-transcribe-live-1";
+    tx.output = {};
+    tx.input_audio = "audio/pcm;rate=8000";
+    tx.transcription_language_codes = {"en-US", "ko-KR"};
+    tx.transcription_vocabulary = {"SchemaProvider", "BigQuery"};
+    CHECK(std::holds_alternative<realtime::Connection>(realtime::connect(gd, tx, "gk-test")));
+    auto codec = realtime::make_codec(gd);
+    const auto opened = frames_of(codec->open(tx));
+    CHECK(opened.size() == 1);
+    const auto doc = document(opened[0]);
+    const auto itx = doc->root().get("setup").get("inputAudioTranscription");
+    CHECK(itx.get("languageCodes").size() == 2 &&
+          itx.get("languageCodes").at(0).as_string() == "en-US" &&
+          itx.get("customVocabulary").size() == 2 &&
+          itx.get("customVocabulary").at(0).as_string() == "SchemaProvider");
+    CHECK(codec->input_rate() == 8000 && codec->input_bytes_per_second() == 16000);
+    CHECK(document(frames_of(codec->encode(realtime::Audio{"ab"})).at(0))->root()
+              .get("realtimeInput").get("audio").get("mimeType").as_string() == "audio/pcm;rate=8000");
+
+    auto check_tx_bad = [&](auto mutate) {
+      auto bad = tx;
+      mutate(bad);
+      const auto c = realtime::connect(gd, bad, "gk-test");
+      CHECK(std::holds_alternative<Error>(c) && std::get<Error>(c).reason == "request.realtime.transcription_config_invalid");
+      const auto o = realtime::make_codec(gd)->open(bad);
+      CHECK(std::holds_alternative<Error>(o) && std::get<Error>(o).reason == "request.realtime.transcription_config_invalid");
+    };
+    check_tx_bad([](realtime::Setup& s) {
+      s.output = {realtime::Modality::Audio};
+      s.input_transcription = false;
+    });
+    check_tx_bad([](realtime::Setup& s) { s.transcription_language_codes = {"en-US", "en-US"}; });
+    check_tx_bad([](realtime::Setup& s) { s.transcription_language_codes = {"en/US"}; });
+    check_tx_bad([](realtime::Setup& s) { s.transcription_language_codes.assign(33, "en-US"); });
+    check_tx_bad([](realtime::Setup& s) { s.transcription_vocabulary = {"dup", "dup"}; });
+    check_tx_bad([](realtime::Setup& s) { s.transcription_vocabulary = {""}; });
+    check_tx_bad([](realtime::Setup& s) { s.transcription_vocabulary = {"   "}; });
+    check_tx_bad([](realtime::Setup& s) { s.transcription_vocabulary = {"bad\nword"}; });
+    check_tx_bad([](realtime::Setup& s) { s.transcription_vocabulary = {std::string("a\xc2\x80z", 4)}; });
+    check_tx_bad([](realtime::Setup& s) {
+      s.transcription_vocabulary.clear();
+      for (int i = 0; i < 1001; ++i) s.transcription_vocabulary.push_back("w" + std::to_string(i));
+    });
+    // Also works with output={Audio} when input_transcription=true.
+    {
+      realtime::Setup with_audio;
+      with_audio.model = "gemini-4-live";
+      with_audio.input_transcription = true;
+      with_audio.transcription_language_codes = {"en-US"};
+      with_audio.transcription_vocabulary = {"SchemaProvider"};
+      const auto d = document(frames_of(realtime::make_codec(gd)->open(with_audio))[0]);
+      CHECK(d->root().get("setup").get("inputAudioTranscription").get("customVocabulary").at(0).as_string() == "SchemaProvider");
+    }
+
+    // Refused on OpenAI Realtime, OpenAI Live, OpenAI Translations, and Google Live Interactions (both vocab and language_codes).
+    auto check_tx_refused = [&](const descriptor::ValidatedDescriptor& d, realtime::Endpoint ep, bool with_tx_model, bool langs_only) {
+      realtime::Setup bad;
+      bad.model = "m";
+      bad.endpoint = ep;
+      bad.input_transcription = true;
+      if (with_tx_model) bad.transcription_model = "gpt-live-transcribe";
+      if (langs_only) bad.transcription_language_codes = {"en-US"};
+      else bad.transcription_vocabulary = {"SchemaProvider"};
+      const auto c = realtime::connect(d, bad, "k");
+      CHECK(std::holds_alternative<Error>(c) && std::get<Error>(c).kind == ErrorKind::Unsupported);
+      const auto o = realtime::make_codec(d, ep)->open(bad);
+      CHECK(std::holds_alternative<Error>(o) && std::get<Error>(o).kind == ErrorKind::Unsupported);
+    };
+    for (bool langs_only : {false, true}) {
+      check_tx_refused(od, realtime::Endpoint::Auto, true, langs_only);
+      check_tx_refused(od, realtime::Endpoint::OpenAILive, false, langs_only);
+      check_tx_refused(od, realtime::Endpoint::OpenAITranslations, true, langs_only);
+      check_tx_refused(gid, realtime::Endpoint::Auto, false, langs_only);
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   try {
     if (argc != 2) throw std::runtime_error("usage: sp_realtime_tests <fixture directory>");
     fixtures = argv[1];
     google_live(); openai_realtime(); response_statuses(); usage_details(); tool_turn_usage(); turn_usage_is_priced(); audio_formats(); policy_facts(); transcription();
     response_bounds(); live_cached_audio_turns(); live_duplex_interactions(); openai_live_codec(); openai_translations();
+    google_live_translate_and_transcribe_extras();
     std::cout << "realtime properties passed\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "realtime test failed: " << error.what() << '\n'; return 1; }

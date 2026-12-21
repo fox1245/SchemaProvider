@@ -102,6 +102,21 @@ void builtin_catalogue_is_data() {
       CHECK(found.entry && found.relation == ModelRelation::Exact && found.family_listed &&
             found.entry->origins == std::vector<std::string>({"https://api.openai.com"}));
     }
+    for (const auto id : {"gemini-3.5-transcribe", "gemini-3.5-transcribe-live", "gemini-4-live", "gemini-4-live-translate",
+                          "gemini-embedding-2", "gemini-nano-banana-2.1", "gemini-nano-banana-3",
+                          "gemini-transcribe-1", "gemini-transcribe-live-1",
+                          "gemma-4-26b-a4b-it", "gemma-4-31b-it", "lyria-4"}) {
+      const auto found = builtin->find("google.generate", "https://generativelanguage.googleapis.com", id);
+      CHECK(found.entry && found.relation == ModelRelation::Exact && found.family_listed &&
+            found.entry->origins == std::vector<std::string>({"https://generativelanguage.googleapis.com"}) &&
+            found.entry->input_limit.has_value() && found.entry->output_limit.has_value());
+    }
+    for (const auto id : {"gemini-3.5-transcribe", "gemini-nano-banana-2.1", "gemini-nano-banana-3",
+                          "gemini-omni-1.2-flash", "gemini-transcribe-1", "gemma-4-26b-a4b-it",
+                          "gemma-4-31b-it", "lyria-4"}) {
+      const auto found = builtin->find("google.interactions", "https://generativelanguage.googleapis.com", id);
+      CHECK(found.entry && found.relation == ModelRelation::Exact && found.family_listed);
+    }
     // The canonical text reads back as the same catalogue.
     auto again = load_catalogue(builtin->to_json());
     CHECK(std::holds_alternative<CatalogueSnapshot>(again) && std::get<CatalogueSnapshot>(again)->digest() == builtin->digest());

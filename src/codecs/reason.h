@@ -1107,6 +1107,7 @@ inline constexpr Reason speaker_name_and_exclusive_voice{"request.generate.speak
 inline constexpr Reason speech_language_code_must_be_a_language_tag{"request.generate.speech_language_code_must_be_a_language_tag", "speech language code must be a language tag"};
 inline constexpr Reason image_aspect_ratio_must_be_w_h{"request.generate.image_aspect_ratio_must_be_w_h", "image aspect ratio must be W:H"};
 inline constexpr Reason image_size_must_be_a_short_token{"request.generate.image_size_must_be_a_short_token", "image size must be a short token"};
+inline constexpr Reason image_config_option_invalid{"request.generate.image_config_option_invalid", "image config option must be a short token"};
 inline constexpr Reason transcription_list_count_limit_exceeded{"request.generate.transcription_list_count_limit_exceeded", "transcription list count limit exceeded"};
 inline constexpr Reason invalid_transcription_mode{"request.generate.invalid_transcription_mode", "invalid transcription mode"};
 inline constexpr Reason timestamps_and_diarization_cannot_combine{"request.generate.timestamps_and_diarization_cannot_combine", "timestamps and diarization cannot combine with SMART or custom vocabulary"};
@@ -1164,7 +1165,7 @@ inline constexpr Reason all[]{
     allowed_functions_require_any_or_validated, invalid_response_modality, response_modalities_must_be_unique,
     single_and_multi_speaker_voice_configurations, voice_alternatives_are_mutually_exclusive,
     speaker_configuration_count_limit_exceeded, speaker_name_and_exclusive_voice,
-    speech_language_code_must_be_a_language_tag, image_aspect_ratio_must_be_w_h, image_size_must_be_a_short_token,
+    speech_language_code_must_be_a_language_tag, image_aspect_ratio_must_be_w_h, image_size_must_be_a_short_token, image_config_option_invalid,
     transcription_list_count_limit_exceeded, invalid_transcription_mode, timestamps_and_diarization_cannot_combine,
     audio_format_must_be_an_upper_case_token, built_in_tools_must_be_unique, audio_sample_or_bit_rate_is_out_of_range,
     search_time_range_requires_both_rfc_3339_ends, computer_use_environment_and_policies_must_be,
@@ -1242,6 +1243,8 @@ inline constexpr Reason video_duration_requires_protobuf_duration{"request.inter
 inline constexpr Reason text_output_mime_type_must_be_a_mime_type{"request.interactions.text_output_mime_type_must_be_a_mime_type", "text output MIME type must be a MIME type"};
 inline constexpr Reason text_schema_requires_application_json_and{"request.interactions.text_schema_requires_application_json_and", "text schema requires application/json and an object schema"};
 inline constexpr Reason video_task_must_be_a_lower_case_token{"request.interactions.video_task_must_be_a_lower_case_token", "video task must be a lower-case token"};
+inline constexpr Reason image_background_invalid{"request.interactions.image_background_invalid", "image background must be a short token"};
+inline constexpr Reason image_task_invalid{"request.interactions.image_task_invalid", "image task must be a short token"};
 inline constexpr Reason google_search_search_types_must_be_bounded{"request.interactions.google_search_search_types_must_be_bounded", "google_search search types must be bounded unique tokens"};
 inline constexpr Reason invalid_previous_interaction_id{"request.interactions.invalid_previous_interaction_id", "invalid previous interaction id"};
 inline constexpr Reason previous_interaction_input_not_new{"request.interactions.previous_interaction_input_not_new", "previous interaction input must be new input only"};
@@ -1273,7 +1276,7 @@ inline constexpr Reason all[]{
     image_aspect_ratio_must_be_w_h, image_size_must_be_a_short_token, video_aspect_ratio_must_be_w_h,
     video_resolution_must_be_a_short_token, video_duration_requires_protobuf_duration,
     text_output_mime_type_must_be_a_mime_type, text_schema_requires_application_json_and,
-    video_task_must_be_a_lower_case_token, google_search_search_types_must_be_bounded,
+    video_task_must_be_a_lower_case_token, image_background_invalid, image_task_invalid, google_search_search_types_must_be_bounded,
     invalid_previous_interaction_id, previous_interaction_input_not_new, model_or_agent_required, invalid_agent,
     invalid_interaction_id, lifecycle_request_invalid, background_needs_store, invalid_input_mode,
     empty_input_streaming_unsupported,
@@ -1641,6 +1644,7 @@ inline constexpr Reason translation_setup_invalid{"request.realtime.translation_
 inline constexpr Reason target_language_invalid{"request.realtime.target_language_invalid", "translation target language must be a bounded language token"};
 inline constexpr Reason noise_reduction_invalid{"request.realtime.noise_reduction_invalid", "noise reduction must be near_field, far_field or off"};
 inline constexpr Reason output_speed_invalid{"request.realtime.output_speed_invalid", "translation output speed must be finite and between 0.25 and 1.5"};
+inline constexpr Reason transcription_config_invalid{"request.realtime.transcription_config_invalid", "invalid live transcription language codes or custom vocabulary"};
 // Every constant of the source, for the enumeration test.
 inline constexpr Reason all[]{
     endpoint_not_admitted, path_missing, model_invalid, transcription_setup_invalid, audio_format_invalid,
@@ -1652,7 +1656,7 @@ inline constexpr Reason all[]{
     triggers_invalid, initial_input_invalid, client_config_invalid, event_id_invalid, decision_event_id_duplicate,
     fixture_audio_invalid, context_content_invalid, item_invalid, item_id_invalid, dtmf_invalid,
     role_command_unsupported, translation_setup_invalid, target_language_invalid, noise_reduction_invalid,
-    output_speed_invalid,
+    output_speed_invalid, transcription_config_invalid,
 };
 }  // namespace realtime_request
 namespace realtime_translations {

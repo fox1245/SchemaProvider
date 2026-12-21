@@ -74,9 +74,49 @@
       "source": "verified"
     },
     {
+      "id": "gemini-3.5-transcribe",
+      "families": ["google.generate", "google.interactions"],
+      "origins": ["https://generativelanguage.googleapis.com"],
+      "input_limit": 98304,
+      "output_limit": 32768,
+      "source": "verified"
+    },
+    {
+      "id": "gemini-3.5-transcribe-live",
+      "families": ["google.generate"],
+      "origins": ["https://generativelanguage.googleapis.com"],
+      "input_limit": 131072,
+      "output_limit": 65536,
+      "source": "verified"
+    },
+    {
       "id": "gemini-3.7-flash",
       "families": ["google.generate", "google.interactions"],
       "served_as": ["gemini-3.8-flash"],
+      "source": "verified"
+    },
+    {
+      "id": "gemini-4-live",
+      "families": ["google.generate"],
+      "origins": ["https://generativelanguage.googleapis.com"],
+      "input_limit": 131072,
+      "output_limit": 65536,
+      "source": "verified"
+    },
+    {
+      "id": "gemini-4-live-translate",
+      "families": ["google.generate"],
+      "origins": ["https://generativelanguage.googleapis.com"],
+      "input_limit": 16384,
+      "output_limit": 32768,
+      "source": "verified"
+    },
+    {
+      "id": "gemini-embedding-2",
+      "families": ["google.generate"],
+      "origins": ["https://generativelanguage.googleapis.com"],
+      "input_limit": 8192,
+      "output_limit": 1,
       "source": "verified"
     },
     {
@@ -113,8 +153,64 @@
       "source": "verified"
     },
     {
+      "id": "gemini-nano-banana-2.1",
+      "families": ["google.generate", "google.interactions"],
+      "origins": ["https://generativelanguage.googleapis.com"],
+      "input_limit": 65536,
+      "output_limit": 65536,
+      "source": "verified"
+    },
+    {
+      "id": "gemini-nano-banana-3",
+      "families": ["google.generate", "google.interactions"],
+      "origins": ["https://generativelanguage.googleapis.com"],
+      "input_limit": 131072,
+      "output_limit": 65536,
+      "source": "verified"
+    },
+    {
       "id": "gemini-omni-1.1-flash",
       "families": ["google.interactions"],
+      "source": "verified"
+    },
+    {
+      "id": "gemini-omni-1.2-flash",
+      "families": ["google.interactions"],
+      "origins": ["https://generativelanguage.googleapis.com"],
+      "input_limit": 131072,
+      "output_limit": 65536,
+      "source": "verified"
+    },
+    {
+      "id": "gemini-transcribe-1",
+      "families": ["google.generate", "google.interactions"],
+      "origins": ["https://generativelanguage.googleapis.com"],
+      "input_limit": 1048576,
+      "output_limit": 262144,
+      "source": "verified"
+    },
+    {
+      "id": "gemini-transcribe-live-1",
+      "families": ["google.generate"],
+      "origins": ["https://generativelanguage.googleapis.com"],
+      "input_limit": 32768,
+      "output_limit": 8192,
+      "source": "verified"
+    },
+    {
+      "id": "gemma-4-26b-a4b-it",
+      "families": ["google.generate", "google.interactions"],
+      "origins": ["https://generativelanguage.googleapis.com"],
+      "input_limit": 262144,
+      "output_limit": 32768,
+      "source": "verified"
+    },
+    {
+      "id": "gemma-4-31b-it",
+      "families": ["google.generate", "google.interactions"],
+      "origins": ["https://generativelanguage.googleapis.com"],
+      "input_limit": 262144,
+      "output_limit": 32768,
       "source": "verified"
     },
     {
@@ -277,6 +373,14 @@
       "id": "lyria-3-pro-preview",
       "families": ["google.generate", "google.interactions"],
       "served_as": ["lyria-3.5"],
+      "source": "verified"
+    },
+    {
+      "id": "lyria-4",
+      "families": ["google.generate", "google.interactions"],
+      "origins": ["https://generativelanguage.googleapis.com"],
+      "input_limit": 1048576,
+      "output_limit": 65536,
       "source": "verified"
     },
     {
