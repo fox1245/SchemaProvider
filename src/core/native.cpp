@@ -966,7 +966,7 @@ InterfaceContract core_interface_contract() noexcept {
       capability::RealtimeRuntimeDefaults | capability::ChatVoiceId | capability::PricedExtensions | capability::EndpointTierAndPin |
       capability::RealtimeResponseBound | capability::CachedAudioPrice | capability::DecisionAssets | capability::ProviderFileShape |
       capability::GatewayEndpointRows | capability::ResponseTrailers | capability::ResponsesPersistentAndLifecycle |
-      capability::LiveInteractionsDuplex;
+      capability::LiveInteractionsDuplex | capability::OpenAILiveSessions;
   if (json::retained_size_contract() == 1) capabilities |= capability::RetainedJsonSize;
   if (custody_ops::available()) capabilities |= capability::HostArchiveCustody;
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)

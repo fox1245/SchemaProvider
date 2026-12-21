@@ -509,6 +509,30 @@ void live_duplex_hybrid_pricing() {
   CHECK(!est_bad.total && est_bad.unpriced == std::vector<std::string>({"item:second[mode=audio_video]"}));
 }
 
+void openai_live_duration_pricing() {
+  const auto builtin = descriptor::builtin_catalogue();
+  for (const char* id : {"gpt-live-1.1", "gpt-live-1.2"}) {
+    const auto& entry = *builtin->entry(id);
+    CHECK(pricing::price_of(entry).input && pricing::price_of(entry).output);
+    const ServedModel model{id, id, ServedRelation::Exact};
+    Usage audio_only;
+    audio_only.extra["total_audio_seconds"] = Count{60, Evidence::Reported};
+    auto est_audio = pricing::estimate(*builtin, "openai.responses", "https://api.openai.com", model, audio_only);
+    CHECK(est_audio.total && est_audio.total->nano_usd == 50'000'001u && est_audio.unpriced.empty());
+
+    Usage split;
+    split.extra["total_audio_seconds"] = Count{60, Evidence::Reported};
+    split.extra["total_standby_seconds"] = Count{60, Evidence::Reported};
+    auto est_split = pricing::estimate(*builtin, "openai.responses", "https://api.openai.com", model, split);
+    CHECK(est_split.total && est_split.total->nano_usd == 70'000'001u && est_split.unpriced.empty());
+  }
+  Usage av;
+  av.extra["total_audio_video_seconds"] = Count{60, Evidence::Reported};
+  auto est_av = pricing::estimate(*builtin, "openai.responses", "https://api.openai.com",
+                                  ServedModel{"gpt-live-1.2", "gpt-live-1.2", ServedRelation::Exact}, av);
+  CHECK(est_av.total && est_av.total->nano_usd == 70'000'001u && est_av.unpriced.empty());
+}
+
 // The one model of an OpenRouter listing page, read as a refresh reads it, scoped to the listing's origin.
 constexpr std::string_view listing_origin = "https://openrouter.ai";
 descriptor::CatalogueSnapshot listed_model(const std::string& pricing_json) {
@@ -1670,7 +1694,8 @@ int main() {
       {"bands", bands}, {"dearer_rates", dearer_rates}, {"unpriced_usage", unpriced_usage}, {"zero_rates", zero_rates},
       {"tier_reasons", tier_reasons}, {"usage_stage", usage_stage}, {"reservation_from_entry", reservation_from_entry},
       {"skipped_prices", skipped_prices}, {"hour_cache_writes", hour_cache_writes},
-      {"twelve_hour_cache_writes", twelve_hour_cache_writes}, {"live_duplex_hybrid_pricing", live_duplex_hybrid_pricing}, {"left_out_units_refuse", left_out_units_refuse},
+      {"twelve_hour_cache_writes", twelve_hour_cache_writes}, {"live_duplex_hybrid_pricing", live_duplex_hybrid_pricing},
+      {"openai_live_duration_pricing", openai_live_duration_pricing}, {"left_out_units_refuse", left_out_units_refuse},
       {"override_keys_are_units", override_keys_are_units}, {"bands_count_every_input_token", bands_count_every_input_token},
       {"listed_overrides_bound_every_call", listed_overrides_bound_every_call}, {"item_rows_change_no_token_price", item_rows_change_no_token_price},
       {"item_prices", item_prices}, {"item_prices_follow_the_rows", item_prices_follow_the_rows}, {"variable_rows", variable_rows},

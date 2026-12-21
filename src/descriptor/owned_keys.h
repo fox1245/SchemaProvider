@@ -173,6 +173,14 @@ inline constexpr OwnedMember k_live_interactions[] = {
     {"background", MemberRole::Written},
 };
 
+inline constexpr OwnedMember k_live_sessions[] = {
+    {"type", MemberRole::Written}, {"model", MemberRole::Written}, {"audio", MemberRole::Written},
+    {"instructions", MemberRole::Written}, {"store", MemberRole::Written}, {"speech_eagerness", MemberRole::Written},
+    {"safety_identifier", MemberRole::Written}, {"idle_timeout_s", MemberRole::Written},
+    {"wake_policy", MemberRole::Written}, {"delegation", MemberRole::Written}, {"triggers", MemberRole::Written},
+    {"input", MemberRole::Written}, {"client", MemberRole::Written},
+};
+
 inline constexpr OwnedMember k_batches[] = {
     {"input_file_id", MemberRole::Written}, {"endpoint", MemberRole::Written},
     {"completion_window", MemberRole::Written}, {"requests", MemberRole::Written}, {"batch", MemberRole::Written},
@@ -216,6 +224,7 @@ inline constexpr Scope endpoints[] = {
     {"files", k_files},
     {"realtime", k_realtime},
     {"live_interactions", k_live_interactions},
+    {"live_sessions", k_live_sessions},
     {"batches", k_batches},
 };
 inline constexpr Scope tools[] = {

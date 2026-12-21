@@ -2089,6 +2089,63 @@ EndpointCall<auth_tokens::Outcome> Client::start(PreparedEndpoint<auth_tokens::O
 EndpointCall<auth_tokens::DeleteOutcome> Client::start(PreparedEndpoint<auth_tokens::DeleteOutcome> call, std::function<void(auth_tokens::DeleteOutcome)> on_outcome) {
   return start_endpoint(std::move(call), std::move(on_outcome));
 }
+PreparedEndpoint<live_sessions::SessionOutcome> Client::prepare(live_sessions::Create create, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<live_sessions::SessionOutcome>(prepare_endpoint<live_sessions::Encoded>(std::move(options), "live_sessions.session",
+      [&] { return live_sessions::encode(client->descriptor, create); },
+      [&] { return endpoints::call_facts(client->descriptor, "live_sessions", live_sessions::operation(create), create.model); }));
+}
+PreparedEndpoint<live_sessions::SessionOutcome> Client::prepare(live_sessions::Fork fork, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<live_sessions::SessionOutcome>(prepare_endpoint<live_sessions::Encoded>(std::move(options), "live_sessions.session",
+      [&] { return live_sessions::encode(client->descriptor, fork); },
+      [&] { return endpoints::call_facts(client->descriptor, "live_sessions", live_sessions::operation(fork), {}); }));
+}
+PreparedEndpoint<jobs::DownloadOutcome> Client::prepare(live_sessions::DownloadRecording download, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<jobs::DownloadOutcome>(prepare_endpoint<live_sessions::Encoded>(std::move(options), "content.document",
+      [&] { return live_sessions::encode(client->descriptor, download); },
+      [&] { return endpoints::call_facts(client->descriptor, "live_sessions", live_sessions::operation(download), {}); }));
+}
+PreparedEndpoint<live_sessions::ActionOutcome> Client::prepare(live_sessions::Accept accept, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<live_sessions::ActionOutcome>(prepare_endpoint<live_sessions::Encoded>(std::move(options), "live_sessions.action",
+      [&] { return live_sessions::encode(client->descriptor, accept); },
+      [&] { return endpoints::call_facts(client->descriptor, "live_sessions", live_sessions::operation(accept), accept.model); }));
+}
+PreparedEndpoint<live_sessions::ActionOutcome> Client::prepare(live_sessions::Reject reject, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<live_sessions::ActionOutcome>(prepare_endpoint<live_sessions::Encoded>(std::move(options), "live_sessions.action",
+      [&] { return live_sessions::encode(client->descriptor, reject); },
+      [&] { return endpoints::call_facts(client->descriptor, "live_sessions", live_sessions::operation(reject), {}); }));
+}
+PreparedEndpoint<live_sessions::ActionOutcome> Client::prepare(live_sessions::Hangup hangup, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<live_sessions::ActionOutcome>(prepare_endpoint<live_sessions::Encoded>(std::move(options), "live_sessions.action",
+      [&] { return live_sessions::encode(client->descriptor, hangup); },
+      [&] { return endpoints::call_facts(client->descriptor, "live_sessions", live_sessions::operation(hangup), {}); }));
+}
+PreparedEndpoint<live_sessions::ActionOutcome> Client::prepare(live_sessions::Refer refer, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<live_sessions::ActionOutcome>(prepare_endpoint<live_sessions::Encoded>(std::move(options), "live_sessions.action",
+      [&] { return live_sessions::encode(client->descriptor, refer); },
+      [&] { return endpoints::call_facts(client->descriptor, "live_sessions", live_sessions::operation(refer), {}); }));
+}
+live_sessions::SessionOutcome Client::complete(live_sessions::Create create, RunOptions options) { return complete(prepare(std::move(create), std::move(options))); }
+live_sessions::SessionOutcome Client::complete(live_sessions::Fork fork, RunOptions options) { return complete(prepare(std::move(fork), std::move(options))); }
+jobs::DownloadOutcome Client::complete(live_sessions::DownloadRecording download, RunOptions options) { return complete(prepare(std::move(download), std::move(options))); }
+live_sessions::ActionOutcome Client::complete(live_sessions::Accept accept, RunOptions options) { return complete(prepare(std::move(accept), std::move(options))); }
+live_sessions::ActionOutcome Client::complete(live_sessions::Reject reject, RunOptions options) { return complete(prepare(std::move(reject), std::move(options))); }
+live_sessions::ActionOutcome Client::complete(live_sessions::Hangup hangup, RunOptions options) { return complete(prepare(std::move(hangup), std::move(options))); }
+live_sessions::ActionOutcome Client::complete(live_sessions::Refer refer, RunOptions options) { return complete(prepare(std::move(refer), std::move(options))); }
+live_sessions::SessionOutcome Client::complete(PreparedEndpoint<live_sessions::SessionOutcome> call) { return complete_endpoint(std::move(call)); }
+live_sessions::ActionOutcome Client::complete(PreparedEndpoint<live_sessions::ActionOutcome> call) { return complete_endpoint(std::move(call)); }
+EndpointCall<live_sessions::SessionOutcome> Client::start(PreparedEndpoint<live_sessions::SessionOutcome> call, std::function<void(live_sessions::SessionOutcome)> on_outcome) {
+  return start_endpoint(std::move(call), std::move(on_outcome));
+}
+EndpointCall<live_sessions::ActionOutcome> Client::start(PreparedEndpoint<live_sessions::ActionOutcome> call, std::function<void(live_sessions::ActionOutcome)> on_outcome) {
+  return start_endpoint(std::move(call), std::move(on_outcome));
+}
 Diagnostics Client::diagnostics() const noexcept {
   if (!state_) return {};
   return {state_->slow_callbacks.load(), state_->callback_exceptions.load()};

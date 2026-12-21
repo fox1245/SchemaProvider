@@ -134,12 +134,17 @@ inline constexpr std::uint64_t ResponsesPersistentAndLifecycle = 1ULL << 31;
 // `auth_tokens` endpoint, and hybrid duration+token pricing (D8-rev2). A library built before them lacks these
 // fields and endpoints, so a require_interface_contract call with RequiredProvider refuses it.
 inline constexpr std::uint64_t LiveInteractionsDuplex = 1ULL << 32;
+// OpenAI GPT-Live full-duplex codec (`OpenAILiveCodec`), `realtime::Endpoint::OpenAILive`, `realtime::LiveRole`,
+// `sp::live_sessions` REST operations (WebRTC SDP create/fork, recording download, SIP accept/reject/hangup/refer),
+// and GPT-Live `realtime::Command`/`Event` extensions (D8-rev3). A library built before them lacks these fields and
+// endpoints, so a require_interface_contract call with RequiredProvider refuses it.
+inline constexpr std::uint64_t OpenAILiveSessions = 1ULL << 33;
 inline constexpr std::uint64_t RequiredProvider = TypedRuntime | PreparedAdmission |
     NullableUsage | All5Native | TrustedArchive | OrderedWireEvents | NativeSocketRuntime |
     RetainedJsonSize | CompleteAttemptEvidence | OpenRouterRoutingMaxPrice | ErrorReason | PolicyAdmittedExtensions |
     CompletionSecret | PartCacheMarks | ServedByUpstream | TransportConnectionCache | ModelControlFacts | TypedToolChoice |
     RealtimeRuntimeDefaults | ChatVoiceId | PricedExtensions | EndpointTierAndPin | RealtimeResponseBound | CachedAudioPrice | DecisionAssets | ProviderFileShape |
-    GatewayEndpointRows | ResponseTrailers | ResponsesPersistentAndLifecycle | LiveInteractionsDuplex;
+    GatewayEndpointRows | ResponseTrailers | ResponsesPersistentAndLifecycle | LiveInteractionsDuplex | OpenAILiveSessions;
 }
 InterfaceContract core_interface_contract() noexcept;
 std::uint32_t codec_interface_revision() noexcept;

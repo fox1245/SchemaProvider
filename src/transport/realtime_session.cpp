@@ -77,9 +77,12 @@ std::size_t completion_bytes(const Completion& completion) {
 }
 Held held_by(const Event& event) {
   Held held;
-  if (const auto* audio = std::get_if<AudioDelta>(&event)) held.media = audio->pcm.size();
+  if (const auto* ready = std::get_if<Ready>(&event))
+    held.other += ready->session_id.size() + (ready->session ? ready->session->retained_bytes() : 0);
+  else if (const auto* audio = std::get_if<AudioDelta>(&event)) held.media = audio->pcm.size();
   else if (const auto* text = std::get_if<TextDelta>(&event)) held.other += text->text.size();
-  else if (const auto* transcript = std::get_if<Transcript>(&event)) held.other += transcript->text.size() + transcript->transcript_id.size() + transcript->stream_id.size();
+  else if (const auto* transcript = std::get_if<Transcript>(&event))
+    held.other += transcript->text.size() + transcript->transcript_id.size() + transcript->stream_id.size() + transcript->event_id.size();
   else if (const auto* call = std::get_if<ToolCallEvent>(&event)) held.other += call->id.size() + call->name.size() + (call->arguments ? call->arguments->retained_bytes() : 0);
   else if (const auto* cancelled = std::get_if<ToolCallsCancelled>(&event)) { for (const auto& id : cancelled->ids) held.other += id.size(); }
   else if (const auto* turn = std::get_if<TurnCommitted>(&event)) held.other += completion_bytes(turn->turn);
@@ -87,9 +90,27 @@ Held held_by(const Event& event) {
   else if (const auto* drain = std::get_if<DrainNotice>(&event)) held.other += drain->interaction_id.size() + drain->continuation_token.size();
   else if (const auto* media_state = std::get_if<MediaState>(&event)) held.other += media_state->reason.size();
   else if (const auto* status = std::get_if<StatusUpdate>(&event)) {
-    held.other += status->interaction_id.size() + status->status.size() + status->continuation_token.size() + status->event_id.size();
-  } else if (const auto* failure = std::get_if<ProviderError>(&event)) held.other += failure->error.safe_message.size() + failure->error.vendor_code.size();
-  else if (const auto* raw = std::get_if<Unmodelled>(&event)) held.other += raw->raw ? raw->raw->retained_bytes() : 0;
+    held.other += status->interaction_id.size() + status->status.size() + status->continuation_token.size() +
+                  status->event_id.size() + (status->raw ? status->raw->retained_bytes() : 0);
+  } else if (const auto* failure = std::get_if<ProviderError>(&event)) {
+    held.other += failure->error.safe_message.size() + failure->error.vendor_code.size() +
+                  failure->event_id.size() + failure->client_event_id.size() + failure->param.size() + failure->error_type.size();
+  } else if (const auto* del = std::get_if<DelegationCreated>(&event)) {
+    held.other += del->id.size() + del->target.size() + del->response_id.size() + del->event_id.size() + del->client_event_id.size();
+  } else if (const auto* resp = std::get_if<DelegatedResponseEvent>(&event)) {
+    held.other += resp->delegation_id.size() + resp->event_id.size() + resp->client_event_id.size() + resp->event_type.size() +
+                  (resp->event ? resp->event->retained_bytes() : 0);
+  } else if (const auto* dec = std::get_if<DelegatedDecisionEvent>(&event)) {
+    held.other += dec->delegation_id.size() + dec->trigger_id.size() + dec->source_event_id.size() +
+                  dec->source_event_type.size() + dec->event_id.size() + (dec->event ? dec->event->retained_bytes() : 0);
+  } else if (const auto* notice = std::get_if<LiveNotice>(&event)) {
+    held.other += notice->type.size() + notice->event_id.size() + notice->client_event_id.size() + notice->code.size() +
+                  notice->message.size() + notice->item_id.size() + (notice->raw ? notice->raw->retained_bytes() : 0);
+  } else if (const auto* tev = std::get_if<TransportEvent>(&event)) {
+    held.other += tev->type.size() + tev->event_id.size() + tev->client_event_id.size() + tev->session_id.size() +
+                  tev->dtmf_key.size() + tev->error_code.size() + tev->error_message.size() + tev->error_param.size() +
+                  (tev->raw ? tev->raw->retained_bytes() : 0);
+  } else if (const auto* raw = std::get_if<Unmodelled>(&event)) held.other += raw->raw ? raw->raw->retained_bytes() : 0;
   return held;
 }
 }  // namespace
@@ -121,7 +142,7 @@ struct SessionState {
   std::uint64_t dropped = 0;
   std::uint64_t video_dropped = 0;
   bool done = false, closing = false, reconnect_required = false, ready = false, lifecycle_ended = false,
-       is_live_interactions = false;
+       is_live_interactions = false, is_openai_live = false, is_sideband = false;
   std::optional<Error> error, last_error;
   transport::WsResult result;
 
@@ -180,7 +201,7 @@ struct SessionState {
         lane.has_pending = false;
         lane.last_sent = now;
       }
-      if (ready && options.idle_keepalive_interval > std::chrono::milliseconds::zero() && ring.empty() &&
+      if (ready && !is_sideband && options.idle_keepalive_interval > std::chrono::milliseconds::zero() && ring.empty() &&
           now - last_audio_sent >= options.idle_keepalive_interval) {
         const auto bps = static_cast<std::int64_t>(codec->input_bytes_per_second());
         const auto chunk_ms = std::max<std::int64_t>(1, options.idle_keepalive_chunk.count());
@@ -205,7 +226,7 @@ struct SessionState {
         const auto due = lane.last_sent + options.video_min_interval;
         wait = std::min(wait, due > now ? due - now : std::chrono::steady_clock::duration::zero());
       }
-      if (ready && options.idle_keepalive_interval > std::chrono::milliseconds::zero() && ring.empty()) {
+      if (ready && !is_sideband && options.idle_keepalive_interval > std::chrono::milliseconds::zero() && ring.empty()) {
         const auto due = last_audio_sent + options.idle_keepalive_interval;
         wait = std::min(wait, due > now ? due - now : std::chrono::steady_clock::duration::zero());
       }
@@ -356,11 +377,16 @@ std::variant<Session, Error> open(transport::Transport& transport, const descrip
   auto connection = connect(descriptor, setup, api_key);
   if (auto* error = std::get_if<Error>(&connection)) return *error;
   auto state = std::make_shared<SessionState>();
-  state->codec = make_codec(descriptor, options.limits);
+  state->codec = make_codec(descriptor, setup.endpoint, setup.live_role, options.limits);
   state->options = std::move(options);
   if (!state->options.runtime_policy) state->options.runtime_policy = configuration::builtin_runtime_policy();
-  const std::string_view endpoint = descriptor.family() == "google.interactions" ? "live_interactions" : "realtime";
+  const std::string_view endpoint =
+      setup.endpoint == Endpoint::OpenAILive
+          ? "live_sessions"
+          : (descriptor.family() == "google.interactions" ? "live_interactions" : "realtime");
   state->is_live_interactions = endpoint == "live_interactions";
+  state->is_openai_live = endpoint == "live_sessions";
+  state->is_sideband = state->is_openai_live && setup.live_role == LiveRole::Sideband;
   if (const auto* fact = descriptor.policy()->endpoint(endpoint, descriptor.base_url())) state->closes = fact->close_codes;
   auto opening = state->codec->open(setup);
   if (auto* error = std::get_if<Error>(&opening)) return *error;

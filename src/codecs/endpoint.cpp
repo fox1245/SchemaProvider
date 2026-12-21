@@ -1,6 +1,7 @@
 #include "codecs/endpoint.h"
 #include "codecs/auth_tokens.h"
 #include "codecs/batches.h"
+#include "codecs/live_sessions.h"
 #include "codecs/decisions.h"
 #include "codecs/embeddings.h"
 #include "codecs/files.h"
@@ -93,6 +94,10 @@ std::unique_ptr<Codec> make_codec(std::string_view name, const descriptor::Valid
     return std::make_unique<auth_tokens::Codec>(descriptor, accumulator, auth_tokens::Codec::Kind::Create, std::move(requested), limits);
   if (name == "auth_tokens.delete")
     return std::make_unique<auth_tokens::Codec>(descriptor, accumulator, auth_tokens::Codec::Kind::Delete, std::move(requested), limits);
+  if (name == "live_sessions.session")
+    return std::make_unique<live_sessions::Codec>(descriptor, accumulator, live_sessions::Codec::Kind::Session, std::move(requested), limits);
+  if (name == "live_sessions.action")
+    return std::make_unique<live_sessions::Codec>(descriptor, accumulator, live_sessions::Codec::Kind::Action, context.job, limits);
   if (name == "tokens") return std::make_unique<tokens::Codec>(descriptor, accumulator, limits);
   if (name == "batches") return std::make_unique<batches::Codec>(descriptor, accumulator, batches::Codec::Kind::Batch, std::move(requested), limits);
   if (name == "batches.delete") return std::make_unique<batches::Codec>(descriptor, accumulator, batches::Codec::Kind::Deleted, std::move(requested), limits);

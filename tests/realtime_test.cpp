@@ -1244,12 +1244,300 @@ void live_duplex_interactions() {
         tho_st[0]->usage->input_uncached->value == 3 && tho_st[0]->usage->quality == UsageQuality::Inconsistent);
 }
 
+void openai_live_codec() {
+  const auto d = descriptor::presets::openai_chat();
+  const auto policy = d.policy();
+  const auto* fact = policy->endpoint("live_sessions", "https://api.openai.com");
+  CHECK(fact && fact->shape == "openai" && fact->audio_input.size() == 4 && fact->audio_output.size() == 4);
+
+  // 1. Primary WS connect (no query parameters!) and session.start with audio/pcmu requiring rate: 8000.
+  realtime::Setup primary;
+  primary.endpoint = realtime::Endpoint::OpenAILive;
+  primary.live_role = realtime::LiveRole::Primary;
+  primary.model = "gpt-live-1.2";
+  primary.input_audio = "audio/pcmu";
+  primary.instructions = "Be natural.";
+  primary.voice_id = "custom_v1";
+  primary.speech_eagerness = "low";
+  primary.safety_identifier = "u-1";
+  primary.store = true;
+  primary.start_event_id = "ev_start";
+  primary.delegation = document(R"({"type":"client","acknowledgement_delay_ms":100})");
+  primary.triggers = document(R"([{"type":"decisions","event_type":"session.input_transcript.delta","decisions":{"questions":[]}}])");
+  primary.initial_input = document(R"([{"role":"user","content":[{"type":"input_text","text":"prev"}]}])");
+  primary.client_config = document(R"({"data_channel":{"allowed_client_events":"all"}})");
+  const auto conn = std::get<realtime::Connection>(realtime::connect(d, primary, "sk-test"));
+  CHECK(conn.url == "wss://api.openai.com/v1/live/sessions" && conn.headers.size() == 1 &&
+        conn.headers[0].first == "Authorization" && conn.headers[0].second == "Bearer sk-test");
+
+  auto pcodec = realtime::make_codec(d, realtime::Endpoint::OpenAILive, realtime::LiveRole::Primary);
+  CHECK(pcodec);
+  const auto popen = frames_of(pcodec->open(primary));
+  CHECK(popen.size() == 1 && pcodec->input_rate() == 8000u && pcodec->input_bytes_per_second() == 8000u);
+  {
+    const auto doc = document(popen[0]);
+    const auto root = doc->root();
+    const auto sess = root.get("session");
+    CHECK(root.get("type").as_string() == "session.start" && root.get("event_id").as_string() == "ev_start");
+    CHECK(sess.get("model").as_string() == "gpt-live-1.2" && sess.get("store").as_bool() &&
+          sess.get("speech_eagerness").as_string() == "low" &&
+          sess.get("audio").get("format").get("type").as_string() == "audio/pcmu" &&
+          sess.get("audio").get("format").get("rate").as_uint() == 8000u &&
+          sess.get("audio").get("output").get("voice").get("id").as_string() == "custom_v1" &&
+          sess.get("delegation").get("type").as_string() == "client");
+  }
+
+  // Response bound refuses turnless OpenAI Live sessions.
+  const auto cat = std::get<descriptor::CatalogueSnapshot>(descriptor::load_catalogue(R"({"version":1,"models":[]})"));
+  const auto bound = realtime::response_bound(d, primary, {}, *cat);
+  CHECK(!bound.total && bound.unbounded.size() == 1 && bound.unbounded[0].by == pricing::UnboundedBy::Unmodeled &&
+        bound.unbounded[0].subject == "live_sessions");
+
+  // 2. Sideband WS connect (?graceful_close=true) sends NO session.start frame.
+  realtime::Setup sideband;
+  sideband.endpoint = realtime::Endpoint::OpenAILive;
+  sideband.live_role = realtime::LiveRole::Sideband;
+  sideband.session_id = "ls_123";
+  sideband.graceful_close = true;
+  const auto sconn = std::get<realtime::Connection>(realtime::connect(d, sideband, "sk-test"));
+  CHECK(sconn.url == "wss://api.openai.com/v1/live/sessions/ls_123/attach?graceful_close=true");
+  auto scodec = realtime::make_codec(d, realtime::Endpoint::OpenAILive, realtime::LiveRole::Sideband);
+  CHECK(frames_of(scodec->open(sideband)).empty());
+
+  // 3. Fork WS connect (no model, no query params) emits ForkSessionConfig.
+  realtime::Setup fork;
+  fork.endpoint = realtime::Endpoint::OpenAILive;
+  fork.live_role = realtime::LiveRole::Fork;
+  fork.session_id = "ls_123";
+  fork.store = false;
+  fork.delegation = document(R"({"type":"responses"})");
+  fork.input_audio = "audio/pcm;rate=16000";
+  const auto fconn = std::get<realtime::Connection>(realtime::connect(d, fork, "sk-test"));
+  CHECK(fconn.url == "wss://api.openai.com/v1/live/sessions/ls_123/fork");
+  auto fcodec = realtime::make_codec(d, realtime::Endpoint::OpenAILive, realtime::LiveRole::Fork);
+  const auto fopen = frames_of(fcodec->open(fork));
+  CHECK(fopen.size() == 1 && fcodec->input_rate() == 16000u);
+  CHECK(!document(fopen[0])->root().get("session").get("model").valid() &&
+        document(fopen[0])->root().get("session").get("audio").get("format").get("rate").as_uint() == 16000u);
+
+  // Refusals: empty output, resume, turn_detection=false, tools, mismatched audio, bad voice, bad Fork delegation, bad role.
+  auto bad = primary; bad.output.clear();
+  CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.transcription_setup_invalid");
+  bad = primary; bad.resume = "h";
+  CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.resume_unsupported");
+  bad = primary; bad.turn_detection = false;
+  CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.turn_detection_unsupported");
+  bad = primary; bad.tools = {realtime::Tool{"t", "d", document(R"({"type":"object"})")}};
+  CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.live_setup_invalid");
+  bad = primary; bad.output_audio = "audio/pcm;rate=24000";
+  CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.audio_format_invalid");
+  bad = primary; bad.voice = "marin";
+  CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.voice_invalid");
+  bad = fork; bad.delegation = document(R"({"type":"client"})");
+  CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.delegation_invalid");
+  bad = sideband; bad.model = "gpt-live-1.2";
+  CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.live_setup_invalid");
+
+  // 4. Encode all 16 client commands + role restrictions + validation.
+  CHECK(document(frames_of(pcodec->encode(realtime::Audio{std::string(4, '\x02')})).at(0))->root().get("type").as_string() ==
+        "session.input_audio.append");
+  CHECK(std::get<Error>(scodec->encode(realtime::Audio{std::string(4, '\x02')})).reason ==
+        "request.realtime.role_command_unsupported");
+  CHECK(document(frames_of(pcodec->encode(realtime::InputAudioMute{true, "m1"})).at(0))->root().get("type").as_string() ==
+        "session.input_audio.mute");
+  CHECK(document(frames_of(pcodec->encode(realtime::InputAudioMute{false, "m2"})).at(0))->root().get("type").as_string() ==
+        "session.input_audio.unmute");
+  CHECK(document(frames_of(pcodec->encode(realtime::PlayAudioFixture{std::string(4, '\x00'), "fx1"})).at(0))->root().get("type").as_string() ==
+        "session.output_audio.fixture.play");
+  CHECK(std::get<Error>(pcodec->encode(realtime::PlayAudioFixture{std::string(3, '\x00')})).reason ==
+        "request.realtime.fixture_audio_invalid");
+  CHECK(std::get<Error>(pcodec->encode(realtime::PlayAudioFixture{std::string(1440002, '\x00')})).reason ==
+        "request.realtime.fixture_audio_invalid");
+
+  // delegation_id is explicitly emitted as null when unset.
+  for (const auto& [kind, expected] : {std::pair{realtime::ContextKind::Commentary, "session.commentary.append"},
+                                       std::pair{realtime::ContextKind::Thinking, "session.thinking.append"},
+                                       std::pair{realtime::ContextKind::Instructions, "session.instructions.append"}}) {
+    const auto f = frames_of(pcodec->encode(realtime::AppendContext{kind, "ctx", std::nullopt, "c1"})).at(0);
+    const auto doc = document(f);
+    CHECK(doc->root().get("type").as_string() == expected && doc->root().get("delegation_id").is_null() &&
+          doc->root().get("content").as_string() == "ctx");
+  }
+  const auto up = frames_of(pcodec->encode(realtime::UpdateConfig{{}, {}, document(R"({"type":"client"})"), document(R"([])"), "u1"})).at(0);
+  CHECK(document(up)->root().get("type").as_string() == "session.update" &&
+        document(up)->root().get("session").get("delegation").get("type").as_string() == "client");
+  CHECK(document(frames_of(pcodec->encode(realtime::CreateDecision{"d_once"})).at(0))->root().get("type").as_string() == "decision.create");
+  CHECK(std::get<Error>(pcodec->encode(realtime::CreateDecision{"d_once"})).reason == "request.realtime.decision_event_id_duplicate");
+  CHECK(document(frames_of(pcodec->encode(realtime::CreateDecisionItem{document(R"({"role":"user"})"), "di1"})).at(0))->root().get("type").as_string() ==
+        "decision.item.create");
+  CHECK(document(frames_of(pcodec->encode(realtime::DeleteDecisionItem{"item_1", "dd1"})).at(0))->root().get("type").as_string() ==
+        "decision.item.delete");
+  CHECK(document(frames_of(pcodec->encode(realtime::CreateResponseItem{document(R"({"type":"message"})"), "ri1"})).at(0))->root().get("type").as_string() ==
+        "response.item.create");
+  const auto tr_sug = frames_of(pcodec->encode(realtime::ToolResult{"call_1", "fn", document(R"({"ok":true})")})).at(0);
+  CHECK(document(tr_sug)->root().get("type").as_string() == "response.item.create" &&
+        document(tr_sug)->root().get("item").get("type").as_string() == "function_call_output" &&
+        document(tr_sug)->root().get("item").get("call_id").as_string() == "call_1");
+  CHECK(document(frames_of(pcodec->encode(realtime::Respond{"r1"})).at(0))->root().get("type").as_string() == "response.create");
+  CHECK(document(frames_of(pcodec->encode(realtime::Complete{"cl1"})).at(0))->root().get("type").as_string() == "session.close");
+  CHECK(document(frames_of(scodec->encode(realtime::SendDtmf{"#", "dt1"})).at(0))->root().get("type").as_string() == "transport.dtmf.send");
+  CHECK(std::get<Error>(pcodec->encode(realtime::SendDtmf{"5"})).reason == "request.realtime.role_command_unsupported");
+  CHECK(std::get<Error>(scodec->encode(realtime::SendDtmf{"Z"})).reason == "request.realtime.dtmf_invalid");
+  CHECK(std::get<Error>(pcodec->encode(realtime::VideoFrame{base64_encode(std::string("\xff\xd8\xff\xd9", 4))})).reason ==
+        "request.realtime.video_unsupported");
+  CHECK(std::get<Error>(pcodec->encode(realtime::EndAudio{})).reason == "request.realtime.command_unsupported");
+
+  // Legacy codecs refuse new GPT-Live commands, and GoogleLiveInteractionsCodec refuses delegation/triggers updates.
+  auto legacy_g = realtime::make_codec(descriptor::presets::google_generate());
+  auto legacy_o = realtime::make_codec(descriptor::presets::openai_chat());
+  auto gli = realtime::make_codec(descriptor::presets::google_interactions());
+  CHECK(std::get<Error>(legacy_g->encode(realtime::InputAudioMute{})).reason == "request.realtime.command_unsupported");
+  CHECK(std::get<Error>(legacy_o->encode(realtime::SendDtmf{"1"})).reason == "request.realtime.command_unsupported");
+  CHECK(std::get<Error>(gli->encode(realtime::UpdateConfig{{}, {}, document(R"({"type":"client"})")})).reason ==
+        "request.realtime.command_unsupported");
+
+  // 5. Decode all 30 server events across Primary & Sideband.
+  const std::string pcm_b64 = base64_encode(std::string(16, '\x03'));
+  const std::string server_events[]{
+      R"({"type":"session.started","event_id":"e1","session":{"id":"ls_9","model":"gpt-live-1.2","expires_at":1800000000,"status":"active"}})",
+      R"({"type":"session.updated","event_id":"e2","session":{"id":"ls_9","status":"active"}})",
+      R"({"type":"session.paused","event_id":"e3"})",
+      R"({"type":"session.resumed","event_id":"e4"})",
+      R"({"type":"session.input_audio.muted","event_id":"e5"})",
+      R"({"type":"session.input_audio.unmuted","event_id":"e6"})",
+      R"({"type":"session.output_audio.fixture.playing","event_id":"e7"})",
+      R"({"type":"session.output_audio.fixture.played","event_id":"e8"})",
+      R"({"type":"session.instructions.appended","event_id":"e9","start_ms":1,"end_ms":1})",
+      R"({"type":"session.thinking.appended","event_id":"e10","start_ms":2,"end_ms":2})",
+      R"({"type":"session.commentary.appended","event_id":"e11","start_ms":3,"end_ms":3})",
+      std::string(R"({"type":"session.input_audio.append","audio":")") + pcm_b64 + "\"}",
+      std::string(R"({"type":"session.output_audio.delta","delta":")") + pcm_b64 + R"(","start_ms":10,"end_ms":30})",
+      R"({"type":"session.input_transcript.delta","event_id":"e12","delta":"hi","start_ms":0,"end_ms":20})",
+      R"({"type":"session.output_transcript.delta","event_id":"e13","delta":"hey","start_ms":20,"end_ms":40})",
+      R"({"type":"session.delegation.created","event_id":"e14","offset_ms":50,"delegation":{"id":"del_1","type":"delegation","target":"responses","response_id":"resp_1"}})",
+      R"({"type":"response.event","event_id":"e15","delegation_id":"del_1","event":{"type":"response.completed"}})",
+      R"({"type":"decision.event","event_id":"e16","delegation_id":null,"trigger_id":"trg_1","source_event_id":"e12","source_event_type":"session.input_transcript.delta","event":{"type":"decision.completed"}})",
+      R"({"type":"decision.item.created","event_id":"e17","item":{"id":"di_1"}})",
+      R"({"type":"decision.item.deleted","event_id":"e18","item_id":"di_1"})",
+      R"({"type":"session.usage.updated","event_id":"e19","usage":{"seconds":10,"active_seconds":7,"paused_seconds":3},"context_window":{"usage_ratio":0.25}})",
+      R"({"type":"session.closed","event_id":"e20","reason":"close_requested","session":{"id":"ls_9","status":"active"},"usage":{"seconds":12}})",
+      R"({"type":"error","event_id":"e21","error":{"code":"bad_param","message":"oops","type":"invalid_request_error","client_event_id":"c1","param":"session.voice"}})",
+      R"({"type":"info","event_id":"e22","code":"data_channel_permissions","message":"ok"})",
+      R"({"type":"transport.dtmf.received","event_id":"e23","event":"1"})",
+      R"({"type":"transport.dtmf.sent","event_id":"e24","client_event_id":"dt1","event":"#"})",
+      R"({"type":"transport.dtmf.send","event_id":"e25","event":"*"})",
+      R"({"type":"transport.ringing","event_id":"e26","session_id":"ls_9"})",
+      R"({"type":"transport.answered","event_id":"e27","session_id":"ls_9"})",
+      R"({"type":"transport.failed","event_id":"e28","session_id":"ls_9","error":{"code":"busy","message":"busy","type":"call_error","param":""}})",
+  };
+  std::size_t ready_n = 0, paused_n = 0, resumed_n = 0, in_aud = 0, out_aud = 0, in_tr = 0, out_tr = 0;
+  std::size_t del_n = 0, resp_n = 0, dec_n = 0, notice_n = 0, tev_n = 0, err_n = 0, st_n = 0;
+  for (const auto& payload : server_events) {
+    const auto evs = std::get<std::vector<realtime::Event>>(pcodec->decode(false, payload));
+    CHECK(evs.size() == 1);
+    const auto& ev = evs[0];
+    if (const auto* r = std::get_if<realtime::Ready>(&ev)) {
+      CHECK(r->session_id == "ls_9" && r->expires_at == 1800000000u && r->session);
+      ++ready_n;
+    } else if (const auto* m = std::get_if<realtime::MediaState>(&ev)) {
+      if (m->standby) ++paused_n; else ++resumed_n;
+    } else if (const auto* a = std::get_if<realtime::AudioDelta>(&ev)) {
+      if (a->input) { CHECK(a->mime == "audio/pcm;rate=24000"); ++in_aud; }
+      else { CHECK(a->start_ms == 10u && a->end_ms == 30u); ++out_aud; }
+    } else if (const auto* t = std::get_if<realtime::Transcript>(&ev)) {
+      if (t->input) ++in_tr; else ++out_tr;
+    } else if (const auto* dl = std::get_if<realtime::DelegationCreated>(&ev)) {
+      CHECK(dl->id == "del_1" && dl->target == "responses" && dl->response_id == "resp_1" && dl->offset_ms == 50u);
+      ++del_n;
+    } else if (const auto* re = std::get_if<realtime::DelegatedResponseEvent>(&ev)) {
+      CHECK(re->delegation_id == "del_1" && re->event_type == "response.completed");
+      ++resp_n;
+    } else if (const auto* de = std::get_if<realtime::DelegatedDecisionEvent>(&ev)) {
+      CHECK(de->trigger_id == "trg_1" && de->source_event_id == "e12");
+      ++dec_n;
+    } else if (std::holds_alternative<realtime::LiveNotice>(ev)) {
+      ++notice_n;
+    } else if (std::holds_alternative<realtime::TransportEvent>(ev)) {
+      ++tev_n;
+    } else if (const auto* pe = std::get_if<realtime::ProviderError>(&ev)) {
+      CHECK(pe->error.vendor_code == "bad_param" && pe->client_event_id == "c1" && pe->param == "session.voice");
+      ++err_n;
+    } else if (const auto* su = std::get_if<realtime::StatusUpdate>(&ev)) {
+      if (su->terminal) {
+        CHECK(su->status == "close_requested" && su->usage && su->usage->stage == UsageStage::Final &&
+              su->usage->extra.at("total_audio_seconds").value == 12u && !su->usage->extra.contains("seconds"));
+      } else if (su->usage) {
+        CHECK(su->usage->stage == UsageStage::Partial && su->context_window_usage_ratio == 0.25 &&
+              su->usage->extra.at("total_audio_seconds").value == 7u &&
+              su->usage->extra.at("total_standby_seconds").value == 3u && !su->usage->extra.contains("seconds"));
+      }
+      ++st_n;
+    }
+  }
+  CHECK(ready_n == 1 && paused_n == 1 && resumed_n == 1 && in_aud == 1 && out_aud == 1 && in_tr == 1 && out_tr == 1 &&
+        del_n == 1 && resp_n == 1 && dec_n == 1 && notice_n == 10 && tev_n == 6 && err_n == 1 && st_n == 3);
+
+  // Inconsistent SessionUsage (active + paused != seconds, negative seconds) sets UsageQuality::Inconsistent.
+  const auto inc = std::get<std::vector<realtime::Event>>(pcodec->decode(
+      false, R"({"type":"session.usage.updated","event_id":"e_bad","usage":{"seconds":10,"active_seconds":4,"paused_seconds":3}})"));
+  CHECK(std::get<realtime::StatusUpdate>(inc[0]).usage->quality == UsageQuality::Inconsistent);
+  const auto neg = std::get<std::vector<realtime::Event>>(pcodec->decode(
+      false, R"({"type":"session.usage.updated","event_id":"e_neg","usage":{"seconds":-2}})"));
+  CHECK(std::get<realtime::StatusUpdate>(neg[0]).usage->quality == UsageQuality::Inconsistent);
+
+  // Fractional split reconciles before ceiling; partial/invalid split preserves full total_s without dropping seconds.
+  const auto frac = std::get<std::vector<realtime::Event>>(pcodec->decode(
+      false, R"({"type":"session.usage.updated","event_id":"e_frac","usage":{"seconds":0.8,"active_seconds":0.4,"paused_seconds":0.4}})"));
+  {
+    const auto& u = *std::get<realtime::StatusUpdate>(frac[0]).usage;
+    CHECK(u.quality != UsageQuality::Inconsistent && u.extra.at("total_audio_seconds").value == 1u &&
+          u.extra.at("total_standby_seconds").value == 1u);
+  }
+  const auto partial = std::get<std::vector<realtime::Event>>(pcodec->decode(
+      false, R"({"type":"session.usage.updated","event_id":"e_part","usage":{"seconds":100,"paused_seconds":2}})"));
+  {
+    const auto& u = *std::get<realtime::StatusUpdate>(partial[0]).usage;
+    CHECK(u.quality == UsageQuality::Inconsistent && u.extra.at("total_audio_seconds").value == 100u &&
+          !u.extra.contains("total_standby_seconds"));
+  }
+  const auto bad_part = std::get<std::vector<realtime::Event>>(pcodec->decode(
+      false, R"({"type":"session.usage.updated","event_id":"e_bpart","usage":{"seconds":10,"active_seconds":-2,"paused_seconds":3}})"));
+  {
+    const auto& u = *std::get<realtime::StatusUpdate>(bad_part[0]).usage;
+    CHECK(u.quality == UsageQuality::Inconsistent && u.extra.at("total_audio_seconds").value == 10u &&
+          !u.extra.contains("total_standby_seconds"));
+  }
+
+  // Invalid UTF-8 and 6x-escaped wire size overflow in AppendContext.
+  CHECK(std::get<Error>(pcodec->encode(realtime::AppendContext{realtime::ContextKind::Commentary, "\xff\xfe"})).reason ==
+        "request.realtime.context_content_invalid");
+  {
+    const std::string escaped_overflow(d.policy()->resources().request_bytes / 6u + 32u, '\x01');
+    CHECK(std::get<Error>(pcodec->encode(realtime::AppendContext{realtime::ContextKind::Commentary, escaped_overflow})).reason ==
+          "request.realtime.context_content_invalid");
+  }
+  // Invalid default-constructed ToolResult::output Document rejected.
+  CHECK(std::get<Error>(pcodec->encode(realtime::ToolResult{"call_bad", "fn", std::make_shared<json::Document>()})).reason ==
+        "request.realtime.tool_result_invalid");
+  // UpdateConfig sparse delegation validation and Fork role enforcement.
+  CHECK(std::get<Error>(pcodec->encode(realtime::UpdateConfig{{}, {}, document(R"({"type":"responses","responses":"bad"})")})).reason ==
+        "request.realtime.delegation_invalid");
+  CHECK(std::get<Error>(pcodec->encode(realtime::UpdateConfig{{}, {}, document(R"({"type":"decisions","decisions":123})")})).reason ==
+        "request.realtime.delegation_invalid");
+  CHECK(std::holds_alternative<std::vector<realtime::Frame>>(
+      pcodec->encode(realtime::UpdateConfig{{}, {}, document(R"({"type":"responses","acknowledgement_delay_ms":200})")})));
+  CHECK(std::get<Error>(fcodec->encode(realtime::UpdateConfig{{}, {}, document(R"({"type":"client"})")})).reason ==
+        "request.realtime.delegation_invalid");
+  CHECK(std::holds_alternative<std::vector<realtime::Frame>>(
+      fcodec->encode(realtime::UpdateConfig{{}, {}, document(R"({"type":"responses"})")})));
+}
+
 int main(int argc, char** argv) {
   try {
     if (argc != 2) throw std::runtime_error("usage: sp_realtime_tests <fixture directory>");
     fixtures = argv[1];
     google_live(); openai_realtime(); response_statuses(); usage_details(); tool_turn_usage(); turn_usage_is_priced(); audio_formats(); policy_facts(); transcription();
-    response_bounds(); live_cached_audio_turns(); live_duplex_interactions();
+    response_bounds(); live_cached_audio_turns(); live_duplex_interactions(); openai_live_codec();
     std::cout << "realtime properties passed\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "realtime test failed: " << error.what() << '\n'; return 1; }

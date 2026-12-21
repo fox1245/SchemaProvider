@@ -665,6 +665,109 @@ int main(int argc, char** argv) {
       (void)oai_sess.join();
     }
 
+    // OpenAI GPT-Live (D8-rev3): Primary (usage renew + lease refusal), Sideband (no session.start, pause/resume, DTMF, no keepalive), and Fork.
+    {
+      const auto openai_live_descriptor = [&]() {
+        const std::string origin = "http://127.0.0.1:" + std::to_string(g_peer->port);
+        auto parsed = json::parse(config_defaults::descriptor_policy_json);
+        CHECK(std::holds_alternative<json::Document>(parsed));
+        std::string text = "{";
+        for (auto member : std::get<json::Document>(parsed).root().members()) {
+          if (text.size() > 1) text += ',';
+          text += json::quote(member.key) + ":" +
+                  (member.key == "endpoints"
+                       ? std::string(R"([{"endpoint":"live_sessions","shape":"openai","origins":[)") + json::quote(origin) +
+                             R"(],"paths":{"connect":"/v1/live/sessions","attach":"/v1/live/sessions/{id}/attach","fork_ws":"/v1/live/sessions/{id}/fork",)" +
+                             R"("create":"/v1/live/sessions","fork":"/v1/live/sessions/{id}/fork","content":"/v1/live/sessions/{id}/content",)" +
+                             R"("accept":"/v1/live/sessions/{id}/accept","reject":"/v1/live/sessions/{id}/reject",)" +
+                             R"("hangup":"/v1/live/sessions/{id}/hangup","refer":"/v1/live/sessions/{id}/refer"},)" +
+                             R"("billing":{"connect":"model","attach":"none","fork_ws":"unpriced","create":"unpriced","fork":"unpriced",)" +
+                             R"("content":"none","accept":"unpriced","reject":"none","hangup":"none","refer":"none"},"charge_on_accept":true,)" +
+                             openai_audio + R"(,"close_codes":[{"code":3000,"status":401}]}])"
+                       : member.value.dump());
+        }
+        auto policy = descriptor::load_policy(text + "}", config_defaults::codec_defaults_json);
+        CHECK(std::holds_alternative<descriptor::PolicySnapshot>(policy));
+        auto loaded = descriptor::load(
+            R"({"descriptor_version":1,"revision":1,"id":"openai-live-local","family":"openai.responses","connection":{"base_url":)" +
+                json::quote(origin) + R"(,"paths":{"buffered":"/v1/responses","streaming":"/v1/responses"}}})",
+            std::get<descriptor::PolicySnapshot>(policy));
+        CHECK(std::holds_alternative<descriptor::ValidatedDescriptor>(loaded));
+        return std::get<descriptor::ValidatedDescriptor>(std::move(loaded));
+      };
+      const auto dl = openai_live_descriptor();
+
+      // 1. Primary session: start, audio, commentary, usage renewal (5s ok, 6s lease_refused).
+      realtime::Setup p;
+      p.endpoint = realtime::Endpoint::OpenAILive;
+      p.live_role = realtime::LiveRole::Primary;
+      p.model = "gpt-live-1.2";
+      std::atomic<int> renewals{0};
+      realtime::Options p_opts;
+      p_opts.renew = [&](const Usage& u) {
+        ++renewals;
+        if (const auto it = u.extra.find("total_audio_seconds"); it != u.extra.end() && it->second.value >= 6) return false;
+        return true;
+      };
+      auto psess = opened(transport, dl, p_opts, p);
+      const auto ready = await<realtime::Ready>(psess);
+      CHECK(ready && ready->session_id == "live_local_1");
+      CHECK(psess.send(realtime::Audio{std::string(480, '\0')}));
+      CHECK(psess.send(realtime::AppendContext{realtime::ContextKind::Commentary, "note", std::nullopt, "cm1"}));
+      bool saw_in_tr = false, saw_out_aud = false, saw_out_tr = false, saw_notice = false, saw_usage = false;
+      for (int i = 0; i < 20 && !(saw_in_tr && saw_out_aud && saw_out_tr && saw_notice && saw_usage); ++i) {
+        auto ev = psess.next_event(2s);
+        if (!ev) break;
+        if (const auto* t = std::get_if<realtime::Transcript>(&*ev)) { if (t->input) saw_in_tr = true; else saw_out_tr = true; }
+        else if (std::holds_alternative<realtime::AudioDelta>(*ev)) saw_out_aud = true;
+        else if (std::holds_alternative<realtime::LiveNotice>(*ev)) saw_notice = true;
+        else if (const auto* st = std::get_if<realtime::StatusUpdate>(&*ev); st && !st->terminal && st->usage) saw_usage = true;
+      }
+      CHECK(saw_in_tr && saw_out_aud && saw_out_tr && saw_notice && saw_usage && renewals.load() == 1);
+      CHECK(psess.send(realtime::Complete{}));
+      const auto p_out = ended_within(psess);
+      CHECK(p_out.error && p_out.error->reason == "runtime.realtime.lease_refused" && renewals.load() == 2);
+
+      // 2. Sideband session: no session.start, receives paused/resumed/reflected input audio, sends DTMF, no keepalive audio.
+      realtime::Setup sb;
+      sb.endpoint = realtime::Endpoint::OpenAILive;
+      sb.live_role = realtime::LiveRole::Sideband;
+      sb.session_id = "ls_sb_1";
+      sb.graceful_close = true;
+      realtime::Options sb_opts;
+      sb_opts.idle_keepalive_interval = 40ms;
+      sb_opts.idle_keepalive_chunk = 20ms;
+      const auto sb_before = received().size();
+      auto sbsess = opened(transport, dl, sb_opts, sb);
+      bool saw_pause = false, saw_resume = false, saw_reflected = false, saw_dtmf = false;
+      CHECK(sbsess.send(realtime::SendDtmf{"#", "d1"}));
+      for (int i = 0; i < 20 && !(saw_pause && saw_resume && saw_reflected && saw_dtmf); ++i) {
+        auto ev = sbsess.next_event(2s);
+        if (!ev) break;
+        if (const auto* ms = std::get_if<realtime::MediaState>(&*ev)) { if (ms->standby) saw_pause = true; else saw_resume = true; }
+        else if (const auto* a = std::get_if<realtime::AudioDelta>(&*ev); a && a->input) saw_reflected = true;
+        else if (const auto* te = std::get_if<realtime::TransportEvent>(&*ev); te && te->type == "transport.dtmf.sent") saw_dtmf = true;
+      }
+      CHECK(saw_pause && saw_resume && saw_reflected && saw_dtmf);
+      CHECK(!sbsess.next_event(120ms));
+      const auto sb_seen = received();
+      CHECK(std::count(sb_seen.begin() + static_cast<std::ptrdiff_t>(sb_before), sb_seen.end(), "session.start") == 0);
+      CHECK(std::count(sb_seen.begin() + static_cast<std::ptrdiff_t>(sb_before), sb_seen.end(), "session.input_audio.append") == 0);
+      sbsess.close();
+      (void)ended_within(sbsess);
+
+      // 3. Fork session: connects to /v1/live/sessions/{id}/fork and receives session.started.
+      realtime::Setup fk;
+      fk.endpoint = realtime::Endpoint::OpenAILive;
+      fk.live_role = realtime::LiveRole::Fork;
+      fk.session_id = "ls_fk_1";
+      auto fksess = opened(transport, dl, realtime::Options{}, fk);
+      CHECK(await<realtime::Ready>(fksess).has_value());
+      CHECK(fksess.send(realtime::Complete{}));
+      const auto fk_out = ended_within(fksess);
+      CHECK(!fk_out.error && fk_out.clean && fk_out.close_code == 1000);
+    }
+
     g_peer = nullptr;
     std::cout << "realtime session properties passed\n";
     return 0;

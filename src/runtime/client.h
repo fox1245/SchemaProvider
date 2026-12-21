@@ -22,6 +22,7 @@
 #include "codecs/tokens.h"
 #include "codecs/generations.h"
 #include "codecs/auth_tokens.h"
+#include "codecs/live_sessions.h"
 #include "descriptor/presets.h"
 #include "runtime/host.h"
 #include "runtime/policy.h"
@@ -264,6 +265,8 @@ inline tokens::Outcome typed_outcome(const sp::Outcome& outcome, const tokens::O
 inline generations::Outcome typed_outcome(const sp::Outcome& outcome, const generations::Outcome*) { return generations::typed(outcome); }
 inline auth_tokens::Outcome typed_outcome(const sp::Outcome& outcome, const auth_tokens::Outcome*) { return auth_tokens::typed(outcome); }
 inline auth_tokens::DeleteOutcome typed_outcome(const sp::Outcome& outcome, const auth_tokens::DeleteOutcome*) { return auth_tokens::typed_deleted(outcome); }
+inline live_sessions::SessionOutcome typed_outcome(const sp::Outcome& outcome, const live_sessions::SessionOutcome*) { return live_sessions::typed_session(outcome); }
+inline live_sessions::ActionOutcome typed_outcome(const sp::Outcome& outcome, const live_sessions::ActionOutcome*) { return live_sessions::typed_action(outcome); }
 }  // namespace detail
 // A started non-chat endpoint call. Like an Operation, destruction requests cancellation and detach relinquishes it;
 // join waits for the typed outcome, the one the callback received; like Operation::join it is refused at once, as a
@@ -481,6 +484,25 @@ class Client {
   auth_tokens::DeleteOutcome complete(PreparedEndpoint<auth_tokens::DeleteOutcome>);
   EndpointCall<auth_tokens::Outcome> start(PreparedEndpoint<auth_tokens::Outcome>, std::function<void(auth_tokens::Outcome)> on_outcome = {});
   EndpointCall<auth_tokens::DeleteOutcome> start(PreparedEndpoint<auth_tokens::DeleteOutcome>, std::function<void(auth_tokens::DeleteOutcome)> on_outcome = {});
+  // OpenAI GPT-Live HTTP REST endpoints (D8-rev3): WebRTC SDP create/fork, stored recording download, and SIP controls.
+  PreparedEndpoint<live_sessions::SessionOutcome> prepare(live_sessions::Create, RunOptions = {});
+  PreparedEndpoint<live_sessions::SessionOutcome> prepare(live_sessions::Fork, RunOptions = {});
+  PreparedEndpoint<jobs::DownloadOutcome> prepare(live_sessions::DownloadRecording, RunOptions = {});
+  PreparedEndpoint<live_sessions::ActionOutcome> prepare(live_sessions::Accept, RunOptions = {});
+  PreparedEndpoint<live_sessions::ActionOutcome> prepare(live_sessions::Reject, RunOptions = {});
+  PreparedEndpoint<live_sessions::ActionOutcome> prepare(live_sessions::Hangup, RunOptions = {});
+  PreparedEndpoint<live_sessions::ActionOutcome> prepare(live_sessions::Refer, RunOptions = {});
+  live_sessions::SessionOutcome complete(live_sessions::Create, RunOptions = {});
+  live_sessions::SessionOutcome complete(live_sessions::Fork, RunOptions = {});
+  jobs::DownloadOutcome complete(live_sessions::DownloadRecording, RunOptions = {});
+  live_sessions::ActionOutcome complete(live_sessions::Accept, RunOptions = {});
+  live_sessions::ActionOutcome complete(live_sessions::Reject, RunOptions = {});
+  live_sessions::ActionOutcome complete(live_sessions::Hangup, RunOptions = {});
+  live_sessions::ActionOutcome complete(live_sessions::Refer, RunOptions = {});
+  live_sessions::SessionOutcome complete(PreparedEndpoint<live_sessions::SessionOutcome>);
+  live_sessions::ActionOutcome complete(PreparedEndpoint<live_sessions::ActionOutcome>);
+  EndpointCall<live_sessions::SessionOutcome> start(PreparedEndpoint<live_sessions::SessionOutcome>, std::function<void(live_sessions::SessionOutcome)> on_outcome = {});
+  EndpointCall<live_sessions::ActionOutcome> start(PreparedEndpoint<live_sessions::ActionOutcome>, std::function<void(live_sessions::ActionOutcome)> on_outcome = {});
   Diagnostics diagnostics() const noexcept;
  private:
   explicit Client(std::shared_ptr<detail::ClientState>);

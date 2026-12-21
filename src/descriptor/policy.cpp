@@ -809,6 +809,8 @@ class PolicyLoader {
           // A realtime session (D8): the WebSocket path it connects to, plus live_interactions ephemeral auth tokens.
           if (endpoint == "realtime" && (shape == "google" || shape == "openai")) return {"connect"};
           if (endpoint == "live_interactions" && shape == "google") return {"connect", "create_auth_token", "delete_auth_token"};
+          if (endpoint == "live_sessions" && shape == "openai")
+            return {"connect", "attach", "fork_ws", "create", "fork", "content", "accept", "reject", "hangup", "refer"};
           if (endpoint == "files" && (shape == "anthropic" || shape == "openrouter")) return {"upload", "get", "list", "delete", "content"};
           // Batches: OpenAI reads results from its files, Anthropic serves them itself.
           if (endpoint == "batches" && shape == "openai") return {"submit", "get", "cancel"};
@@ -838,12 +840,16 @@ class PolicyLoader {
                  (endpoint == "transcription" && (operation == "transcribe" || operation == "translate")) ||
                  (endpoint == "videos" && operation == "submit") || (endpoint == "tokens" && operation == "count") ||
                  (endpoint == "realtime" && operation == "connect") ||
-                 (endpoint == "live_interactions" && operation == "connect");
+                 (endpoint == "live_interactions" && operation == "connect") ||
+                 (endpoint == "live_sessions" && operation == "connect");
         };
         const auto admitted = [&](std::string_view endpoint, std::string_view operation, EndpointBilling value) {
           if (value == EndpointBilling::Model) return names_model(endpoint, operation);
           if (value == EndpointBilling::Carried) return endpoint == "batches" && operation == "submit";
-          if (value == EndpointBilling::Unpriced) return endpoint == "stores";
+          if (value == EndpointBilling::Unpriced)
+            return endpoint == "stores" ||
+                   (endpoint == "live_sessions" &&
+                    (operation == "fork_ws" || operation == "create" || operation == "fork" || operation == "accept"));
           return value == EndpointBilling::None;
         };
         const auto billing_value = [](Value v) {
@@ -993,7 +999,7 @@ class PolicyLoader {
             }
           }
           // A realtime session (D8) pins the formats of its audio and names the close codes that report a failure.
-          const bool is_realtime = fact.endpoint == "realtime" || fact.endpoint == "live_interactions";
+          const bool is_realtime = fact.endpoint == "realtime" || fact.endpoint == "live_interactions" || fact.endpoint == "live_sessions";
           if (!is_realtime && (e.get("audio").valid() || e.get("close_codes").valid()))
             fail("/endpoints", "audio formats and close codes on realtime endpoints only");
           if (!is_realtime && e.get("output_cap").valid()) fail("/endpoints/output_cap", "an output cap on realtime endpoints only");

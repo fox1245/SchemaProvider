@@ -639,6 +639,17 @@
      "billing":{"connect":"model","create_auth_token":"none","delete_auth_token":"none"},
      "auth":"x-goog-api-key",
      "audio":{"input":[{"mime":"audio/pcm;rate=16000","rate":16000,"sample_bytes":2}],"output":[{"mime":"audio/pcm;rate=24000","rate":24000,"sample_bytes":2}]},
-     "close_codes":[{"code":1007,"status":400}]}
+     "close_codes":[{"code":1007,"status":400}]},
+    {"endpoint":"live_sessions","shape":"openai","origins":["https://api.openai.com"],
+     "paths":{"connect":"/v1/live/sessions","attach":"/v1/live/sessions/{id}/attach","fork_ws":"/v1/live/sessions/{id}/fork",
+              "create":"/v1/live/sessions","fork":"/v1/live/sessions/{id}/fork","content":"/v1/live/sessions/{id}/content",
+              "accept":"/v1/live/sessions/{id}/accept","reject":"/v1/live/sessions/{id}/reject",
+              "hangup":"/v1/live/sessions/{id}/hangup","refer":"/v1/live/sessions/{id}/refer"},
+     "billing":{"connect":"model","attach":"none","fork_ws":"unpriced","create":"unpriced","fork":"unpriced",
+                "content":"none","accept":"unpriced","reject":"none","hangup":"none","refer":"none"},
+     "charge_on_accept":true,
+     "audio":{"input":[{"mime":"audio/pcm;rate=24000","rate":24000,"sample_bytes":2},{"mime":"audio/pcm;rate=16000","rate":16000,"sample_bytes":2},{"mime":"audio/pcmu","rate":8000,"sample_bytes":1},{"mime":"audio/pcma","rate":8000,"sample_bytes":1}],
+              "output":[{"mime":"audio/pcm;rate=24000","rate":24000,"sample_bytes":2},{"mime":"audio/pcm;rate=16000","rate":16000,"sample_bytes":2},{"mime":"audio/pcmu","rate":8000,"sample_bytes":1},{"mime":"audio/pcma","rate":8000,"sample_bytes":1}]},
+     "close_codes":[{"code":3000,"status":401}]}
   ]
 }

@@ -481,11 +481,11 @@ void admitted_options() {
 // 3 stream, 4 max_output_tokens) at whose pointer the descriptor was refused; a dash admits it.
 constexpr std::string_view recorded_names[] = {
     "access_programs", "agent", "agent_config", "allowed_callers", "allowed_domains", "aspect_ratio", "assets", "audio",
-    "background", "batch", "blocked_domains", "cache_control", "cachedContent", "cached_content", "citations",
-    "compaction", "completion_window", "container", "contents", "context_management", "conversation", "description",
+    "background", "batch", "blocked_domains", "cache_control", "cachedContent", "cached_content", "citations", "client",
+    "compaction", "completion_window", "container", "contents", "context_management", "conversation", "delegation", "description",
     "diagnostics", "dimensions", "documents", "duration", "encoding_format", "endpoint", "environment", "event_type",
     "expires_after", "extensions", "file", "frame_images", "function_call", "functions", "generate_audio",
-    "generationConfig", "generation_config", "id", "image_config", "images", "include", "include_reasoning",
+    "generationConfig", "generation_config", "id", "idle_timeout_s", "image_config", "images", "include", "include_reasoning",
     "inference_geo", "input", "inputAudioTranscription", "input_audio", "input_file_id", "input_mode", "input_references",
     "input_schema", "input_type", "instructions", "language", "max_completion_tokens", "max_content_tokens",
     "max_output_tokens", "max_tokens", "max_tool_calls", "max_uses", "mcp_servers", "messages", "metadata",
@@ -493,11 +493,11 @@ constexpr std::string_view recorded_names[] = {
     "output_format", "output_modalities", "parallel_tool_calls", "partial_images", "plugins",
     "previous_interaction_id", "previous_response_id", "prompt", "prompt_cache_key", "provider", "purpose",
     "quality", "query", "questions", "reasoning", "reasoning_effort", "requests", "resolution", "response_format",
-    "response_modalities", "safetySettings", "safety_settings", "serviceTier", "service_tier", "sessionResumption",
-    "size", "speed", "state", "stop", "stop_sequences", "store", "stream", "stream_format", "stream_options",
+    "response_modalities", "safetySettings", "safety_identifier", "safety_settings", "serviceTier", "service_tier", "sessionResumption",
+    "size", "speech_eagerness", "speed", "state", "stop", "stop_sequences", "store", "stream", "stream_format", "stream_options",
     "system", "systemInstruction", "system_instruction", "temperature", "text", "thinking", "toolConfig",
-    "tool_choice", "tool_config", "tools", "top_k", "top_n", "top_p", "truncation", "type", "usage", "user_location",
-    "voice",
+    "tool_choice", "tool_config", "tools", "top_k", "top_n", "top_p", "triggers", "truncation", "type", "usage", "user_location",
+    "voice", "wake_policy",
 };
 constexpr std::string_view recorded_answers[] = {
     "openai.chat audio ext=R bind=1234",
@@ -783,6 +783,19 @@ constexpr std::string_view recorded_answers[] = {
     "endpoint:live_interactions store",
     "endpoint:live_interactions system_instruction",
     "endpoint:live_interactions tools",
+    "endpoint:live_sessions audio",
+    "endpoint:live_sessions client",
+    "endpoint:live_sessions delegation",
+    "endpoint:live_sessions idle_timeout_s",
+    "endpoint:live_sessions input",
+    "endpoint:live_sessions instructions",
+    "endpoint:live_sessions model",
+    "endpoint:live_sessions safety_identifier",
+    "endpoint:live_sessions speech_eagerness",
+    "endpoint:live_sessions store",
+    "endpoint:live_sessions triggers",
+    "endpoint:live_sessions type",
+    "endpoint:live_sessions wake_policy",
     "tool:anthropic.messages allowed_callers",
     "tool:anthropic.messages allowed_domains",
     "tool:anthropic.messages blocked_domains",
@@ -802,7 +815,8 @@ constexpr std::string_view recorded_answers[] = {
 };
 constexpr std::string_view binding_slots[] = {"model", "messages", "stream", "max_output_tokens"};
 constexpr std::string_view recorded_endpoints[] = {"images", "decisions", "embeddings", "rerank", "moderation", "speech",
-                                                   "transcription", "videos", "files", "realtime", "batches", "live_interactions"};
+                                                   "transcription", "videos", "files", "realtime", "batches", "live_interactions",
+                                                   "live_sessions"};
 constexpr std::string_view recorded_families[] = {"openai.chat", "anthropic.messages", "openai.responses", "google.generate", "google.interactions"};
 
 // A policy refusal at `pointer` is the answer "refused"; a loaded policy is "admitted"; any other refusal is a defect of the record.

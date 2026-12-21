@@ -1,5 +1,6 @@
 #include "codecs/realtime.h"
 #include "codecs/endpoint.h"
+#include "codecs/live_sessions.h"
 #include "codecs/reason.h"
 #include "codecs/served_model.h"
 #include "core/media.h"
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <set>
 
 namespace sp::realtime {
 namespace {
@@ -43,8 +45,11 @@ std::optional<Count> counter(json::Value value) {
   if (!value.is_uint()) return std::nullopt;
   return Count{value.as_uint(), Evidence::Reported};
 }
-const descriptor::EndpointFact* fact_of(const descriptor::ValidatedDescriptor& descriptor) {
-  const std::string_view endpoint = descriptor.family() == "google.interactions" ? "live_interactions" : "realtime";
+const descriptor::EndpointFact* fact_of(const descriptor::ValidatedDescriptor& descriptor,
+                                          Endpoint selected = Endpoint::Auto) {
+  const std::string_view endpoint = selected == Endpoint::OpenAILive
+                                        ? "live_sessions"
+                                        : (descriptor.family() == "google.interactions" ? "live_interactions" : "realtime");
   return descriptor.policy()->endpoint(endpoint, descriptor.base_url());
 }
 // The format of `formats` a setup names; the first when it names none.
@@ -763,6 +768,7 @@ class GoogleLiveInteractionsCodec final : public FormatCodec {
                                         ",\"is_error\":" + (result->is_error ? "true}" : "false}")}};
     }
     if (const auto* update = std::get_if<UpdateConfig>(&command)) {
+      if (update->delegation || update->triggers) return unsupported(reason::realtime_request::command_unsupported);
       if (!update->instructions && !update->tools) return bad(reason::realtime_request::update_config_empty);
       const std::size_t limit = descriptor_.policy()->resources().request_bytes;
       std::string out = "{\"event_type\":\"interaction.update\"";
@@ -950,6 +956,522 @@ class GoogleLiveInteractionsCodec final : public FormatCodec {
   std::map<std::string, std::string> stream_mimes_;
   std::map<std::string, TranscriptStream> transcripts_;
 };
+
+// OpenAI GPT-Live (`/v1/live/sessions`, `/attach`, `/fork`): turnless full-duplex protocol (D8-rev3).
+// Transport-free codec reusable over WebSocket or host-supplied WebRTC DataChannels.
+std::optional<std::uint64_t> optional_u64(json::Value value) {
+  return value.is_uint() ? std::optional<std::uint64_t>(value.as_uint()) : std::nullopt;
+}
+struct ParsedSeconds {
+  double raw = 0.0;
+  std::uint64_t ceiled = 0;
+};
+std::optional<ParsedSeconds> parse_nonnegative_seconds(json::Value value, Usage& out, std::string_view name) {
+  if (!value.valid() || value.is_null()) return std::nullopt;
+  constexpr double exact_limit = static_cast<double>(std::uint64_t{1} << std::numeric_limits<double>::digits);
+  if (value.is_uint()) {
+    const auto u = value.as_uint();
+    return ParsedSeconds{static_cast<double>(u), u};
+  }
+  if (value.is_number()) {
+    const double number = value.as_double();
+    if (std::isfinite(number) && number >= 0.0 && number < exact_limit) {
+      return ParsedSeconds{number, static_cast<std::uint64_t>(std::ceil(number))};
+    }
+  }
+  out.quality = UsageQuality::Inconsistent;
+  out.conflicts.push_back({std::string(name), "usage seconds must be a non-negative finite number"});
+  return std::nullopt;
+}
+Usage openai_live_usage(json::Value usage, bool final) {
+  Usage value;
+  const auto total_s = parse_nonnegative_seconds(usage.get("seconds"), value, "seconds");
+  const auto active_s = parse_nonnegative_seconds(usage.get("active_seconds"), value, "active_seconds");
+  const auto paused_s = parse_nonnegative_seconds(usage.get("paused_seconds"), value, "paused_seconds");
+  // Map strictly onto `total_audio_seconds` / `total_standby_seconds` (never `seconds`) so `pricing.cpp`
+  // never double-counts duration alongside `item:second[mode=...]`.
+  if (active_s && paused_s) {
+    if (total_s && (std::abs((active_s->raw + paused_s->raw) - total_s->raw) > 1e-6 ||
+                    active_s->ceiled > std::numeric_limits<std::uint64_t>::max() - paused_s->ceiled)) {
+      value.quality = UsageQuality::Inconsistent;
+      value.conflicts.push_back({"seconds", "active_seconds plus paused_seconds differs from seconds"});
+    }
+    value.extra["total_audio_seconds"] = Count{active_s->ceiled, Evidence::Reported};
+    value.extra["total_standby_seconds"] = Count{paused_s->ceiled, Evidence::Reported};
+  } else if (active_s || paused_s) {
+    if (total_s) {
+      value.quality = UsageQuality::Inconsistent;
+      value.conflicts.push_back({"seconds", "partial active_seconds/paused_seconds breakdown cannot be reconciled with seconds"});
+      value.extra["total_audio_seconds"] = Count{total_s->ceiled, Evidence::Reported};
+    } else if (active_s) {
+      value.extra["total_audio_seconds"] = Count{active_s->ceiled, Evidence::Reported};
+    } else {
+      value.extra["total_standby_seconds"] = Count{paused_s->ceiled, Evidence::Reported};
+    }
+  } else if (total_s) {
+    value.extra["total_audio_seconds"] = Count{total_s->ceiled, Evidence::Reported};
+  }
+  value.stage = final ? UsageStage::Final : UsageStage::Partial;
+  return value;
+}
+bool valid_dtmf(std::string_view key) noexcept {
+  if (key.size() != 1) return false;
+  const char c = key[0];
+  return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'D') || c == '*' || c == '#';
+}
+std::optional<Error> validate_openai_live_setup(const descriptor::ValidatedDescriptor& descriptor,
+                                                const descriptor::EndpointFact& fact,
+                                                const Setup& setup) {
+  if (setup.output.empty()) return bad(reason::realtime_request::transcription_setup_invalid);
+  if (setup.resume) return unsupported(reason::realtime_request::resume_unsupported);
+  if (!setup.turn_detection) return unsupported(reason::realtime_request::turn_detection_unsupported);
+  if (!setup.tools.empty() || !setup.transcription_model.empty())
+    return bad(reason::realtime_request::live_setup_invalid);
+  if (!setup.input_audio.empty() && !setup.output_audio.empty() && setup.input_audio != setup.output_audio)
+    return bad(reason::realtime_request::audio_format_invalid);
+  const std::string_view chosen_mime = !setup.input_audio.empty() ? std::string_view(setup.input_audio) : std::string_view(setup.output_audio);
+  if (!format_of(fact.audio_input, chosen_mime) || !format_of(fact.audio_output, chosen_mime))
+    return bad(reason::realtime_request::audio_format_invalid);
+  if (setup.start_event_id && !live_sessions::detail::valid_event_id(*setup.start_event_id))
+    return bad(reason::realtime_request::event_id_invalid);
+
+  const std::size_t req_limit = descriptor.policy()->resources().request_bytes;
+  if (setup.live_role == LiveRole::Sideband) {
+    if (!setup.session_id || !live_sessions::detail::valid_session_id(*setup.session_id))
+      return bad(reason::realtime_request::session_id_invalid);
+    if (!setup.model.empty() || !setup.instructions.empty() || !setup.voice.empty() || setup.voice_id ||
+        setup.speech_eagerness || setup.safety_identifier || setup.delegation || setup.triggers ||
+        setup.initial_input || setup.client_config || setup.store || setup.start_event_id || setup.extensions)
+      return bad(reason::realtime_request::live_setup_invalid);
+    return std::nullopt;
+  }
+  if (setup.live_role == LiveRole::Fork) {
+    if (!setup.session_id || !live_sessions::detail::valid_session_id(*setup.session_id))
+      return bad(reason::realtime_request::session_id_invalid);
+    if (!setup.model.empty() || setup.graceful_close || !setup.instructions.empty() || !setup.voice.empty() ||
+        setup.voice_id || setup.speech_eagerness || setup.safety_identifier || setup.triggers || setup.initial_input)
+      return bad(reason::realtime_request::live_setup_invalid);
+    if (setup.delegation && !live_sessions::detail::valid_delegation_doc(*setup.delegation, true))
+      return bad(reason::realtime_request::delegation_invalid);
+    if (setup.client_config && !setup.client_config->root().is_object())
+      return bad(reason::realtime_request::client_config_invalid);
+    return std::nullopt;
+  }
+  // Primary
+  if (setup.session_id || setup.graceful_close) return bad(reason::realtime_request::live_setup_invalid);
+  if (!token(setup.model)) return bad(reason::realtime_request::model_invalid);
+  if (setup.instructions.size() > req_limit) return bad(reason::realtime_request::setup_bounds);
+  if (!setup.voice.empty() && setup.voice_id) return bad(reason::realtime_request::voice_invalid);
+  if (setup.voice.size() > 128) return bad(reason::realtime_request::voice_invalid);
+  if (setup.voice_id && (setup.voice_id->empty() || setup.voice_id->size() > 128))
+    return bad(reason::realtime_request::voice_invalid);
+  if (setup.speech_eagerness && !live_sessions::detail::valid_speech_eagerness(*setup.speech_eagerness))
+    return bad(reason::realtime_request::speech_eagerness_invalid);
+  if (setup.safety_identifier && (setup.safety_identifier->empty() || setup.safety_identifier->size() > 256))
+    return bad(reason::realtime_request::setup_bounds);
+  if (setup.delegation && !live_sessions::detail::valid_delegation_doc(*setup.delegation, false))
+    return bad(reason::realtime_request::delegation_invalid);
+  if (setup.triggers && !setup.triggers->root().is_array())
+    return bad(reason::realtime_request::triggers_invalid);
+  if (setup.initial_input && (!setup.initial_input->root().is_array() || setup.initial_input->root().size() > 128))
+    return bad(reason::realtime_request::initial_input_invalid);
+  if (setup.client_config && !setup.client_config->root().is_object())
+    return bad(reason::realtime_request::client_config_invalid);
+  return std::nullopt;
+}
+class OpenAILiveCodec final : public FormatCodec {
+ public:
+  OpenAILiveCodec(const descriptor::ValidatedDescriptor& descriptor, const descriptor::EndpointFact& fact,
+                  LiveRole role, SemanticLimits limits)
+      : FormatCodec(descriptor, fact, limits), fact_(&fact), role_(role) {}
+  std::variant<std::vector<Frame>, Error> open(const Setup& setup) override {
+    if (auto err = validate_openai_live_setup(descriptor_, fact_ref(setup), setup)) return *err;
+    if (setup.extensions) {
+      if (!fact_options()) return unsupported(reason::realtime_request::options_not_admitted);
+      if (!setup.extensions->root().is_object() || descriptor::check_value(*fact_options(), setup.extensions->root()))
+        return bad(reason::realtime_request::options_invalid);
+    }
+    const std::string_view chosen = !setup.input_audio.empty() ? std::string_view(setup.input_audio) : std::string_view(setup.output_audio);
+    const auto* fmt = format_of(inputs_, chosen);
+    if (!fmt) return bad(reason::realtime_request::audio_format_invalid);
+    requested_ = setup.model;
+    input_ = *fmt;
+    output_ = *fmt;
+    if (role_ == LiveRole::Sideband) return std::vector<Frame>{};
+
+    const auto& resources = descriptor_.policy()->resources();
+    std::string out;
+    json::BoundedWriter w({resources.request_bytes, resources.json_depth}, &out);
+    w.raw("{\"type\":\"session.start\"");
+    if (setup.start_event_id) w.raw(",\"event_id\":").quoted(*setup.start_event_id);
+    w.raw(",\"session\":{");
+    bool first = true;
+    const auto sep = [&]() {
+      if (!first) w.raw(",");
+      first = false;
+    };
+    if (role_ == LiveRole::Fork) {
+      if (!chosen.empty()) {
+        sep();
+        w.raw("\"audio\":{\"format\":").raw(live_wire_format(input_)).raw("}");
+      }
+      if (setup.client_config) { sep(); w.raw("\"client\":").value(setup.client_config->root(), 2); }
+      if (setup.delegation) { sep(); w.raw("\"delegation\":").value(setup.delegation->root(), 2); }
+      if (setup.store) { sep(); w.raw("\"store\":").raw(*setup.store ? "true" : "false"); }
+    } else {
+      sep();
+      w.raw("\"model\":").quoted(setup.model);
+      sep();
+      w.raw("\"audio\":{\"format\":").raw(live_wire_format(input_));
+      if (!setup.voice.empty()) w.raw(",\"output\":{\"voice\":").quoted(setup.voice).raw("}");
+      else if (setup.voice_id) w.raw(",\"output\":{\"voice\":{\"id\":").quoted(*setup.voice_id).raw("}}");
+      w.raw("}");
+      if (!setup.instructions.empty()) { sep(); w.raw("\"instructions\":").quoted(setup.instructions); }
+      if (setup.store) { sep(); w.raw("\"store\":").raw(*setup.store ? "true" : "false"); }
+      if (setup.speech_eagerness) { sep(); w.raw("\"speech_eagerness\":").quoted(*setup.speech_eagerness); }
+      if (setup.safety_identifier) { sep(); w.raw("\"safety_identifier\":").quoted(*setup.safety_identifier); }
+      if (setup.delegation) { sep(); w.raw("\"delegation\":").value(setup.delegation->root(), 2); }
+      if (setup.triggers) { sep(); w.raw("\"triggers\":").value(setup.triggers->root(), 2); }
+      if (setup.initial_input) { sep(); w.raw("\"input\":").value(setup.initial_input->root(), 2); }
+      if (setup.client_config) { sep(); w.raw("\"client\":").value(setup.client_config->root(), 2); }
+    }
+    if (setup.extensions) {
+      for (auto member : setup.extensions->root().members()) {
+        sep();
+        w.quoted(member.key).raw(":").value(member.value, 2);
+      }
+    }
+    w.raw("}}");
+    if (!w.ok()) return bad(reason::realtime_request::setup_bounds);
+    return std::vector<Frame>{{false, std::move(out)}};
+  }
+  std::variant<std::vector<Frame>, Error> encode(const Command& command) override {
+    const auto opt_event_id = [&](const std::optional<std::string>& id) -> std::optional<Error> {
+      if (id && !live_sessions::detail::valid_event_id(*id)) return bad(reason::realtime_request::event_id_invalid);
+      return std::nullopt;
+    };
+    const auto append_event_id = [](std::string& out, const std::optional<std::string>& id) {
+      if (id) out += ",\"event_id\":" + json::quote(*id);
+    };
+    if (const auto* audio = std::get_if<Audio>(&command)) {
+      if (role_ == LiveRole::Sideband) return unsupported(reason::realtime_request::role_command_unsupported);
+      return std::vector<Frame>{{false, "{\"type\":\"session.input_audio.append\",\"audio\":\"" + base64_encode(audio->pcm) + "\"}"}};
+    }
+    if (const auto* mute = std::get_if<InputAudioMute>(&command)) {
+      if (auto err = opt_event_id(mute->event_id)) return *err;
+      std::string out = std::string("{\"type\":\"") + (mute->muted ? "session.input_audio.mute\"" : "session.input_audio.unmute\"");
+      append_event_id(out, mute->event_id);
+      return std::vector<Frame>{{false, out + "}"}};
+    }
+    if (const auto* fixture = std::get_if<PlayAudioFixture>(&command)) {
+      if (auto err = opt_event_id(fixture->event_id)) return *err;
+      // Mono 24 kHz PCM16LE, max 30 seconds = 24000 * 2 * 30 = 1,440,000 bytes.
+      constexpr std::size_t max_fixture_bytes = 24000u * 2u * 30u;
+      if (fixture->pcm.empty() || (fixture->pcm.size() & 1u) != 0 || fixture->pcm.size() > max_fixture_bytes)
+        return bad(reason::realtime_request::fixture_audio_invalid);
+      std::string out = "{\"type\":\"session.output_audio.fixture.play\",\"audio\":\"" + base64_encode(fixture->pcm) + "\"";
+      append_event_id(out, fixture->event_id);
+      out.push_back('}');
+      if (out.size() > descriptor_.policy()->resources().request_bytes)
+        return refusal(ErrorKind::ResourceLimit, reason::realtime_request::setup_bounds);
+      return std::vector<Frame>{{false, std::move(out)}};
+    }
+    if (const auto* ctx = std::get_if<AppendContext>(&command)) {
+      if (auto err = opt_event_id(ctx->event_id)) return *err;
+      if (ctx->content.empty())
+        return bad(reason::realtime_request::context_content_invalid);
+      if (ctx->delegation_id && !live_sessions::detail::valid_event_id(*ctx->delegation_id))
+        return bad(reason::realtime_request::event_id_invalid);
+      std::string_view type = "session.commentary.append";
+      if (ctx->kind == ContextKind::Thinking) type = "session.thinking.append";
+      else if (ctx->kind == ContextKind::Instructions) type = "session.instructions.append";
+      const auto& resources = descriptor_.policy()->resources();
+      std::string out;
+      json::BoundedWriter w({resources.request_bytes, resources.json_depth}, &out);
+      w.raw("{\"type\":").quoted(type).raw(",\"content\":").quoted(ctx->content).raw(",\"delegation_id\":");
+      if (ctx->delegation_id) w.quoted(*ctx->delegation_id);
+      else w.raw("null");
+      if (ctx->event_id) w.raw(",\"event_id\":").quoted(*ctx->event_id);
+      w.raw("}");
+      if (!w.ok()) return bad(reason::realtime_request::context_content_invalid);
+      return std::vector<Frame>{{false, std::move(out)}};
+    }
+    if (const auto* update = std::get_if<UpdateConfig>(&command)) {
+      if (auto err = opt_event_id(update->event_id)) return *err;
+      if (update->instructions || update->tools || (!update->delegation && !update->triggers))
+        return bad(reason::realtime_request::live_setup_invalid);
+      if (update->delegation) {
+        const auto d = update->delegation->root();
+        if (!d.is_object() || !d.get("type").is_string())
+          return bad(reason::realtime_request::delegation_invalid);
+        const auto dtype = d.get("type").as_string();
+        if (dtype != "client" && dtype != "responses" && dtype != "decisions")
+          return bad(reason::realtime_request::delegation_invalid);
+        if (role_ == LiveRole::Fork && dtype != "responses")
+          return bad(reason::realtime_request::delegation_invalid);
+        if (dtype == "responses") {
+          const auto r = d.get("responses");
+          if (r.valid() && !r.is_null() && !r.is_object())
+            return bad(reason::realtime_request::delegation_invalid);
+        }
+        if (dtype == "decisions") {
+          const auto dec = d.get("decisions");
+          if (dec.valid() && !dec.is_null() && !dec.is_object())
+            return bad(reason::realtime_request::delegation_invalid);
+        }
+      }
+      if (update->triggers && !update->triggers->root().is_array())
+        return bad(reason::realtime_request::triggers_invalid);
+      const auto& resources = descriptor_.policy()->resources();
+      std::string out;
+      json::BoundedWriter w({resources.request_bytes, resources.json_depth}, &out);
+      w.raw("{\"type\":\"session.update\"");
+      if (update->event_id) w.raw(",\"event_id\":").quoted(*update->event_id);
+      w.raw(",\"session\":{");
+      bool first = true;
+      if (update->delegation) { w.raw("\"delegation\":").value(update->delegation->root(), 2); first = false; }
+      if (update->triggers) { if (!first) w.raw(","); w.raw("\"triggers\":").value(update->triggers->root(), 2); }
+      w.raw("}}");
+      if (!w.ok()) return bad(reason::realtime_request::setup_bounds);
+      return std::vector<Frame>{{false, std::move(out)}};
+    }
+    if (const auto* dec = std::get_if<CreateDecision>(&command)) {
+      if (!live_sessions::detail::valid_event_id(dec->event_id)) return bad(reason::realtime_request::event_id_invalid);
+      if (decision_event_ids_.contains(dec->event_id)) return bad(reason::realtime_request::decision_event_id_duplicate);
+      constexpr std::size_t kMaxDecisionEventIds = 4096;
+      if (decision_event_ids_.size() >= kMaxDecisionEventIds)
+        return refusal(ErrorKind::ResourceLimit, reason::realtime_request::setup_bounds);
+      decision_event_ids_.insert(dec->event_id);
+      return std::vector<Frame>{{false, "{\"type\":\"decision.create\",\"event_id\":" + json::quote(dec->event_id) + "}"}};
+    }
+    if (const auto* item = std::get_if<CreateDecisionItem>(&command)) {
+      if (auto err = opt_event_id(item->event_id)) return *err;
+      if (!item->item || !item->item->root().is_object()) return bad(reason::realtime_request::item_invalid);
+      const auto& resources = descriptor_.policy()->resources();
+      std::string out;
+      json::BoundedWriter w({resources.request_bytes, resources.json_depth}, &out);
+      w.raw("{\"type\":\"decision.item.create\",\"item\":").value(item->item->root(), 1);
+      if (item->event_id) w.raw(",\"event_id\":").quoted(*item->event_id);
+      w.raw("}");
+      if (!w.ok()) return refusal(ErrorKind::ResourceLimit, reason::realtime_request::setup_bounds);
+      return std::vector<Frame>{{false, std::move(out)}};
+    }
+    if (const auto* del = std::get_if<DeleteDecisionItem>(&command)) {
+      if (auto err = opt_event_id(del->event_id)) return *err;
+      if (!live_sessions::detail::valid_event_id(del->item_id)) return bad(reason::realtime_request::item_id_invalid);
+      std::string out = "{\"type\":\"decision.item.delete\",\"item_id\":" + json::quote(del->item_id);
+      append_event_id(out, del->event_id);
+      return std::vector<Frame>{{false, out + "}"}};
+    }
+    if (const auto* item = std::get_if<CreateResponseItem>(&command)) {
+      if (auto err = opt_event_id(item->event_id)) return *err;
+      if (!item->item || !item->item->root().is_object()) return bad(reason::realtime_request::item_invalid);
+      const auto& resources = descriptor_.policy()->resources();
+      std::string out;
+      json::BoundedWriter w({resources.request_bytes, resources.json_depth}, &out);
+      w.raw("{\"type\":\"response.item.create\",\"item\":").value(item->item->root(), 1);
+      if (item->event_id) w.raw(",\"event_id\":").quoted(*item->event_id);
+      w.raw("}");
+      if (!w.ok()) return refusal(ErrorKind::ResourceLimit, reason::realtime_request::setup_bounds);
+      return std::vector<Frame>{{false, std::move(out)}};
+    }
+    if (const auto* result = std::get_if<ToolResult>(&command)) {
+      if (!token(result->call_id)) return bad(reason::realtime_request::tool_result_invalid);
+      if (result->output && !result->output->root().valid()) return bad(reason::realtime_request::tool_result_invalid);
+      const auto& resources = descriptor_.policy()->resources();
+      std::string out;
+      json::BoundedWriter w({resources.request_bytes, resources.json_depth}, &out);
+      w.raw("{\"type\":\"response.item.create\",\"item\":{\"type\":\"function_call_output\",\"call_id\":")
+          .quoted(result->call_id).raw(",\"output\":");
+      if (result->output) w.quoted_json(result->output->root());
+      else w.raw("\"{}\"");
+      w.raw("}}");
+      if (!w.ok()) return refusal(ErrorKind::ResourceLimit, reason::realtime_request::setup_bounds);
+      return std::vector<Frame>{{false, std::move(out)}};
+    }
+    if (const auto* respond = std::get_if<Respond>(&command)) {
+      if (auto err = opt_event_id(respond->event_id)) return *err;
+      std::string out = "{\"type\":\"response.create\"";
+      append_event_id(out, respond->event_id);
+      return std::vector<Frame>{{false, out + "}"}};
+    }
+    if (const auto* complete = std::get_if<Complete>(&command)) {
+      if (auto err = opt_event_id(complete->event_id)) return *err;
+      std::string out = "{\"type\":\"session.close\"";
+      append_event_id(out, complete->event_id);
+      return std::vector<Frame>{{false, out + "}"}};
+    }
+    if (const auto* dtmf = std::get_if<SendDtmf>(&command)) {
+      if (role_ != LiveRole::Sideband) return unsupported(reason::realtime_request::role_command_unsupported);
+      if (auto err = opt_event_id(dtmf->event_id)) return *err;
+      if (!valid_dtmf(dtmf->key)) return bad(reason::realtime_request::dtmf_invalid);
+      std::string out = "{\"type\":\"transport.dtmf.send\",\"event\":" + json::quote(dtmf->key);
+      append_event_id(out, dtmf->event_id);
+      return std::vector<Frame>{{false, out + "}"}};
+    }
+    if (std::holds_alternative<VideoFrame>(command)) return unsupported(reason::realtime_request::video_unsupported);
+    return unsupported(reason::realtime_request::command_unsupported);
+  }
+  std::variant<std::vector<Event>, Error> decode(bool, std::string_view data) override {
+    auto wire = document(data, limits_);
+    if (!wire || !wire->root().is_object() || !wire->root().get("type").is_string())
+      return reject(ErrorKind::ProtocolCorrupt, reason::realtime::message_invalid);
+    const auto root = wire->root();
+    const auto type = root.get("type").as_string();
+    std::vector<Event> events;
+    if (type == "session.started") {
+      const auto session = root.get("session");
+      if (session.is_object()) {
+        if (const auto model = session.get("model"); model.is_string()) reported_ = std::string(model.as_string());
+        events.push_back(Ready{text_of(session.get("id")), optional_u64(session.get("expires_at")),
+                               document(session.dump(), limits_)});
+      } else {
+        events.push_back(Ready{});
+      }
+    } else if (type == "session.updated") {
+      const auto session = root.get("session");
+      StatusUpdate update;
+      update.interaction_id = session.is_object() ? text_of(session.get("id")) : std::string();
+      update.status = session.is_object() ? text_of(session.get("status")) : std::string();
+      update.event_id = text_of(root.get("event_id"));
+      update.raw = wire;
+      events.push_back(std::move(update));
+    } else if (type == "session.paused") {
+      events.push_back(MediaState{true, "paused"});
+    } else if (type == "session.resumed") {
+      events.push_back(MediaState{false, "resumed"});
+    } else if (type == "session.usage.updated") {
+      StatusUpdate update;
+      update.event_id = text_of(root.get("event_id"));
+      update.status = "active";
+      if (const auto usage = root.get("usage"); usage.is_object()) update.usage = openai_live_usage(usage, false);
+      if (const auto cw = root.get("context_window").get("usage_ratio");
+          cw.is_number() && std::isfinite(cw.as_double()) && cw.as_double() >= 0.0)
+        update.context_window_usage_ratio = cw.as_double();
+      update.raw = wire;
+      events.push_back(std::move(update));
+    } else if (type == "session.closed") {
+      const auto session = root.get("session");
+      StatusUpdate update;
+      update.interaction_id = session.is_object() ? text_of(session.get("id")) : std::string();
+      update.status = text_of(root.get("reason"));
+      update.event_id = text_of(root.get("event_id"));
+      if (const auto usage = root.get("usage"); usage.is_object()) update.usage = openai_live_usage(usage, true);
+      update.terminal = true;
+      update.raw = wire;
+      events.push_back(std::move(update));
+    } else if (type == "session.output_audio.delta") {
+      std::string pcm;
+      if (!base64_decode(text_of(root.get("delta")), pcm))
+        return reject(ErrorKind::ProtocolCorrupt, reason::realtime::audio_not_base64);
+      events.push_back(AudioDelta{std::move(pcm), output_.mime, {}, false,
+                                  optional_u64(root.get("start_ms")), optional_u64(root.get("end_ms"))});
+    } else if (type == "session.input_audio.append") {
+      std::string pcm;
+      if (!base64_decode(text_of(root.get("audio")), pcm))
+        return reject(ErrorKind::ProtocolCorrupt, reason::realtime::audio_not_base64);
+      // Reflected sideband input audio is always mono PCM16LE at 24 kHz.
+      events.push_back(AudioDelta{std::move(pcm), "audio/pcm;rate=24000", {}, true, std::nullopt, std::nullopt});
+    } else if (type == "session.input_transcript.delta" || type == "session.output_transcript.delta") {
+      const bool input = type == "session.input_transcript.delta";
+      events.push_back(Transcript{input, text_of(root.get("delta")), true, {}, {}, false, false,
+                                  optional_u64(root.get("start_ms")), optional_u64(root.get("end_ms")),
+                                  text_of(root.get("event_id"))});
+    } else if (type == "session.delegation.created") {
+      const auto d = root.get("delegation");
+      DelegationCreated ev;
+      ev.id = d.is_object() ? text_of(d.get("id")) : std::string();
+      ev.target = d.is_object() ? text_of(d.get("target")) : std::string();
+      ev.response_id = d.is_object() ? text_of(d.get("response_id")) : std::string();
+      ev.event_id = text_of(root.get("event_id"));
+      ev.client_event_id = text_of(root.get("client_event_id"));
+      ev.offset_ms = optional_u64(root.get("offset_ms")).value_or(0);
+      events.push_back(std::move(ev));
+    } else if (type == "response.event") {
+      const auto inner = root.get("event");
+      DelegatedResponseEvent ev;
+      ev.delegation_id = text_of(root.get("delegation_id"));
+      ev.event_id = text_of(root.get("event_id"));
+      ev.client_event_id = text_of(root.get("client_event_id"));
+      if (inner.is_object()) {
+        ev.event_type = text_of(inner.get("type"));
+        ev.event = document(inner.dump(), limits_);
+      }
+      events.push_back(std::move(ev));
+    } else if (type == "decision.event") {
+      const auto inner = root.get("event");
+      DelegatedDecisionEvent ev;
+      ev.delegation_id = text_of(root.get("delegation_id"));
+      ev.trigger_id = text_of(root.get("trigger_id"));
+      ev.source_event_id = text_of(root.get("source_event_id"));
+      ev.source_event_type = text_of(root.get("source_event_type"));
+      ev.event_id = text_of(root.get("event_id"));
+      if (inner.is_object()) ev.event = document(inner.dump(), limits_);
+      events.push_back(std::move(ev));
+    } else if (type == "error") {
+      const auto err = root.get("error");
+      Error value = reject(ErrorKind::RemoteFailure, reason::realtime::session_provider_error);
+      value.vendor_code = err.is_object() ? text_of(err.get("code")) : std::string();
+      ProviderError out;
+      out.error = std::move(value);
+      out.event_id = text_of(root.get("event_id"));
+      out.client_event_id = err.is_object() ? text_of(err.get("client_event_id")) : std::string();
+      if (out.client_event_id.empty()) out.client_event_id = text_of(root.get("client_event_id"));
+      out.param = err.is_object() ? text_of(err.get("param")) : std::string();
+      out.error_type = err.is_object() ? text_of(err.get("type")) : std::string();
+      events.push_back(std::move(out));
+    } else if (type == "session.input_audio.muted" || type == "session.input_audio.unmuted" ||
+               type == "session.output_audio.fixture.playing" || type == "session.output_audio.fixture.played" ||
+               type == "session.instructions.appended" || type == "session.thinking.appended" ||
+               type == "session.commentary.appended" || type == "decision.item.created" ||
+               type == "decision.item.deleted" || type == "info") {
+      LiveNotice notice;
+      notice.type = std::string(type);
+      notice.event_id = text_of(root.get("event_id"));
+      notice.client_event_id = text_of(root.get("client_event_id"));
+      notice.code = text_of(root.get("code"));
+      notice.message = text_of(root.get("message"));
+      notice.item_id = text_of(root.get("item_id"));
+      if (notice.item_id.empty()) notice.item_id = text_of(root.get("item").get("id"));
+      notice.start_ms = optional_u64(root.get("start_ms"));
+      notice.end_ms = optional_u64(root.get("end_ms"));
+      notice.raw = wire;
+      events.push_back(std::move(notice));
+    } else if (type == "transport.dtmf.received" || type == "transport.dtmf.sent" || type == "transport.dtmf.send" ||
+               type == "transport.ringing" || type == "transport.answered" || type == "transport.failed") {
+      TransportEvent ev;
+      ev.type = std::string(type);
+      ev.event_id = text_of(root.get("event_id"));
+      ev.client_event_id = text_of(root.get("client_event_id"));
+      ev.session_id = text_of(root.get("session_id"));
+      ev.dtmf_key = text_of(root.get("event"));
+      const auto err = root.get("error");
+      if (err.is_object()) {
+        ev.error_code = text_of(err.get("code"));
+        ev.error_message = text_of(err.get("message"));
+        ev.error_param = text_of(err.get("param"));
+      }
+      ev.raw = wire;
+      events.push_back(std::move(ev));
+    } else {
+      events.push_back(Unmodelled{wire});
+    }
+    return events;
+  }
+ private:
+  static std::string live_wire_format(const descriptor::AudioFormatFact& format) {
+    const auto semicolon = format.mime.find(';');
+    // GPT-Live requires `rate` on G.711 (`audio/pcmu`/`audio/pcma`) as well as `audio/pcm`.
+    return "{\"type\":" + json::quote(format.mime.substr(0, semicolon)) + ",\"rate\":" + std::to_string(format.rate) + "}";
+  }
+  const descriptor::EndpointFact& fact_ref(const Setup&) const { return *fact_; }
+  const descriptor::ValueSchema* fact_options() const {
+    return fact_->options ? &*fact_->options : nullptr;
+  }
+  const descriptor::EndpointFact* fact_;
+  LiveRole role_;
+  std::set<std::string> decision_event_ids_;
+};
 }  // namespace
 
 std::variant<std::vector<Frame>, Error> Codec::encode_batch(const std::vector<Command>& commands) {
@@ -963,11 +1485,42 @@ std::variant<std::vector<Frame>, Error> Codec::encode_batch(const std::vector<Co
 }
 
 std::variant<Connection, Error> connect(const descriptor::ValidatedDescriptor& descriptor, const Setup& setup, std::string_view api_key) {
-  const auto* fact = fact_of(descriptor);
+  const auto* fact = fact_of(descriptor, setup.endpoint);
   if (!fact) return unsupported(reason::realtime_request::endpoint_not_admitted);
-  const auto path = descriptor::endpoint_path(*fact, "connect");
-  if (!path) return unsupported(reason::realtime_request::path_missing);
+  const bool openai_live = fact->endpoint == "live_sessions";
   const bool live_interactions = fact->endpoint == "live_interactions";
+  std::string_view op = "connect";
+  if (openai_live) {
+    if (setup.live_role == LiveRole::Sideband) op = "attach";
+    else if (setup.live_role == LiveRole::Fork) op = "fork_ws";
+  }
+  const auto path_view = descriptor::endpoint_path(*fact, op);
+  if (!path_view) return unsupported(reason::realtime_request::path_missing);
+  std::string path(*path_view);
+  if (openai_live) {
+    if (auto err = validate_openai_live_setup(descriptor, *fact, setup)) return *err;
+    if (setup.live_role == LiveRole::Sideband || setup.live_role == LiveRole::Fork) {
+      const auto at = path.find("{id}");
+      if (at == std::string::npos) return unsupported(reason::realtime_request::path_missing);
+      path.replace(at, 4, *setup.session_id);
+    }
+    if (setup.extensions) {
+      if (!fact->options) return unsupported(reason::realtime_request::options_not_admitted);
+      if (!setup.extensions->root().is_object() || descriptor::check_value(*fact->options, setup.extensions->root()))
+        return bad(reason::realtime_request::options_invalid);
+    }
+    auto credential = endpoints::credential(fact->auth, api_key);
+    if (auto* refused = std::get_if<Error>(&credential)) return std::move(*refused);
+    std::string origin(descriptor.base_url());
+    if (origin.starts_with("https://")) origin.replace(0, 5, "wss");
+    else if (origin.starts_with("http://")) origin.replace(0, 4, "ws");
+    Connection connection{origin + path};
+    if (setup.live_role == LiveRole::Sideband && setup.graceful_close)
+      connection.url += *setup.graceful_close ? "?graceful_close=true" : "?graceful_close=false";
+    if (auto& header = std::get<0>(credential)) connection.headers.push_back(std::move(*header));
+    for (const auto& header : fact->headers) connection.headers.push_back(header);
+    return connection;
+  }
   if (live_interactions) {
     if (setup.output.empty()) return bad(reason::realtime_request::transcription_setup_invalid);
     if (setup.resume) return unsupported(reason::realtime_request::resume_unsupported);
@@ -1009,7 +1562,7 @@ std::variant<Connection, Error> connect(const descriptor::ValidatedDescriptor& d
   std::string origin(descriptor.base_url());
   if (origin.starts_with("https://")) origin.replace(0, 5, "wss");
   else if (origin.starts_with("http://")) origin.replace(0, 4, "ws");
-  Connection connection{origin + std::string(*path)};
+  Connection connection{origin + path};
   // An OpenAI transcription session names its model in the session update.
   if (fact->shape == "openai") connection.url += setup.output.empty() ? std::string("?intent=transcription") : "?model=" + setup.model;
   if (auto& header = std::get<0>(credential)) connection.headers.push_back(std::move(*header));
@@ -1019,8 +1572,14 @@ std::variant<Connection, Error> connect(const descriptor::ValidatedDescriptor& d
 }
 
 std::unique_ptr<Codec> make_codec(const descriptor::ValidatedDescriptor& descriptor, SemanticLimits limits) {
-  const auto* fact = fact_of(descriptor);
+  return make_codec(descriptor, Endpoint::Auto, LiveRole::Primary, limits);
+}
+
+std::unique_ptr<Codec> make_codec(const descriptor::ValidatedDescriptor& descriptor, Endpoint endpoint, LiveRole role,
+                                  SemanticLimits limits) {
+  const auto* fact = fact_of(descriptor, endpoint);
   if (!fact) return nullptr;
+  if (fact->endpoint == "live_sessions") return std::make_unique<OpenAILiveCodec>(descriptor, *fact, role, limits);
   if (fact->endpoint == "live_interactions") return std::make_unique<GoogleLiveInteractionsCodec>(descriptor, *fact, limits);
   if (fact->shape == "google") return std::make_unique<GoogleCodec>(descriptor, *fact, limits);
   if (fact->shape == "openai") return std::make_unique<OpenAICodec>(descriptor, *fact, limits);
@@ -1046,7 +1605,7 @@ pricing::EndpointBound response_bound(const descriptor::ValidatedDescriptor& des
     out.unbounded.push_back({by, std::move(subject), std::move(detail)});
     return out;
   };
-  const auto* fact = fact_of(descriptor);
+  const auto* fact = fact_of(descriptor, setup.endpoint);
   if (!fact) return block(pricing::UnboundedBy::Unmodeled, "realtime", "the origin has no realtime fact");
   if (setup.extensions && (!fact->options || !setup.extensions->root().is_object() || descriptor::check_value(*fact->options, setup.extensions->root())))
     return block(pricing::UnboundedBy::Unmodeled, "extensions", "the origin's realtime fact does not admit the setup's extensions");
@@ -1055,6 +1614,9 @@ pricing::EndpointBound response_bound(const descriptor::ValidatedDescriptor& des
   if (fact->endpoint == "live_interactions")
     return block(pricing::UnboundedBy::Unmodeled, "live_interactions",
                  "Live Interactions sessions are turnless and billed cumulatively by duration and tokens");
+  if (fact->endpoint == "live_sessions")
+    return block(pricing::UnboundedBy::Unmodeled, "live_sessions",
+                 "OpenAI Live sessions are turnless and billed cumulatively by duration");
   if (setup.output.empty()) {
     const auto facts = transcription_facts(descriptor, setup);
     pricing::EndpointWorstCaseInput call;

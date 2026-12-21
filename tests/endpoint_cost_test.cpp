@@ -1901,6 +1901,38 @@ void priced_extensions() {
   report_mismatches("priced_extensions");
   std::cout << "case passed: extension values that change the price\n";
 }
+
+void live_sessions_bound() {
+  auto chat_api = client_of(openai_chat());
+  const auto unpriced_detail = std::string(pricing::unpriced_detail);
+  const std::string create_reason = "Unmodeled [live_sessions/create] " + unpriced_detail + "; ";
+  const std::string fork_reason = "Unmodeled [live_sessions/fork] " + unpriced_detail + "; ";
+  const std::string accept_reason = "Unmodeled [live_sessions/accept] " + unpriced_detail + "; ";
+
+  live_sessions::Create create;
+  create.model = "gpt-live-1.2";
+  create.sdp = "v=0\r\n";
+  EXPECT(reasons_of(runtime::endpoint_worst_case_cost(ok(chat_api.prepare(create)), *batch_priced)), create_reason);
+  live_sessions::Fork fork;
+  fork.session_id = "ls_1";
+  fork.sdp = "v=0\r\n";
+  EXPECT(reasons_of(runtime::endpoint_worst_case_cost(ok(chat_api.prepare(fork)), *batch_priced)), fork_reason);
+  live_sessions::Accept accept;
+  accept.session_id = "ls_1";
+  accept.model = "gpt-live-1.2";
+  EXPECT(reasons_of(runtime::endpoint_worst_case_cost(ok(chat_api.prepare(accept)), *batch_priced)), accept_reason);
+
+  EXPECT(described(runtime::endpoint_worst_case_cost(ok(chat_api.prepare(live_sessions::DownloadRecording{"ls_1"})), *batch_priced)),
+         "total 0 | entry '' model '' attempts 1 lines");
+  EXPECT(described(runtime::endpoint_worst_case_cost(ok(chat_api.prepare(live_sessions::Reject{"ls_1", 486})), *batch_priced)),
+         "total 0 | entry '' model '' attempts 1 lines");
+  EXPECT(described(runtime::endpoint_worst_case_cost(ok(chat_api.prepare(live_sessions::Hangup{"ls_1"})), *batch_priced)),
+         "total 0 | entry '' model '' attempts 1 lines");
+  EXPECT(described(runtime::endpoint_worst_case_cost(ok(chat_api.prepare(live_sessions::Refer{"ls_1", "tel:+14155550123"})), *batch_priced)),
+         "total 0 | entry '' model '' attempts 1 lines");
+  report_mismatches("live_sessions_bound");
+  std::cout << "case passed: live_sessions unpriced vs free operations\n";
+}
 }  // namespace
 
 int main() {
@@ -1929,6 +1961,7 @@ int main() {
     batch_estimate_within_the_bound();
     openrouter_batch_bound();
     priced_extensions();
+    live_sessions_bound();
     std::cout << "endpoint cost passed\n";
     return 0;
   } catch (const std::exception& error) {

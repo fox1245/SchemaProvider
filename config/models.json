@@ -237,6 +237,43 @@
       "source": "verified"
     },
     {
+      "id": "gpt-live-1",
+      "families": ["openai.chat", "openai.responses"],
+      "origins": ["https://api.openai.com"],
+      "pricing": {
+        "input": "0",
+        "item:second[mode=audio]": "0.000833333333334",
+        "item:second[mode=standby]": "0.000333333333334",
+        "output": "0"
+      },
+      "source": "verified"
+    },
+    {
+      "id": "gpt-live-1.1",
+      "families": ["openai.chat", "openai.responses"],
+      "origins": ["https://api.openai.com"],
+      "pricing": {
+        "input": "0",
+        "item:second[mode=audio]": "0.000833333333334",
+        "item:second[mode=standby]": "0.000333333333334",
+        "output": "0"
+      },
+      "source": "verified"
+    },
+    {
+      "id": "gpt-live-1.2",
+      "families": ["openai.chat", "openai.responses"],
+      "origins": ["https://api.openai.com"],
+      "pricing": {
+        "input": "0",
+        "item:second[mode=audio]": "0.000833333333334",
+        "item:second[mode=audio_video]": "0.001166666666667",
+        "item:second[mode=standby]": "0.000333333333334",
+        "output": "0"
+      },
+      "source": "verified"
+    },
+    {
       "id": "lyria-3-pro-preview",
       "families": ["google.generate", "google.interactions"],
       "served_as": ["lyria-3.5"],

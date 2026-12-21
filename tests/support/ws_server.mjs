@@ -40,7 +40,9 @@ function realtimeAnswers(event) {
     return Array.from({ length: flooding[1] === undefined ? 8 : Number(flooding[1]) }, () => ({ type: 'response.output_text.delta', response_id: 'resp-3', delta: 'x'.repeat(65536) }));
   return [];
 }
-const isRealtime = path => path === '/v1/realtime' || path === '/v1beta/interactions/live' || path.startsWith('/realtime/');
+const isRealtime = path =>
+  path === '/v1/realtime' || path === '/v1beta/interactions/live' || path === '/v1/live/sessions' ||
+  /^\/v1\/live\/sessions\/[^/]+\/(attach|fork)$/.test(path) || path.startsWith('/realtime/');
 const sockets = new Set();
 let directory;
 
@@ -215,6 +217,35 @@ function upgrade(socket, target, headers, rest, owned) {
         }
         return;
       }
+      if (path === '/v1/live/sessions' || /^\/v1\/live\/sessions\/[^/]+\/(attach|fork)$/.test(path)) {
+        stats.realtime.push(event.type ?? 'unknown');
+        if (event.type === 'session.start') {
+          write(frame(1, JSON.stringify({
+            type: 'session.started',
+            event_id: 'ev_start_1',
+            session: { id: 'live_local_1', model: event.session?.model || 'gpt-live-1.2', status: 'active', expires_at: 1800000000 }
+          })));
+        } else if (event.type === 'session.input_audio.append') {
+          write(frame(1, JSON.stringify({ type: 'session.input_transcript.delta', event_id: 'ev_tr_in', delta: 'hi', start_ms: 0, end_ms: 500 })));
+          write(frame(1, JSON.stringify({ type: 'session.output_audio.delta', delta: PCM })));
+          write(frame(1, JSON.stringify({ type: 'session.output_transcript.delta', event_id: 'ev_tr_out', delta: 'hello', start_ms: 500, end_ms: 1000 })));
+          write(frame(1, JSON.stringify({ type: 'session.usage.updated', event_id: 'ev_u1', usage: { seconds: 5 } })));
+        } else if (event.type === 'session.commentary.append') {
+          write(frame(1, JSON.stringify({ type: 'session.commentary.appended', event_id: 'ev_cm_1', client_event_id: event.event_id || null, start_ms: 1000, end_ms: 1000 })));
+        } else if (event.type === 'transport.dtmf.send') {
+          write(frame(1, JSON.stringify({ type: 'transport.dtmf.sent', event_id: 'ev_dtmf_1', client_event_id: event.event_id || null, event: event.event })));
+        } else if (event.type === 'session.close') {
+          write(frame(1, JSON.stringify({
+            type: 'session.closed',
+            event_id: 'ev_close_1',
+            reason: 'close_requested',
+            session: { id: 'live_local_1', model: 'gpt-live-1.2', status: 'active', expires_at: 1800000000 },
+            usage: { seconds: 6 }
+          })));
+          sendClose(1000, 'done');
+        }
+        return;
+      }
       stats.realtime.push(event.type ?? (event.setup ? 'setup' : 'unknown'));
       const audio = event.session?.audio;
       if (audio?.input?.format) stats.formats.push(`input:${audio.input.format.type}`);
@@ -252,8 +283,14 @@ function upgrade(socket, target, headers, rest, owned) {
 
   const closing = /^\/realtime\/close\/(\d+)\/(.*)$/.exec(path);
   if (isRealtime(path)) {
-    if (!path.startsWith('/realtime/google') && path !== '/v1beta/interactions/live' && path !== '/realtime/live-reconnect')
+    const isOpenAILive = path === '/v1/live/sessions' || /^\/v1\/live\/sessions\/[^/]+\/(attach|fork)$/.test(path);
+    if (!path.startsWith('/realtime/google') && path !== '/v1beta/interactions/live' && path !== '/realtime/live-reconnect' && !isOpenAILive)
       write(frame(1, JSON.stringify({ type: 'session.created', session: { id: 'sess-local' } })));
+    if (/^\/v1\/live\/sessions\/[^/]+\/attach$/.test(path)) {
+      write(frame(1, JSON.stringify({ type: 'session.paused', event_id: 'ev_p1' })));
+      write(frame(1, JSON.stringify({ type: 'session.resumed', event_id: 'ev_r1' })));
+      write(frame(1, JSON.stringify({ type: 'session.input_audio.append', audio: PCM })));
+    }
     if (closing) sendClose(Number(closing[1]), decodeURIComponent(closing[2]));
   } else if (path === '/headers') {
     write(frame(1, JSON.stringify({ target, authorization: headers.authorization || '', test: headers['x-test'] || '', host: headers.host || '', owned })));

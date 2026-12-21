@@ -61,3 +61,18 @@ Google's Gemini Live Interactions (`POST /v1beta/interactions` + `POST /v1beta/i
 - **3-lane outbound pacing.** Lane 1: Control commands (`ToolResult`, `Cancel`, `ActivityStart`, `ActivityEnd`, `Complete`, `Disconnect`, `UpdateConfig`) write immediately ahead of queued media. Lane 2: Audio (`Audio` ring + fenced turn markers `EndAudio`, `Text`, `Respond`). Lane 3: Video (`VideoFrame`) coalesces latest-wins per `stream_id` and flushes at most once per `video_min_interval` (default 1000 ms), counting dropped frames in `Outcome::video_dropped`. Optional `idle_keepalive_interval` emits zero-PCM keepalives when Lane 2 is idle.
 - **Cumulative usage renewals & reconnection handoff.** `realtime::Session` invokes `Options::renew` for `StatusUpdate::usage` in addition to `TurnCommitted`. A clean close code `1000` after `interaction.requires_reconnection` populates `Outcome::reconnect_required = true` with an empty error so the host can reconnect cleanly.
 - **Ephemeral token custody.** `auth_tokens::Create` and `auth_tokens::Delete` store the raw `auth_token` solely in `Completion::secret` (`Token::auth_token`), redacting `RawWire` with `token_sha256`.
+
+---
+
+## Revision 3 — OpenAI GPT-Live (`live_sessions`)
+
+- Status: FIRM, 2026-12-21. Extends D8 without breaking legacy OpenAI Realtime (`/v1/realtime`).
+
+### Context
+OpenAI GPT-Live (`gpt-live-1`, `gpt-live-1.1`, `gpt-live-1.2`) is a turnless full-duplex protocol distinct from `/v1/realtime`. Primary WebSockets connect to `wss://api.openai.com/v1/live/sessions` with no query parameters and start with `session.start`; Sideband WebSockets attach to `/v1/live/sessions/{id}/attach` (with optional `?graceful_close=bool`, sending no `session.start`); Fork WebSockets connect to `/v1/live/sessions/{id}/fork`. WebRTC session creation/forking, stored recording download, and SIP call controls run over HTTP REST under `/v1/live/sessions`. Reasoning and tool calls are delegated to `client`, `responses`, or `decisions` backends. Billing is cumulative duration (`$0.05/min` active audio, `$0.07/min` active audio+video on `gpt-live-1.2` WebRTC, `$0.02/min` standby/paused).
+
+### Decision
+- **Policy endpoint separation.** Keep `"realtime"` (`shape: "openai"`) untouched for `/v1/realtime`. Add `"live_sessions"` (`shape: "openai"`, operations `connect`, `attach`, `fork_ws`, `create`, `fork`, `content`, `accept`, `reject`, `hangup`, `refer`) with `billing: connect="model"`, `fork_ws`/`create`/`fork`/`accept`=`"unpriced"`, and `attach`/`content`/`reject`/`hangup`/`refer`=`"none"`.
+- **Transport-free codec reuse.** `OpenAILiveCodec` implements all 15 Primary + 1 Sideband client events and all 28 Primary/Fork + 2 Sideband server events without I/O (reusable over WebRTC DataChannels). `realtime::Setup::endpoint` (`Endpoint::OpenAILive`) and `Setup::live_role` (`LiveRole::{Primary,Sideband,Fork}`) select it explicitly without touching `/v1/realtime`.
+- **REST surface.** `sp::live_sessions` adds `Create`, `Fork`, `DownloadRecording`, `Accept`, `Reject`, `Hangup`, and `Refer` on `runtime::Client` (`sp_codecs` / `sp_runtime`, independent of `sp_transport`).
+- **Duration usage mapping.** `openai_live_usage` maps `active_seconds` / `paused_seconds` (or total `seconds` when split fields are absent) strictly onto `Usage::extra["total_audio_seconds"]` and `Usage::extra["total_standby_seconds"]` (never `Usage::extra["seconds"]`), preventing double-counting in `pricing.cpp`. `gpt-live-1`, `gpt-live-1.1`, and `gpt-live-1.2` entries carry explicit zero token prices alongside `item:second[mode=...]` rates.

@@ -18,6 +18,8 @@
 #include <vector>
 
 namespace sp::realtime {
+enum class Endpoint { Auto, OpenAILive };
+enum class LiveRole { Primary, Sideband, Fork };
 enum class Modality { Audio, Text };
 struct Tool {
   std::string name, description;
@@ -66,6 +68,24 @@ struct Setup {
   std::optional<std::string> thinking_level{};
   std::optional<bool> thinking_summaries{};
   std::optional<std::uint64_t> max_output_tokens{};
+  // OpenAI GPT-Live (D8-rev3): explicit selector separating `/v1/live/sessions` from `/v1/realtime`.
+  Endpoint endpoint = Endpoint::Auto;
+  LiveRole live_role = LiveRole::Primary;
+  // Existing session id for Sideband (`/attach`) or Fork (`/fork`) WebSocket roles.
+  std::optional<std::string> session_id{};
+  // Sideband query parameter `?graceful_close=true|false`.
+  std::optional<bool> graceful_close{};
+  // Custom voice ID (`{"id":"..."}`); mutually exclusive with `voice`.
+  std::optional<std::string> voice_id{};
+  // Speech eagerness: `"low"`, `"medium"`, or `"high"`.
+  std::optional<std::string> speech_eagerness{};
+  std::optional<std::string> safety_identifier{};
+  std::shared_ptr<const json::Document> delegation{};
+  std::shared_ptr<const json::Document> triggers{};
+  std::shared_ptr<const json::Document> initial_input{};
+  std::shared_ptr<const json::Document> client_config{};
+  // Optional client `event_id` on `session.start`.
+  std::optional<std::string> start_event_id{};
 };
 
 // Client commands.
@@ -83,7 +103,9 @@ struct ToolResult {
   bool is_error = false;
 };
 // OpenAI: answer now (`response.create`). Google answers by itself; this sends nothing there.
-struct Respond {};
+struct Respond {
+  std::optional<std::string> event_id{};
+};
 // OpenAI: stop the answer being made (`response.cancel`). Live Interactions: `interaction.cancel`.
 struct Cancel {};
 // Live Interactions video frame (`input.video.append`): canonical base64-encoded image frame (`image/*`).
@@ -96,15 +118,60 @@ struct VideoFrame {
 struct ActivityStart {};
 struct ActivityEnd {};
 // Live Interactions session lifecycle commands: half-close (`interaction.complete`) and graceful detach (`interaction.disconnect`).
-struct Complete {};
+// OpenAI GPT-Live: `Complete` sends `session.close`.
+struct Complete {
+  std::optional<std::string> event_id{};
+};
 struct Disconnect {};
-// Live Interactions mid-session configuration update (`interaction.update`).
+// Live Interactions mid-session configuration update (`interaction.update`) and OpenAI GPT-Live `session.update`.
 struct UpdateConfig {
   std::optional<std::string> instructions{};
   std::optional<std::vector<Tool>> tools{};
+  std::shared_ptr<const json::Document> delegation{};
+  std::shared_ptr<const json::Document> triggers{};
+  std::optional<std::string> event_id{};
+};
+// OpenAI GPT-Live commands (D8-rev3).
+struct InputAudioMute {
+  bool muted = true;
+  std::optional<std::string> event_id{};
+};
+// Raw mono 24 kHz PCM16LE fixture up to 30 s (1,440,000 bytes).
+struct PlayAudioFixture {
+  std::string pcm;
+  std::optional<std::string> event_id{};
+};
+enum class ContextKind { Commentary, Thinking, Instructions };
+struct AppendContext {
+  ContextKind kind = ContextKind::Commentary;
+  std::string content;
+  std::optional<std::string> delegation_id{};
+  std::optional<std::string> event_id{};
+};
+struct CreateDecision {
+  std::string event_id;
+};
+struct CreateDecisionItem {
+  std::shared_ptr<const json::Document> item;
+  std::optional<std::string> event_id{};
+};
+struct DeleteDecisionItem {
+  std::string item_id;
+  std::optional<std::string> event_id{};
+};
+struct CreateResponseItem {
+  std::shared_ptr<const json::Document> item;
+  std::optional<std::string> event_id{};
+};
+// Sideband-only SIP DTMF keypress (`0`-`9`, `A`-`D`, `*`, `#`).
+struct SendDtmf {
+  std::string key;
+  std::optional<std::string> event_id{};
 };
 using Command = std::variant<Audio, EndAudio, Text, ToolResult, Respond, Cancel,
-                             VideoFrame, ActivityStart, ActivityEnd, Complete, Disconnect, UpdateConfig>;
+                             VideoFrame, ActivityStart, ActivityEnd, Complete, Disconnect, UpdateConfig,
+                             InputAudioMute, PlayAudioFixture, AppendContext, CreateDecision,
+                             CreateDecisionItem, DeleteDecisionItem, CreateResponseItem, SendDtmf>;
 inline Command video(std::string base64_data, std::string stream_id = "camera", std::string mime_type = "image/jpeg") {
   return VideoFrame{std::move(base64_data), std::move(mime_type), std::move(stream_id)};
 }
@@ -116,11 +183,19 @@ struct Frame {
 };
 
 // Server events.
-struct Ready { std::string session_id; };
+struct Ready {
+  std::string session_id;
+  std::optional<std::uint64_t> expires_at{};
+  std::shared_ptr<const json::Document> session{};
+};
 // The model's audio, decoded, in the format `mime` names: by default PCM at the provider's output rate.
+// On OpenAI GPT-Live sideband, `input == true` marks reflected caller audio (`session.input_audio.append`).
 struct AudioDelta {
   std::string pcm, mime;
   std::string stream_id{};
+  bool input = false;
+  std::optional<std::uint64_t> start_ms{};
+  std::optional<std::uint64_t> end_ms{};
 };
 struct TextDelta { std::string text; };
 struct Transcript {
@@ -135,6 +210,10 @@ struct Transcript {
   bool retract = false;
   // Live Interactions: `output.transcript.stop`.
   bool done = false;
+  // OpenAI GPT-Live timeline range and server event id.
+  std::optional<std::uint64_t> start_ms{};
+  std::optional<std::uint64_t> end_ms{};
+  std::string event_id{};
 };
 struct ToolCallEvent {
   std::string id, name;
@@ -168,7 +247,8 @@ struct MediaState {
   bool standby = false;
   std::string reason{};
 };
-// Live Interactions lifecycle/usage update (`interaction.status_update`, `interaction.completed`, `interaction.cancelled`).
+// Live Interactions lifecycle/usage update (`interaction.status_update`, `interaction.completed`, `interaction.cancelled`)
+// and OpenAI GPT-Live (`session.updated`, `session.usage.updated`, `session.closed`).
 struct StatusUpdate {
   std::string interaction_id{};
   std::string status{};
@@ -176,20 +256,80 @@ struct StatusUpdate {
   std::string event_id{};
   std::optional<Usage> usage{};
   bool terminal = false;
+  std::optional<double> context_window_usage_ratio{};
+  std::shared_ptr<const json::Document> raw{};
 };
 // An error the provider reported in the session; the session may go on.
-struct ProviderError { Error error; };
+struct ProviderError {
+  Error error;
+  std::string event_id{};
+  std::string client_event_id{};
+  std::string param{};
+  std::string error_type{};
+};
+// OpenAI GPT-Live delegation and sideband/telephony events (D8-rev3).
+struct DelegationCreated {
+  std::string id;
+  std::string target;
+  std::string response_id;
+  std::string event_id;
+  std::string client_event_id;
+  std::uint64_t offset_ms = 0;
+};
+struct DelegatedResponseEvent {
+  std::string delegation_id;
+  std::string event_id;
+  std::string client_event_id;
+  std::string event_type;
+  std::shared_ptr<const json::Document> event;
+};
+struct DelegatedDecisionEvent {
+  std::string delegation_id;
+  std::string trigger_id;
+  std::string source_event_id;
+  std::string source_event_type;
+  std::string event_id;
+  std::shared_ptr<const json::Document> event;
+};
+struct LiveNotice {
+  std::string type;
+  std::string event_id;
+  std::string client_event_id;
+  std::string code;
+  std::string message;
+  std::string item_id;
+  std::optional<std::uint64_t> start_ms{};
+  std::optional<std::uint64_t> end_ms{};
+  std::shared_ptr<const json::Document> raw;
+};
+struct TransportEvent {
+  std::string type;
+  std::string event_id;
+  std::string client_event_id;
+  std::string session_id;
+  std::string dtmf_key;
+  std::string error_code;
+  std::string error_message;
+  std::string error_param;
+  std::shared_ptr<const json::Document> raw;
+};
 // A server message the codec does not model, kept whole.
 struct Unmodelled { std::shared_ptr<const json::Document> raw; };
 using Event = std::variant<Ready, AudioDelta, TextDelta, Transcript, ToolCallEvent, ToolCallsCancelled, SpeechStarted, SpeechStopped,
                            TurnAborted, TurnCommitted, ResumptionUpdate, DrainNotice, ProviderError, Unmodelled,
-                           MediaState, StatusUpdate>;
-// Control that goes ahead of queued audio: a tool result, a cancel, manual activity markers, session lifecycle/update.
+                           MediaState, StatusUpdate,
+                           DelegationCreated, DelegatedResponseEvent, DelegatedDecisionEvent, LiveNotice, TransportEvent>;
+// Control that goes ahead of queued audio: a tool result, a cancel, manual activity markers, session lifecycle/update,
+// and OpenAI GPT-Live commands.
 inline bool control(const Command& command) {
   return std::holds_alternative<ToolResult>(command) || std::holds_alternative<Cancel>(command) ||
          std::holds_alternative<ActivityStart>(command) || std::holds_alternative<ActivityEnd>(command) ||
          std::holds_alternative<Complete>(command) || std::holds_alternative<Disconnect>(command) ||
-         std::holds_alternative<UpdateConfig>(command);
+         std::holds_alternative<UpdateConfig>(command) ||
+         std::holds_alternative<InputAudioMute>(command) || std::holds_alternative<PlayAudioFixture>(command) ||
+         std::holds_alternative<AppendContext>(command) || std::holds_alternative<CreateDecision>(command) ||
+         std::holds_alternative<CreateDecisionItem>(command) || std::holds_alternative<DeleteDecisionItem>(command) ||
+         std::holds_alternative<CreateResponseItem>(command) || std::holds_alternative<SendDtmf>(command);
 }
 // A turn marker: a command the audio queued before it must reach the provider first (the end of the audio, a text
 // turn, a request to answer).
@@ -224,6 +364,8 @@ class Codec {
 };
 // The codec of the origin's realtime shape, or null when the origin has no realtime fact.
 std::unique_ptr<Codec> make_codec(const descriptor::ValidatedDescriptor&, SemanticLimits = {});
+std::unique_ptr<Codec> make_codec(const descriptor::ValidatedDescriptor&, Endpoint, LiveRole = LiveRole::Primary,
+                                  SemanticLimits = {});
 
 // What the host states of the next model response of a session, before it sends the input that may start it.
 struct ResponseInput {

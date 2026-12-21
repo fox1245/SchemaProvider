@@ -1562,7 +1562,17 @@ constexpr BuiltinBilling builtin_billing[]{
     {"realtime", "google", "connect", Billing::Model}, {"realtime", "openai", "connect", Billing::Model},
     {"live_interactions", "google", "connect", Billing::Model},
     {"live_interactions", "google", "create_auth_token", Billing::None},
-    {"live_interactions", "google", "delete_auth_token", Billing::None}};
+    {"live_interactions", "google", "delete_auth_token", Billing::None},
+    {"live_sessions", "openai", "connect", Billing::Model},
+    {"live_sessions", "openai", "attach", Billing::None},
+    {"live_sessions", "openai", "fork_ws", Billing::Unpriced},
+    {"live_sessions", "openai", "create", Billing::Unpriced},
+    {"live_sessions", "openai", "fork", Billing::Unpriced},
+    {"live_sessions", "openai", "content", Billing::None},
+    {"live_sessions", "openai", "accept", Billing::Unpriced},
+    {"live_sessions", "openai", "reject", Billing::None},
+    {"live_sessions", "openai", "hangup", Billing::None},
+    {"live_sessions", "openai", "refer", Billing::None}};
 
 void endpoint_billing_builtin() {
   const auto policy = descriptor::builtin_policy();

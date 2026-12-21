@@ -8,6 +8,7 @@
 #include "codecs/generations.h"
 #include "codecs/images.h"
 #include "codecs/jobs.h"
+#include "codecs/live_sessions.h"
 #include "codecs/moderation.h"
 #include "codecs/provider_cost.h"
 #include "codecs/realtime.h"
@@ -532,11 +533,59 @@ void endpoint_members_cover_encoders() {
       for (auto member : doc->root().members()) written["live_interactions"].insert(std::string(member.key));
     }
   }
+  // OpenAI GPT-Live owns its `session` keys across Primary WS, WebRTC Create, and SIP Accept.
+  {
+    auto codec = realtime::make_codec(openai, realtime::Endpoint::OpenAILive, realtime::LiveRole::Primary);
+    CHECK(codec);
+    realtime::Setup s;
+    s.endpoint = realtime::Endpoint::OpenAILive;
+    s.model = "gpt-live-1.2";
+    s.instructions = "Be concise.";
+    s.voice = "marin";
+    s.store = true;
+    s.speech_eagerness = "medium";
+    s.safety_identifier = "user-1";
+    s.delegation = document(R"({"type":"client"})");
+    s.triggers = document(R"([])");
+    s.initial_input = document(R"([])");
+    s.client_config = document(R"({})");
+    const auto opened_live = codec->open(s);
+    CHECK(std::holds_alternative<std::vector<realtime::Frame>>(opened_live));
+    for (const auto& frame : std::get<std::vector<realtime::Frame>>(opened_live)) {
+      const auto doc = document(frame.data);
+      for (auto member : doc->root().get("session").members()) written["live_sessions"].insert(std::string(member.key));
+    }
+    live_sessions::Create create;
+    create.model = "gpt-live-1.2";
+    create.sdp = "v=0\r\n";
+    create.instructions = "Be concise.";
+    create.voice = "marin";
+    create.store = true;
+    create.speech_eagerness = "low";
+    create.safety_identifier = "user-1";
+    create.idle_timeout_s = 15;
+    create.wake_policy_speech = true;
+    create.delegation = document(R"({"type":"client"})");
+    create.triggers = document(R"([])");
+    create.initial_input = document(R"([])");
+    create.client_config = document(R"({})");
+    const auto create_enc = std::get<live_sessions::Encoded>(live_sessions::encode(openai, create));
+    const auto create_doc = document(create_enc.body);
+    for (auto member : create_doc->root().get("session").members())
+      written["live_sessions"].insert(std::string(member.key));
+    live_sessions::Accept accept;
+    accept.session_id = "ls_1";
+    accept.model = "gpt-live-1.2";
+    const auto accept_enc = std::get<live_sessions::Encoded>(live_sessions::encode(openai, accept));
+    const auto accept_doc = document(accept_enc.body);
+    for (auto member : accept_doc->root().get("session").members())
+      written["live_sessions"].insert(std::string(member.key));
+  }
 
   // The table holds every member written as written, and no member it holds as held or reserved is written. The OpenAI
   // transcription encoder also writes `response_format`, which the policy's options admit; the table owns the typed members only.
   written["transcription"].erase("response_format");
-  for (const auto endpoint : {"images", "decisions", "embeddings", "rerank", "moderation", "speech", "transcription", "videos", "files", "realtime", "live_interactions", "batches"}) {
+  for (const auto endpoint : {"images", "decisions", "embeddings", "rerank", "moderation", "speech", "transcription", "videos", "files", "realtime", "live_interactions", "live_sessions", "batches"}) {
     std::set<std::string> table;
     for (const auto& member : descriptor::owned_members(endpoint)) if (member.role == descriptor::MemberRole::Written) table.insert(std::string(member.name));
     CHECK(!table.empty());
@@ -913,7 +962,138 @@ void auth_tokens_endpoint() {
   CHECK(std::get<Error>(auth_tokens::encode(google, auth_tokens::Delete{"int_1", "auth_tokens/../bad"})).kind == ErrorKind::InvalidRequest);
 }
 
+void live_sessions_endpoint() {
+  const auto openai = at("https://api.openai.com");
+  const auto google = at("https://generativelanguage.googleapis.com");
+
+  // 1. Create (WebRTC SDP)
+  live_sessions::Create create;
+  create.model = "gpt-live-1.2";
+  create.sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n";
+  create.instructions = "Be concise.";
+  create.voice_id = "voice_custom_1";
+  create.store = true;
+  create.speech_eagerness = "high";
+  create.safety_identifier = "end-user-9";
+  create.idle_timeout_s = 30;
+  create.wake_policy_speech = true;
+  create.wake_policy_vad_threshold = 0.6;
+  create.delegation = document(R"({"type":"responses","responses":{"model":"gpt-6.1-sol"},"acknowledgement_delay_ms":200})");
+  create.triggers = document(R"([{"type":"decisions","event_type":"session.input_transcript.delta","decisions":{"questions":[]}}])");
+  create.initial_input = document(R"([{"role":"user","content":[{"type":"input_text","text":"hi"}]}])");
+  create.client_config = document(R"({"data_channel":{"allowed_client_events":"all"}})");
+  const auto c_enc = std::get<live_sessions::Encoded>(live_sessions::encode(openai, create));
+  CHECK(c_enc.method == "POST" && c_enc.path == "/v1/live/sessions" && c_enc.charge_on_accept && c_enc.model == "gpt-live-1.2");
+  {
+    const auto c_doc = document(c_enc.body);
+    const auto sess = c_doc->root().get("session");
+    CHECK(sess.get("model").as_string() == "gpt-live-1.2" && !sess.get("audio").get("format").valid() &&
+          sess.get("audio").get("output").get("voice").get("id").as_string() == "voice_custom_1" &&
+          sess.get("wake_policy").get("type").as_string() == "speech" &&
+          c_enc.body.find("\"vad_threshold\":0.6") != std::string::npos &&
+          sess.get("idle_timeout_s").as_uint() == 30u &&
+          c_doc->root().get("transport").get("type").as_string() == "webrtc");
+  }
+  // Validation refusals on Create
+  CHECK(std::get<Error>(live_sessions::encode(google, create)).kind == ErrorKind::Unsupported);
+  {
+    auto bad_c = create; bad_c.sdp.clear();
+    CHECK(std::get<Error>(live_sessions::encode(openai, bad_c)).reason == "request.live_sessions.sdp_required");
+    bad_c = create; bad_c.voice = "marin";
+    CHECK(std::get<Error>(live_sessions::encode(openai, bad_c)).reason == "request.live_sessions.voice_invalid");
+    bad_c = create; bad_c.speech_eagerness = "turbo";
+    CHECK(std::get<Error>(live_sessions::encode(openai, bad_c)).reason == "request.live_sessions.speech_eagerness_invalid");
+    bad_c = create; bad_c.wake_policy_speech = false;
+    CHECK(std::get<Error>(live_sessions::encode(openai, bad_c)).reason == "request.live_sessions.wake_policy_invalid");
+    bad_c = create; bad_c.wake_policy_vad_threshold = 1.5;
+    CHECK(std::get<Error>(live_sessions::encode(openai, bad_c)).reason == "request.live_sessions.wake_policy_invalid");
+    bad_c = create; bad_c.idle_timeout_s = 0;
+    CHECK(std::get<Error>(live_sessions::encode(openai, bad_c)).reason == "request.live_sessions.idle_timeout_invalid");
+  }
+  Accumulator s_acc;
+  live_sessions::Codec s_codec(openai, s_acc, live_sessions::Codec::Kind::Session, c_enc.model);
+  CHECK(s_codec.buffered(R"({"session":{"id":"ls_abc123"},"transport":{"type":"webrtc","sdp":"v=0\r\nanswer"}})", {}));
+  const auto s_res = std::get<live_sessions::Session>(live_sessions::typed_session(*s_acc.outcome()));
+  CHECK(s_res.session_id == "ls_abc123" && s_res.transport_type == "webrtc" && s_res.sdp == "v=0\r\nanswer");
+  {
+    Accumulator bad_acc;
+    live_sessions::Codec bad_codec(openai, bad_acc, live_sessions::Codec::Kind::Session, "gpt-live-1.2");
+    CHECK(!bad_codec.buffered(R"({"session":{},"transport":{"type":"webrtc","sdp":"a"}})", {}));
+    CHECK(std::get<Failure>(*bad_acc.outcome()).error.reason == "live_sessions.session.id_required");
+    Accumulator bad_sdp;
+    live_sessions::Codec bad_sdp_codec(openai, bad_sdp, live_sessions::Codec::Kind::Session, "gpt-live-1.2");
+    CHECK(!bad_sdp_codec.buffered(R"({"session":{"id":"ls_1"},"transport":{"type":"sip","sdp":"a"}})", {}));
+    CHECK(std::get<Failure>(*bad_sdp.outcome()).error.reason == "live_sessions.transport.sdp_required");
+  }
+
+  // 2. Fork (WebRTC SDP)
+  live_sessions::Fork fork;
+  fork.session_id = "ls_abc123";
+  fork.sdp = "v=0\r\nfork-offer";
+  fork.store = false;
+  fork.delegation = document(R"({"type":"responses","responses":{"instructions":"new"}})");
+  const auto f_enc = std::get<live_sessions::Encoded>(live_sessions::encode(openai, fork));
+  CHECK(f_enc.method == "POST" && f_enc.path == "/v1/live/sessions/ls_abc123/fork" && f_enc.charge_on_accept);
+  CHECK(!document(f_enc.body)->root().get("session").get("model").valid());
+  CHECK(std::get<Error>(live_sessions::encode(openai, live_sessions::Fork{"../bad", "v=0"})).reason ==
+        "request.live_sessions.session_id_invalid");
+  {
+    live_sessions::Fork bare_fork{"ls_abc123", "v=0\r\nfork-bare"};
+    const auto bf_enc = std::get<live_sessions::Encoded>(live_sessions::encode(openai, bare_fork));
+    const auto bf_doc = document(bf_enc.body);
+    CHECK(!bf_doc->root().get("session").valid());
+    auto bad_f = fork;
+    bad_f.delegation = document(R"({"type":"client"})");
+    CHECK(std::get<Error>(live_sessions::encode(openai, bad_f)).reason == "request.live_sessions.delegation_invalid");
+  }
+
+  // 3. DownloadRecording (GET content)
+  const auto dl_mem = std::get<live_sessions::Encoded>(
+      live_sessions::encode(openai, live_sessions::DownloadRecording{"ls_abc123"}));
+  CHECK(dl_mem.method == "GET" && dl_mem.path == "/v1/live/sessions/ls_abc123/content" &&
+        !dl_mem.charge_on_accept && dl_mem.accept == "*/*" && dl_mem.sink.empty() && dl_mem.content_type.empty());
+  const auto dl_file = std::get<live_sessions::Encoded>(
+      live_sessions::encode(openai, live_sessions::DownloadRecording{"ls_abc123", "/tmp/rec.wav", 1024}));
+  CHECK(dl_file.sink == "/tmp/rec.wav" && dl_file.sink_limit == 1024u);
+  CHECK(std::get<Error>(live_sessions::encode(openai, live_sessions::DownloadRecording{"ls_1", "", 0})).reason ==
+        "request.live_sessions.download_limit_invalid");
+
+  // 4. SIP Accept / Reject / Hangup / Refer
+  live_sessions::Accept accept;
+  accept.session_id = "ls_sip_1";
+  accept.model = "gpt-live-1.2";
+  accept.voice = "marin";
+  const auto a_enc = std::get<live_sessions::Encoded>(live_sessions::encode(openai, accept));
+  CHECK(a_enc.method == "POST" && a_enc.path == "/v1/live/sessions/ls_sip_1/accept" && a_enc.charge_on_accept);
+  CHECK(document(a_enc.body)->root().get("session").get("type").as_string() == "live" &&
+        !document(a_enc.body)->root().get("session").get("audio").get("format").valid());
+  Accumulator a_acc;
+  live_sessions::Codec a_codec(openai, a_acc, live_sessions::Codec::Kind::Action, a_enc.context.job);
+  CHECK(a_codec.buffered("", {}));
+  const auto a_res = std::get<live_sessions::Action>(live_sessions::typed_action(*a_acc.outcome()));
+  CHECK(a_res.session_id == "ls_sip_1" && a_res.operation == "accept");
+
+  const auto r_enc = std::get<live_sessions::Encoded>(live_sessions::encode(openai, live_sessions::Reject{"ls_sip_1", 486}));
+  CHECK(r_enc.method == "POST" && r_enc.path == "/v1/live/sessions/ls_sip_1/reject" && !r_enc.charge_on_accept &&
+        document(r_enc.body)->root().get("status_code").as_uint() == 486u);
+  CHECK(std::get<Error>(live_sessions::encode(openai, live_sessions::Reject{"ls_sip_1", 200})).reason ==
+        "request.live_sessions.status_code_invalid");
+  CHECK(std::get<Error>(live_sessions::encode(openai, live_sessions::Reject{"ls_sip_1", 700})).reason ==
+        "request.live_sessions.status_code_invalid");
+
+  const auto h_enc = std::get<live_sessions::Encoded>(live_sessions::encode(openai, live_sessions::Hangup{"ls_sip_1"}));
+  CHECK(h_enc.method == "POST" && h_enc.path == "/v1/live/sessions/ls_sip_1/hangup" && !h_enc.charge_on_accept &&
+        h_enc.body.empty());
+
+  const auto rf_enc = std::get<live_sessions::Encoded>(
+      live_sessions::encode(openai, live_sessions::Refer{"ls_sip_1", "tel:+14155550123"}));
+  CHECK(rf_enc.method == "POST" && rf_enc.path == "/v1/live/sessions/ls_sip_1/refer" && !rf_enc.charge_on_accept &&
+        document(rf_enc.body)->root().get("target_uri").as_string() == "tel:+14155550123");
+  CHECK(std::get<Error>(live_sessions::encode(openai, live_sessions::Refer{"ls_sip_1", "tel:+1 555"})).reason ==
+        "request.live_sessions.target_uri_invalid");
+}
+
 int main() {
-  try { embedding_endpoints(); embedding_counts(); rerank_endpoint(); rerank_results(); runtime_checks(); fact_headers(); moderation_endpoint(); speech_endpoint(); transcription_endpoint(); generation_endpoint(); auth_tokens_endpoint(); mime_parameters_with_whitespace(); response_bounds(); calendar_dates(); transcription_forms(); transcription_audio(); endpoint_members_cover_encoders(); std::cout << "endpoint properties passed\n"; return 0; }
+  try { embedding_endpoints(); embedding_counts(); rerank_endpoint(); rerank_results(); runtime_checks(); fact_headers(); moderation_endpoint(); speech_endpoint(); transcription_endpoint(); generation_endpoint(); auth_tokens_endpoint(); live_sessions_endpoint(); mime_parameters_with_whitespace(); response_bounds(); calendar_dates(); transcription_forms(); transcription_audio(); endpoint_members_cover_encoders(); std::cout << "endpoint properties passed\n"; return 0; }
   catch (const std::exception& error) { std::cerr << "endpoint test failed: " << error.what() << '\n'; return 1; }
 }

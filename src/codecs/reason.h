@@ -1562,6 +1562,22 @@ inline constexpr Reason video_frame_invalid{"request.realtime.video_frame_invali
 inline constexpr Reason video_unsupported{"request.realtime.video_unsupported", "this realtime endpoint does not support video frames"};
 inline constexpr Reason update_config_empty{"request.realtime.update_config_empty", "interaction.update requires system_instruction or tools"};
 inline constexpr Reason command_unsupported{"request.realtime.command_unsupported", "this realtime endpoint does not support this command"};
+inline constexpr Reason session_id_invalid{"request.realtime.session_id_invalid", "invalid live session id"};
+inline constexpr Reason live_setup_invalid{"request.realtime.live_setup_invalid", "invalid OpenAI Live session setup"};
+inline constexpr Reason voice_invalid{"request.realtime.voice_invalid", "live voice and voice_id are mutually exclusive and bounded"};
+inline constexpr Reason speech_eagerness_invalid{"request.realtime.speech_eagerness_invalid", "live speech_eagerness must be low, medium or high"};
+inline constexpr Reason delegation_invalid{"request.realtime.delegation_invalid", "live delegation must be a valid delegation object"};
+inline constexpr Reason triggers_invalid{"request.realtime.triggers_invalid", "live triggers must be a JSON array"};
+inline constexpr Reason initial_input_invalid{"request.realtime.initial_input_invalid", "live initial input must be a JSON array of at most 128 items"};
+inline constexpr Reason client_config_invalid{"request.realtime.client_config_invalid", "live client config must be a JSON object"};
+inline constexpr Reason event_id_invalid{"request.realtime.event_id_invalid", "invalid live client event_id"};
+inline constexpr Reason decision_event_id_duplicate{"request.realtime.decision_event_id_duplicate", "decision.create event_id must be unique within the session"};
+inline constexpr Reason fixture_audio_invalid{"request.realtime.fixture_audio_invalid", "output audio fixture must be non-empty even-length 24 kHz PCM16 up to 30 seconds"};
+inline constexpr Reason context_content_invalid{"request.realtime.context_content_invalid", "live context append requires non-empty bounded content"};
+inline constexpr Reason item_invalid{"request.realtime.item_invalid", "live item command requires a JSON object item"};
+inline constexpr Reason item_id_invalid{"request.realtime.item_id_invalid", "invalid live item id"};
+inline constexpr Reason dtmf_invalid{"request.realtime.dtmf_invalid", "DTMF key must be one of 0-9, A-D, * or #"};
+inline constexpr Reason role_command_unsupported{"request.realtime.role_command_unsupported", "this OpenAI Live connection role does not support this command"};
 // Every constant of the source, for the enumeration test.
 inline constexpr Reason all[]{
     endpoint_not_admitted, path_missing, model_invalid, transcription_setup_invalid, audio_format_invalid,
@@ -1569,8 +1585,53 @@ inline constexpr Reason all[]{
     transcription_model_required, resume_unsupported, turn_detection_unsupported,
     interaction_id_invalid, input_mode_invalid, api_revision_invalid, video_frame_invalid, video_unsupported,
     update_config_empty, command_unsupported,
+    session_id_invalid, live_setup_invalid, voice_invalid, speech_eagerness_invalid, delegation_invalid,
+    triggers_invalid, initial_input_invalid, client_config_invalid, event_id_invalid, decision_event_id_duplicate,
+    fixture_audio_invalid, context_content_invalid, item_invalid, item_id_invalid, dtmf_invalid,
+    role_command_unsupported,
 };
 }  // namespace realtime_request
+namespace live_sessions {
+inline constexpr Reason endpoint_not_admitted{"live_sessions.endpoint.not_admitted", "live_sessions endpoints are not admitted at this origin"};
+inline constexpr Reason response_json_invalid{"live_sessions.response.json_invalid", "invalid live_sessions response JSON"};
+inline constexpr Reason response_not_object{"live_sessions.response.not_object", "live_sessions response must be object"};
+inline constexpr Reason response_remote_error{"live_sessions.response.remote_error", "remote error property"};
+inline constexpr Reason session_id_required{"live_sessions.session.id_required", "live session response requires session.id"};
+inline constexpr Reason transport_sdp_required{"live_sessions.transport.sdp_required", "live session response requires webrtc transport.sdp"};
+// Every constant of the source, for the enumeration test.
+inline constexpr Reason all[]{
+    endpoint_not_admitted, response_json_invalid, response_not_object, response_remote_error,
+    session_id_required, transport_sdp_required,
+};
+}  // namespace live_sessions
+namespace live_sessions_request {
+inline constexpr Reason endpoint_not_admitted{"request.live_sessions.endpoint_not_admitted", "live_sessions endpoints are not admitted at this origin"};
+inline constexpr Reason path_missing{"request.live_sessions.path_missing", "the live_sessions endpoint has no path for this operation"};
+inline constexpr Reason session_id_invalid{"request.live_sessions.session_id_invalid", "invalid live session id"};
+inline constexpr Reason model_invalid{"request.live_sessions.model_invalid", "a live session model is a token"};
+inline constexpr Reason sdp_required{"request.live_sessions.sdp_required", "WebRTC SDP offer must be non-empty"};
+inline constexpr Reason voice_invalid{"request.live_sessions.voice_invalid", "live voice and voice_id are mutually exclusive and bounded"};
+inline constexpr Reason speech_eagerness_invalid{"request.live_sessions.speech_eagerness_invalid", "live speech_eagerness must be low, medium or high"};
+inline constexpr Reason wake_policy_invalid{"request.live_sessions.wake_policy_invalid", "wake_policy requires speech wake and vad_threshold in [0, 1]"};
+inline constexpr Reason idle_timeout_invalid{"request.live_sessions.idle_timeout_invalid", "idle_timeout_s must be positive"};
+inline constexpr Reason delegation_invalid{"request.live_sessions.delegation_invalid", "live delegation must be a valid delegation object"};
+inline constexpr Reason triggers_invalid{"request.live_sessions.triggers_invalid", "live triggers must be a JSON array"};
+inline constexpr Reason initial_input_invalid{"request.live_sessions.initial_input_invalid", "live initial input must be a JSON array of at most 128 items"};
+inline constexpr Reason client_config_invalid{"request.live_sessions.client_config_invalid", "live client config must be a JSON object"};
+inline constexpr Reason status_code_invalid{"request.live_sessions.status_code_invalid", "SIP rejection status_code must be between 300 and 699"};
+inline constexpr Reason target_uri_invalid{"request.live_sessions.target_uri_invalid", "SIP refer target_uri must be a nonblank single-line URI"};
+inline constexpr Reason download_limit_invalid{"request.live_sessions.download_limit_invalid", "a recording download needs a positive byte limit"};
+inline constexpr Reason options_not_admitted{"request.live_sessions.options_not_admitted", "the live_sessions endpoint admits no options"};
+inline constexpr Reason options_invalid{"request.live_sessions.options_invalid", "live_sessions options do not match the policy's schema"};
+inline constexpr Reason bounds_exceeded{"request.live_sessions.bounds_exceeded", "live_sessions request exceeds bounds or JSON limits"};
+// Every constant of the source, for the enumeration test.
+inline constexpr Reason all[]{
+    endpoint_not_admitted, path_missing, session_id_invalid, model_invalid, sdp_required, voice_invalid,
+    speech_eagerness_invalid, wake_policy_invalid, idle_timeout_invalid, delegation_invalid, triggers_invalid,
+    initial_input_invalid, client_config_invalid, status_code_invalid, target_uri_invalid, download_limit_invalid,
+    options_not_admitted, options_invalid, bounds_exceeded,
+};
+}  // namespace live_sessions_request
 namespace auth_tokens {
 inline constexpr Reason endpoint_not_admitted{"auth_tokens.endpoint.not_admitted", "auth_tokens endpoints are not admitted at this origin"};
 inline constexpr Reason response_json_invalid{"auth_tokens.response.json_invalid", "invalid auth_tokens response JSON"};
@@ -1884,6 +1945,8 @@ inline constexpr Constants sources[]{
     {"request.videos", videos_request::all},
     {"realtime", realtime::all},
     {"request.realtime", realtime_request::all},
+    {"live_sessions", live_sessions::all},
+    {"request.live_sessions", live_sessions_request::all},
     {"auth_tokens", auth_tokens::all},
     {"request.auth_tokens", auth_tokens_request::all},
     {"files", files::all},
