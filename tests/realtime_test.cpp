@@ -4,6 +4,7 @@
 // and per-turn completions.
 // Usage: sp_realtime_tests <fixture directory>
 #include "codecs/realtime.h"
+#include "codecs/realtime_translations.h"
 #include "core/media.h"
 #include "core/pricing.h"
 #include "descriptor/catalogue.h"
@@ -1532,12 +1533,228 @@ void openai_live_codec() {
       fcodec->encode(realtime::UpdateConfig{{}, {}, document(R"({"type":"responses"})")})));
 }
 
+void openai_translations() {
+  const auto d = descriptor::presets::openai_chat();
+  realtime::Setup setup;
+  setup.endpoint = realtime::Endpoint::OpenAITranslations;
+  setup.model = "gpt-realtime-translate";
+  setup.target_language = "es";
+  setup.voice = "marin";
+  setup.noise_reduction = "near_field";
+  setup.output_speed = 1.1;
+  setup.input_transcription = true;
+  setup.transcription_model = "gpt-live-transcribe";
+
+  // connect() builds wss://api.openai.com/v1/realtime/translations?model=... with auth header.
+  const auto conn = std::get<realtime::Connection>(realtime::connect(d, setup, "sk-test"));
+  CHECK(conn.url == "wss://api.openai.com/v1/realtime/translations?model=gpt-realtime-translate");
+  CHECK(conn.headers.size() == 1 && conn.headers[0].first == "Authorization" && conn.headers[0].second == "Bearer sk-test");
+
+  // Setup validation refusals.
+  { auto bad = setup; bad.instructions = "no"; CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.translation_setup_invalid"); }
+  { auto bad = setup; bad.tools = {weather(R"({"type":"object"})")}; CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.translation_setup_invalid"); }
+  { auto bad = setup; bad.resume = ""; CHECK(std::get<Error>(realtime::connect(d, bad, "k")).kind == ErrorKind::Unsupported); }
+  { auto bad = setup; bad.turn_detection = false; CHECK(std::get<Error>(realtime::connect(d, bad, "k")).kind == ErrorKind::Unsupported); }
+  { auto bad = setup; bad.target_language = "es/us"; CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.target_language_invalid"); }
+  { auto bad = setup; bad.noise_reduction = "max"; CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.noise_reduction_invalid"); }
+  { auto bad = setup; bad.output_speed = 2.0; CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.output_speed_invalid"); }
+  { auto bad = setup; bad.transcription_model.clear(); CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.transcription_model_required"); }
+  { auto bad = setup; bad.output = {realtime::Modality::Text}; CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.translation_setup_invalid"); }
+  { auto bad = setup; bad.output = {realtime::Modality::Audio, realtime::Modality::Audio}; CHECK(std::get<Error>(realtime::connect(d, bad, "k")).reason == "request.realtime.translation_setup_invalid"); }
+  {
+    realtime::Setup non_tr;
+    non_tr.model = "gpt-realtime-2.1-mini";
+    non_tr.target_language = "es";
+    CHECK(std::get<Error>(realtime::connect(d, non_tr, "k")).kind == ErrorKind::Unsupported);
+  }
+  {
+    realtime::Setup live_bad;
+    live_bad.endpoint = realtime::Endpoint::OpenAILive;
+    live_bad.model = "gpt-live-1.2";
+    live_bad.target_language = "es";
+    CHECK(std::get<Error>(realtime::connect(d, live_bad, "k")).kind == ErrorKind::Unsupported);
+  }
+
+  // open() emits session.update matching OpenAI realtime translations schema.
+  auto codec = realtime::make_codec(d, realtime::Endpoint::OpenAITranslations);
+  CHECK(codec);
+  const auto opened = frames_of(codec->open(setup));
+  CHECK(opened.size() == 1);
+  {
+    const auto doc = document(opened[0]);
+    const auto root = doc->root();
+    const auto audio = root.get("session").get("audio");
+    CHECK(root.get("type").as_string() == "session.update" &&
+          audio.get("input").get("format").get("type").as_string() == "audio/pcm" &&
+          audio.get("input").get("format").get("rate").as_uint() == 24000u &&
+          audio.get("input").get("noise_reduction").get("type").as_string() == "near_field" &&
+          audio.get("input").get("transcription").get("model").as_string() == "gpt-live-transcribe" &&
+          audio.get("output").get("language").as_string() == "es" &&
+          audio.get("output").get("voice").as_string() == "marin" &&
+          audio.get("output").get("speed").as_double() == 1.1);
+  }
+
+  // Client command encoding.
+  const auto aud = frames_of(codec->encode(realtime::Audio{pcm_ramp(1)}));
+  CHECK(document(aud[0])->root().get("type").as_string() == "session.input_audio_buffer.append");
+  const auto commit = frames_of(codec->encode(realtime::EndAudio{}));
+  CHECK(document(commit[0])->root().get("type").as_string() == "session.input_audio_buffer.commit");
+  const auto close = frames_of(codec->encode(realtime::Complete{"evt_close"}));
+  {
+    const auto doc = document(close[0]);
+    CHECK(doc->root().get("type").as_string() == "session.close" && doc->root().get("event_id").as_string() == "evt_close");
+  }
+  // UpdateConfig: turn transcription off (-> null) and change language / noise_reduction.
+  realtime::UpdateConfig upd;
+  upd.event_id = "evt_upd";
+  upd.target_language = "fr";
+  upd.noise_reduction = "off";
+  upd.input_transcription = false;
+  const auto upd_frames = frames_of(codec->encode(upd));
+  {
+    const auto doc = document(upd_frames[0]);
+    const auto audio = doc->root().get("session").get("audio");
+    CHECK(doc->root().get("type").as_string() == "session.update" &&
+          doc->root().get("event_id").as_string() == "evt_upd" &&
+          audio.get("input").get("noise_reduction").is_null() &&
+          audio.get("input").get("transcription").is_null() &&
+          audio.get("output").get("language").as_string() == "fr");
+  }
+  CHECK(std::get<Error>(codec->encode(realtime::UpdateConfig{})).reason == "request.realtime.update_config_empty");
+  CHECK(std::get<Error>(codec->encode(realtime::Text{"hi"})).kind == ErrorKind::Unsupported);
+  CHECK(std::get<Error>(codec->encode(realtime::Respond{})).kind == ErrorKind::Unsupported);
+  CHECK(std::get<Error>(codec->encode(realtime::Cancel{})).kind == ErrorKind::Unsupported);
+  CHECK(std::get<Error>(codec->encode(realtime::VideoFrame{"AAAA"})).kind == ErrorKind::Unsupported);
+
+  // Server event decoding.
+  const std::string server_frames[] = {
+      R"({"type":"session.created","session":{"id":"sess_1","model":"gpt-realtime-translate","expires_at":1756310470}})",
+      R"({"type":"session.updated","event_id":"e2","session":{"id":"sess_1"}})",
+      R"({"type":"session.output_audio.delta","delta":"AAAA","start_ms":10,"end_ms":20})",
+      R"({"type":"session.output_transcript.delta","event_id":"e3","item_id":"i1","delta":"Hola","start_ms":10,"end_ms":20})",
+      R"({"type":"session.output_transcript.done","event_id":"e4","item_id":"i1","transcript":"Hola mundo"})",
+      R"({"type":"session.input_transcript.delta","event_id":"e5","item_id":"i2","delta":"Hello"})",
+      R"({"type":"session.input_transcript.done","event_id":"e6","item_id":"i2","text":"Hello world"})",
+      R"({"type":"session.input_audio_buffer.speech_started"})",
+      R"({"type":"session.input_audio_buffer.speech_stopped"})",
+      R"({"type":"session.input_audio_buffer.committed"})",
+      R"({"type":"error","event_id":"e7","error":{"code":"bad_lang","type":"invalid_request_error","param":"language","client_event_id":"c1"}})",
+      R"({"type":"session.closed","event_id":"e8","reason":"client_closed","session":{"id":"sess_1"},"usage":{"seconds":12}})",
+      R"({"type":"future.event","x":1})",
+  };
+  std::size_t ready_n = 0, upd_n = 0, aud_n = 0, tr_n = 0, ss_n = 0, sp_n = 0, err_n = 0, closed_n = 0, unm_n = 0;
+  for (const auto& raw : server_frames) {
+    const auto decoded = codec->decode(false, raw);
+    CHECK(std::holds_alternative<std::vector<realtime::Event>>(decoded));
+    for (const auto& ev : std::get<std::vector<realtime::Event>>(decoded)) {
+      if (const auto* r = std::get_if<realtime::Ready>(&ev)) { CHECK(r->session_id == "sess_1"); ++ready_n; }
+      else if (const auto* u = std::get_if<realtime::StatusUpdate>(&ev)) {
+        if (u->terminal) { CHECK(u->status == "client_closed" && u->usage && u->usage->extra.at("total_audio_seconds").value == 12u); ++closed_n; }
+        else { CHECK(u->status == "updated"); ++upd_n; }
+      } else if (const auto* a = std::get_if<realtime::AudioDelta>(&ev)) { CHECK(a->pcm.size() == 3 && a->start_ms == 10u); ++aud_n; }
+      else if (const auto* t = std::get_if<realtime::Transcript>(&ev)) {
+        if (t->event_id == "e4") CHECK(!t->input && !t->partial && t->done && t->text == "Hola mundo");
+        if (t->event_id == "e6") CHECK(t->input && !t->partial && t->done && t->text == "Hello world");
+        ++tr_n;
+      } else if (std::holds_alternative<realtime::SpeechStarted>(ev)) ++ss_n;
+      else if (std::holds_alternative<realtime::SpeechStopped>(ev)) ++sp_n;
+      else if (const auto* e = std::get_if<realtime::ProviderError>(&ev)) { CHECK(e->error.vendor_code == "bad_lang" && e->param == "language"); ++err_n; }
+      else if (std::holds_alternative<realtime::Unmodelled>(ev)) ++unm_n;
+    }
+  }
+  CHECK(ready_n == 1 && upd_n == 1 && aud_n == 1 && tr_n == 4 && ss_n == 1 && sp_n == 1 && err_n == 1 && closed_n == 1 && unm_n == 1);
+  CHECK(std::get<Error>(codec->decode(false, R"({"type":"session.output_audio.delta","delta":"!!!"})")).reason == "realtime.audio.not_base64");
+  // Mixed token + second usage erases raw seconds keys so pricing never double-counts duration.
+  {
+    const auto mixed = codec->decode(false, R"({"type":"session.closed","reason":"client_closed","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"seconds":12,"active_seconds":8,"paused_seconds":4}})");
+    const auto& su = std::get<realtime::StatusUpdate>(std::get<std::vector<realtime::Event>>(mixed)[0]);
+    CHECK(su.usage && su.usage->input_total->value == 10u && su.usage->output_total->value == 5u &&
+          su.usage->extra.at("total_audio_seconds").value == 8u &&
+          su.usage->extra.at("total_standby_seconds").value == 4u &&
+          !su.usage->extra.contains("seconds") &&
+          !su.usage->extra.contains("active_seconds") &&
+          !su.usage->extra.contains("paused_seconds"));
+  }
+  // Malformed token counter marks usage inconsistent; detail-only token objects are preserved.
+  {
+    const auto bad_tok = codec->decode(false, R"({"type":"session.closed","reason":"client_closed","usage":{"input_tokens":"bad","output_tokens":5}})");
+    const auto& su = std::get<realtime::StatusUpdate>(std::get<std::vector<realtime::Event>>(bad_tok)[0]);
+    CHECK(su.usage && su.usage->quality == UsageQuality::Inconsistent);
+    const auto det_only = codec->decode(false, R"({"type":"session.closed","reason":"client_closed","usage":{"input_token_details":{"audio_tokens":10}}})");
+    const auto& su2 = std::get<realtime::StatusUpdate>(std::get<std::vector<realtime::Event>>(det_only)[0]);
+    CHECK(su2.usage && su2.usage->extra.at("input_token_details.audio_tokens").value == 10u);
+  }
+  // Redact secret-bearing keys from session.created / session.updated WS events.
+  {
+    const auto evs = std::get<std::vector<realtime::Event>>(codec->decode(
+        false, R"({"type":"session.created","session":{"id":"sess_r","client_secret":{"value":"ek_ws"},"token":"ek_tok"}})"));
+    const auto& r = std::get<realtime::Ready>(evs[0]);
+    const std::string dumped = r.session ? r.session->root().dump() : std::string();
+    CHECK(dumped.find("ek_ws") == std::string::npos && dumped.find("ek_tok") == std::string::npos);
+  }
+  // Foreign UpdateConfig fields return Unsupported.
+  {
+    realtime::UpdateConfig bad_upd;
+    bad_upd.instructions = "nope";
+    CHECK(std::get<Error>(codec->encode(bad_upd)).kind == ErrorKind::Unsupported);
+  }
+
+  // response_bound reports Unmodeled for continuous translation streams.
+  const auto empty_cat = std::get<descriptor::CatalogueSnapshot>(descriptor::load_catalogue(R"({"version":1,"models":[]})"));
+  const auto bound = realtime::response_bound(d, setup, {}, *empty_cat);
+  CHECK(!bound.total && bound.unbounded.size() == 1 && bound.unbounded[0].by == pricing::UnboundedBy::Unmodeled &&
+        bound.unbounded[0].subject == "realtime_translations");
+
+  // Client secrets encoding and redacted decoding (value strictly in Completion::secret, never in raw_events).
+  realtime_translations::CreateClientSecret req;
+  req.expires_after_seconds = 600;
+  req.model = "gpt-realtime-translate";
+  req.target_language = "ko";
+  req.voice = "alloy";
+  req.output_speed = 1.0;
+  req.noise_reduction = "far_field";
+  req.transcription_model = "gpt-live-transcribe";
+  const auto enc = std::get<realtime_translations::Encoded>(realtime_translations::encode(d, req));
+  CHECK(enc.path == "/v1/realtime/translations/client_secrets" && enc.method == "POST" && !enc.charge_on_accept);
+  {
+    const auto doc = document(enc.body);
+    CHECK(doc->root().get("expires_after").get("anchor").as_string() == "created_at" &&
+          doc->root().get("expires_after").get("seconds").as_uint() == 600u &&
+          doc->root().get("session").get("audio").get("output").get("language").as_string() == "ko" &&
+          doc->root().get("session").get("audio").get("input").get("noise_reduction").get("type").as_string() == "far_field");
+  }
+  {
+    auto bad = req; bad.expires_after_seconds = 0;
+    CHECK(std::get<Error>(realtime_translations::encode(d, bad)).reason == "request.realtime_translations.expires_after_invalid");
+  }
+  {
+    auto bad = req; bad.output_speed = 0.1;
+    CHECK(std::get<Error>(realtime_translations::encode(d, bad)).reason == "request.realtime_translations.output_speed_invalid");
+  }
+  {
+    Accumulator acc;
+    realtime_translations::Codec secret_codec(d, acc);
+    const std::string raw_secret = "ek_synthetic_translation_secret_value";
+    secret_codec.buffered(R"({"value":")" + raw_secret + R"(","expires_at":1756310470,"session":{"id":"sess_tr_1","type":"translation","client_secret":{"value":"nested_secret"},"value":"nested_val","token":"ek_other_secret","echo":")" + raw_secret + R"("}})", {});
+    const auto out = std::get<realtime_translations::ClientSecret>(realtime_translations::typed(*acc.outcome()));
+    CHECK(out.value == raw_secret && out.expires_at == 1756310470u && out.session_id == "sess_tr_1" && out.token_sha256.size() == 64);
+    for (const auto& ev : out.raw_events) {
+      const std::string dumped = ev.payload ? ev.payload->root().dump() : std::string();
+      CHECK(dumped.find(raw_secret) == std::string::npos &&
+            dumped.find("nested_secret") == std::string::npos &&
+            dumped.find("nested_val") == std::string::npos &&
+            dumped.find("ek_other_secret") == std::string::npos &&
+            dumped.find("translation") == std::string::npos);
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   try {
     if (argc != 2) throw std::runtime_error("usage: sp_realtime_tests <fixture directory>");
     fixtures = argv[1];
     google_live(); openai_realtime(); response_statuses(); usage_details(); tool_turn_usage(); turn_usage_is_priced(); audio_formats(); policy_facts(); transcription();
-    response_bounds(); live_cached_audio_turns(); live_duplex_interactions(); openai_live_codec();
+    response_bounds(); live_cached_audio_turns(); live_duplex_interactions(); openai_live_codec(); openai_translations();
     std::cout << "realtime properties passed\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << "realtime test failed: " << error.what() << '\n'; return 1; }

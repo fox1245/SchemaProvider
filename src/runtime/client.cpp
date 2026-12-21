@@ -1785,6 +1785,24 @@ PreparedEndpoint<jobs::Outcome> Client::prepare(videos::Request request, RunOpti
   return PreparedEndpoint<jobs::Outcome>(prepare_endpoint<videos::Encoded>(std::move(options), "videos",
       [&] { return videos::encode(client->descriptor, request); }, [&] { return videos::endpoint_facts(client->descriptor, request); }));
 }
+PreparedEndpoint<videos::PageOutcome> Client::prepare(videos::List list, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<videos::PageOutcome>(prepare_endpoint<videos::Encoded>(std::move(options), "videos.list",
+      [&] { return videos::encode(client->descriptor, list); },
+      [&] { return endpoints::call_facts(client->descriptor, "videos", videos::operation(list), {}); }));
+}
+PreparedEndpoint<videos::DeleteOutcome> Client::prepare(videos::Delete del, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<videos::DeleteOutcome>(prepare_endpoint<videos::Encoded>(std::move(options), "videos.delete",
+      [&] { return videos::encode(client->descriptor, del); },
+      [&] { return endpoints::call_facts(client->descriptor, "videos", videos::operation(del), {}); }));
+}
+PreparedEndpoint<jobs::Outcome> Client::prepare(videos::Remix remix, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<jobs::Outcome>(prepare_endpoint<videos::Encoded>(std::move(options), "videos",
+      [&] { return videos::encode(client->descriptor, remix); },
+      [&] { return endpoints::call_facts(client->descriptor, "videos", videos::operation(remix), {}); }));
+}
 PreparedEndpoint<jobs::Outcome> Client::prepare(jobs::Poll poll, RunOptions options) {
   auto client = state_;
   // The poll answers with the job's state, which the codec of the endpoint that started it reads.
@@ -1799,6 +1817,15 @@ PreparedEndpoint<jobs::DownloadOutcome> Client::prepare(jobs::Download download,
 jobs::Outcome Client::complete(videos::Request request, RunOptions options) {
   return complete(prepare(std::move(request), std::move(options)));
 }
+videos::PageOutcome Client::complete(videos::List list, RunOptions options) {
+  return complete(prepare(std::move(list), std::move(options)));
+}
+videos::DeleteOutcome Client::complete(videos::Delete del, RunOptions options) {
+  return complete(prepare(std::move(del), std::move(options)));
+}
+jobs::Outcome Client::complete(videos::Remix remix, RunOptions options) {
+  return complete(prepare(std::move(remix), std::move(options)));
+}
 jobs::Outcome Client::complete(jobs::Poll poll, RunOptions options) {
   return complete(prepare(std::move(poll), std::move(options)));
 }
@@ -1811,6 +1838,12 @@ jobs::Outcome Client::complete(PreparedEndpoint<jobs::Outcome> call) {
   try { return start(std::move(call)).join(); }
   catch (const AdmissionError& error) { return jobs::typed(*error.outcome()); }
 }
+videos::PageOutcome Client::complete(PreparedEndpoint<videos::PageOutcome> call) {
+  return complete_endpoint(std::move(call));
+}
+videos::DeleteOutcome Client::complete(PreparedEndpoint<videos::DeleteOutcome> call) {
+  return complete_endpoint(std::move(call));
+}
 jobs::DownloadOutcome Client::complete(PreparedEndpoint<jobs::DownloadOutcome> call) {
   if (!state_) return jobs::typed_content(*detail::misuse_result());
   if (auto refused = detail::blocking_refused(state_->executor.get())) return jobs::typed_content(*refused);
@@ -1821,6 +1854,12 @@ EndpointCall<jobs::Outcome> Client::start(PreparedEndpoint<jobs::Outcome> call, 
   Callbacks callbacks;
   if (on_outcome) callbacks.on_outcome = [deliver = std::move(on_outcome)](Result result) { deliver(jobs::typed(*result)); };
   return EndpointCall<jobs::Outcome>(start(std::move(call.prepared_), std::move(callbacks)));
+}
+EndpointCall<videos::PageOutcome> Client::start(PreparedEndpoint<videos::PageOutcome> call, std::function<void(videos::PageOutcome)> on_outcome) {
+  return start_endpoint(std::move(call), std::move(on_outcome));
+}
+EndpointCall<videos::DeleteOutcome> Client::start(PreparedEndpoint<videos::DeleteOutcome> call, std::function<void(videos::DeleteOutcome)> on_outcome) {
+  return start_endpoint(std::move(call), std::move(on_outcome));
 }
 EndpointCall<jobs::DownloadOutcome> Client::start(PreparedEndpoint<jobs::DownloadOutcome> call, std::function<void(jobs::DownloadOutcome)> on_outcome) {
   Callbacks callbacks;
@@ -2220,6 +2259,21 @@ EndpointCall<containers::ContainerOutcome> Client::start(PreparedEndpoint<contai
 EndpointCall<containers::FileOutcome> Client::start(PreparedEndpoint<containers::FileOutcome> call, std::function<void(containers::FileOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
 EndpointCall<containers::PageOutcome> Client::start(PreparedEndpoint<containers::PageOutcome> call, std::function<void(containers::PageOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
 EndpointCall<containers::DeleteOutcome> Client::start(PreparedEndpoint<containers::DeleteOutcome> call, std::function<void(containers::DeleteOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+PreparedEndpoint<realtime_translations::Outcome> Client::prepare(realtime_translations::CreateClientSecret create, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<realtime_translations::Outcome>(prepare_endpoint<realtime_translations::Encoded>(std::move(options), "realtime_translations.client_secret",
+      [&] { return realtime_translations::encode(client->descriptor, create); },
+      [&] { return endpoints::call_facts(client->descriptor, "realtime_translations", realtime_translations::operation(create), create.model.value_or(std::string())); }));
+}
+realtime_translations::Outcome Client::complete(realtime_translations::CreateClientSecret create, RunOptions options) {
+  return complete(prepare(std::move(create), std::move(options)));
+}
+realtime_translations::Outcome Client::complete(PreparedEndpoint<realtime_translations::Outcome> call) {
+  return complete_endpoint(std::move(call));
+}
+EndpointCall<realtime_translations::Outcome> Client::start(PreparedEndpoint<realtime_translations::Outcome> call, std::function<void(realtime_translations::Outcome)> on_outcome) {
+  return start_endpoint(std::move(call), std::move(on_outcome));
+}
 Diagnostics Client::diagnostics() const noexcept {
   if (!state_) return {};
   return {state_->slow_callbacks.load(), state_->callback_exceptions.load()};

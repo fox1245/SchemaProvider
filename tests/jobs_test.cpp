@@ -74,13 +74,17 @@ std::string hex(const crypto::Sha256Digest& digest) {
 }
 const char png[] = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGO4ckUEK2IYlRIBAPzqLqpk9vWsAAAAAElFTkSuQmCC";
 
+using VideoEncode = std::variant<videos::Encoded, Error> (*)(const descriptor::ValidatedDescriptor&, const videos::Request&);
+constexpr VideoEncode video_encode = videos::encode;
+jobs::Outcome state_of(const descriptor::ValidatedDescriptor& d, std::string_view body);
+
 void video_submit() {
   const auto router = at("https://openrouter.ai");
   videos::Request request{"x-ai/grok-imagine-video-1.5-lite", "A red fox runs through snow."};
   request.duration = 1; request.resolution = "480p"; request.aspect_ratio = "16:9"; request.audio = false;
   request.references = {Media::image("image/png", std::make_shared<const std::string>(png))};
   request.extensions = document(R"({"seed":7,"provider":{"order":["xai"]}})");
-  const auto wire = encoded(videos::encode, router, request);
+  const auto wire = encoded(video_encode, router, request);
   CHECK(wire.path == "/api/v1/videos" && wire.method == "POST" && wire.charge_on_accept && wire.sink.empty());
   {
     const auto body = document(wire.body);
@@ -93,22 +97,222 @@ void video_submit() {
   // A data URL cannot carry the whitespace a MIME type may have around its parameters.
   for (const char* mime : {"image/png; q=1", "image/png ;q=1", "image/png;\tq=1", "image/png \t;\t q=1"}) {
     auto parameterized = request; parameterized.references = {Media::image(mime, std::make_shared<const std::string>(png))};
-    const auto body = document(encoded(videos::encode, router, parameterized).body);
+    const auto body = document(encoded(video_encode, router, parameterized).body);
     CHECK(body->root().get("input_references").at(0).get("image_url").get("url").as_string() == std::string("data:image/png;q=1;base64,") + png);
   }
   auto marked = request; marked.references = {Media::image("image/png;q=#", std::make_shared<const std::string>(png))};
-  CHECK(refused(videos::encode, router, marked) == ErrorKind::InvalidRequest);
+  CHECK(refused(video_encode, router, marked) == ErrorKind::InvalidRequest);
   auto none = request; none.prompt.clear();
-  CHECK(refused(videos::encode, router, none) == ErrorKind::InvalidRequest);
+  CHECK(refused(video_encode, router, none) == ErrorKind::InvalidRequest);
   auto spaced = request; spaced.resolution = "480 p";
-  CHECK(refused(videos::encode, router, spaced) == ErrorKind::InvalidRequest);
+  CHECK(refused(video_encode, router, spaced) == ErrorKind::InvalidRequest);
   auto zero = request; zero.duration = 0;
-  CHECK(refused(videos::encode, router, zero) == ErrorKind::InvalidRequest);
+  CHECK(refused(video_encode, router, zero) == ErrorKind::InvalidRequest);
   auto uploaded = request; uploaded.references = {Media::file(MediaKind::Image, "file-1", "image/png")};
-  CHECK(refused(videos::encode, router, uploaded) == ErrorKind::Unsupported);
+  CHECK(refused(video_encode, router, uploaded) == ErrorKind::Unsupported);
   auto owned = request; owned.extensions = document(R"({"duration":5})");
-  CHECK(refused(videos::encode, router, owned) == ErrorKind::InvalidRequest);
-  CHECK(refused(videos::encode, at("https://api.openai.com"), request) == ErrorKind::Unsupported);
+  CHECK(refused(video_encode, router, owned) == ErrorKind::InvalidRequest);
+  CHECK(refused(video_encode, at("https://generativelanguage.googleapis.com"), request) == ErrorKind::Unsupported);
+}
+
+std::string multipart_field(std::string_view body, std::string_view name) {
+  const std::string needle = "name=\"" + std::string(name) + "\"\r\n\r\n";
+  const auto at = body.find(needle);
+  if (at == std::string_view::npos) return {};
+  const auto start = at + needle.size();
+  const auto end = body.find("\r\n--", start);
+  return std::string(body.substr(start, end == std::string_view::npos ? body.size() - start : end - start));
+}
+descriptor::PolicySnapshot policy_openai_at(std::string_view origin) {
+  auto parsed = json::parse(config_defaults::descriptor_policy_json);
+  CHECK(std::holds_alternative<json::Document>(parsed));
+  std::string text = "{";
+  for (auto member : std::get<json::Document>(parsed).root().members()) {
+    if (text.size() > 1) text += ',';
+    if (member.key != "endpoints") { text += json::quote(member.key) + ":" + member.value.dump(); continue; }
+    text += "\"endpoints\":[";
+    for (auto fact : member.value.elements()) text += fact.dump() + ",";
+    text += R"({"endpoint":"videos","shape":"openai","origins":[)" + json::quote(origin) +
+            R"(],"paths":{"submit":"/v1/videos","poll":"/v1/videos/{id}","download":"/v1/videos/{id}/content","list":"/v1/videos","delete":"/v1/videos/{id}","remix":"/v1/videos/{id}/remix"},"billing":{"submit":"model","poll":"none","download":"none","list":"none","delete":"none","remix":"unpriced"},"charge_on_accept":true}])";
+  }
+  auto policy = descriptor::load_policy(text + "}", config_defaults::codec_defaults_json);
+  CHECK(std::holds_alternative<descriptor::PolicySnapshot>(policy));
+  return std::get<descriptor::PolicySnapshot>(std::move(policy));
+}
+void openai_videos() {
+  const auto openai = at("https://api.openai.com");
+  const auto router = at("https://openrouter.ai");
+  videos::Request request{"sora-2", "A fox runs through snow."};
+  request.duration = 4;
+  request.size = "1280x720";
+  request.references = {Media::image("image/png", std::make_shared<const std::string>(png))};
+  const auto wire = encoded(video_encode, openai, request);
+  CHECK(wire.path == "/v1/videos" && wire.method == "POST" && wire.charge_on_accept &&
+        wire.content_type.starts_with("multipart/form-data; boundary=sp-boundary-"));
+  CHECK(multipart_field(wire.body, "model") == "sora-2" &&
+        multipart_field(wire.body, "prompt") == "A fox runs through snow." &&
+        multipart_field(wire.body, "seconds") == "4" &&
+        multipart_field(wire.body, "size") == "1280x720");
+  CHECK(wire.body.find("name=\"input_reference\"; filename=\"reference.png\"\r\nContent-Type: image/png\r\n\r\n") != std::string::npos);
+
+  // OpenRouter-only fields, >1 reference, and non-inline references are refused on OpenAI.
+  { auto bad = request; bad.aspect_ratio = "16:9"; CHECK(refused(video_encode, openai, bad) == ErrorKind::Unsupported); }
+  { auto bad = request; bad.resolution = "720p"; CHECK(refused(video_encode, openai, bad) == ErrorKind::Unsupported); }
+  { auto bad = request; bad.audio = true; CHECK(refused(video_encode, openai, bad) == ErrorKind::Unsupported); }
+  {
+    auto bad = request;
+    bad.references.push_back(Media::image("image/png", std::make_shared<const std::string>(png)));
+    CHECK(refused(video_encode, openai, bad) == ErrorKind::InvalidRequest);
+  }
+  {
+    auto bad = request;
+    bad.references = {Media::url(MediaKind::Image, "https://example.com/a.png", "image/png")};
+    CHECK(refused(video_encode, openai, bad) == ErrorKind::Unsupported);
+  }
+  {
+    auto bad = request;
+    bad.prompt = std::string("\xff\xfe");
+    CHECK(refused(video_encode, openai, bad) == ErrorKind::InvalidRequest);
+  }
+  {
+    auto bad = request;
+    bad.model = "sora-2\r\ninjected";
+    CHECK(refused(video_encode, openai, bad) == ErrorKind::InvalidRequest);
+  }
+  {
+    auto bad = request;
+    bad.references.clear();
+    bad.prompt.assign(openai.policy()->resources().request_bytes + 16, 'x');
+    CHECK(refused(video_encode, openai, bad) == ErrorKind::ResourceLimit);
+  }
+
+  // State decoding: outputs=1 on Completed without urls, plus OpenAI metadata fields.
+  const auto oai_done = state_of(openai, R"({"id":"video_1","object":"video","model":"sora-2","status":"completed","progress":100,"seconds":"4","size":"1280x720","created_at":1750000000,"completed_at":1750000060,"expires_at":1750003600,"remixed_from_video_id":"video_0"})");
+  const auto& s = std::get<jobs::State>(oai_done);
+  CHECK(s.status == jobs::Status::Completed && s.outputs == 1 && s.progress == 100u && s.seconds == "4" &&
+        s.size == "1280x720" && s.created_at == 1750000000u && s.completed_at == 1750000060u &&
+        s.expires_at == 1750003600u && s.remixed_from_video_id == "video_0");
+  const auto oai_queued = state_of(openai, R"({"id":"video_2","status":"queued","progress":0})");
+  CHECK(std::get<jobs::State>(oai_queued).status == jobs::Status::Pending &&
+        std::get<jobs::State>(oai_queued).outputs == 0 &&
+        std::get<jobs::State>(oai_queued).progress == 0u);
+  const auto bad_prog = state_of(openai, R"({"id":"video_3","status":"in_progress","progress":101})");
+  CHECK(std::holds_alternative<Failure>(bad_prog) &&
+        std::get<Failure>(bad_prog).error.reason == "jobs.state.progress_invalid");
+
+  // OpenAI Download omits ?index= and supports ?variant=video|thumbnail|spritesheet.
+  using DownloadEncode = std::variant<jobs::Encoded, Error> (*)(const descriptor::ValidatedDescriptor&, const jobs::Download&);
+  const jobs::Handle handle{"videos", "https://api.openai.com", "video_1", "sora-2"};
+  CHECK(encoded(static_cast<DownloadEncode>(jobs::encode), openai, jobs::Download{handle}).path == "/v1/videos/video_1/content");
+  for (const char* v : {"video", "thumbnail", "spritesheet"}) {
+    jobs::Download dl{handle}; dl.variant = v;
+    CHECK(encoded(static_cast<DownloadEncode>(jobs::encode), openai, dl).path == std::string("/v1/videos/video_1/content?variant=") + v);
+  }
+  CHECK(refused(static_cast<DownloadEncode>(jobs::encode), openai, jobs::Download{handle, 1}) == ErrorKind::InvalidRequest);
+  { jobs::Download dl{handle}; dl.variant = "gif"; CHECK(refused(static_cast<DownloadEncode>(jobs::encode), openai, dl) == ErrorKind::InvalidRequest); }
+  {
+    const jobs::Handle or_handle{"videos", "https://openrouter.ai", "job-1", "m"};
+    jobs::Download dl{or_handle}; dl.variant = "thumbnail";
+    CHECK(refused(static_cast<DownloadEncode>(jobs::encode), router, dl) == ErrorKind::Unsupported);
+  }
+
+  // List, Delete, Remix encoding and decoding.
+  using ListEncode = std::variant<videos::Encoded, Error> (*)(const descriptor::ValidatedDescriptor&, const videos::List&);
+  using DeleteEncode = std::variant<videos::Encoded, Error> (*)(const descriptor::ValidatedDescriptor&, const videos::Delete&);
+  using RemixEncode = std::variant<videos::Encoded, Error> (*)(const descriptor::ValidatedDescriptor&, const videos::Remix&);
+  videos::List list{10, "video 0", "desc"};
+  const auto list_wire = encoded(static_cast<ListEncode>(videos::encode), openai, list);
+  CHECK(list_wire.method == "GET" && list_wire.path == "/v1/videos?limit=10&after=video%200&order=desc" && !list_wire.charge_on_accept);
+  CHECK(refused(static_cast<ListEncode>(videos::encode), openai, videos::List{0}) == ErrorKind::InvalidRequest);
+  CHECK(refused(static_cast<ListEncode>(videos::encode), openai, videos::List{{}, {}, "sideways"}) == ErrorKind::InvalidRequest);
+  const auto del_wire = encoded(static_cast<DeleteEncode>(videos::encode), openai, videos::Delete{"video_1"});
+  CHECK(del_wire.method == "DELETE" && del_wire.path == "/v1/videos/video_1" && !del_wire.charge_on_accept);
+  CHECK(refused(static_cast<DeleteEncode>(videos::encode), openai, videos::Delete{"../bad"}) == ErrorKind::InvalidRequest);
+  const auto remix_wire = encoded(static_cast<RemixEncode>(videos::encode), openai, videos::Remix{"video_1", "Add snow."});
+  CHECK(remix_wire.method == "POST" && remix_wire.path == "/v1/videos/video_1/remix" && remix_wire.charge_on_accept &&
+        document(remix_wire.body)->root().get("prompt").as_string() == "Add snow.");
+  CHECK(refused(static_cast<RemixEncode>(videos::encode), openai, videos::Remix{"video_1", ""}) == ErrorKind::InvalidRequest);
+
+  // Page and Delete codec checks (including empty-200 failure and id mismatch).
+  {
+    Accumulator acc;
+    videos::Codec codec(openai, acc, videos::Codec::Kind::Page, {});
+    codec.buffered(R"({"data":[{"id":"video_1","model":"sora-2","status":"completed","progress":100}],"first_id":"video_1","last_id":"video_1","has_more":true})", {});
+    const auto page = std::get<videos::Page>(videos::typed_page(*acc.outcome()));
+    CHECK(page.items.size() == 1 && page.items[0].handle.id == "video_1" && page.items[0].outputs == 1 &&
+          page.has_more && page.first_id == "video_1" && page.last_id == "video_1");
+  }
+  {
+    Accumulator acc;
+    videos::Codec codec(openai, acc, videos::Codec::Kind::Deleted, "video_1");
+    codec.buffered("", {true, ErrorKind::Truncated, {}, {}, {}, 204});
+    const auto del = std::get<videos::Deleted>(videos::typed_deleted(*acc.outcome()));
+    CHECK(del.deleted && del.id == "video_1");
+  }
+  {
+    Accumulator acc;
+    videos::Codec codec(openai, acc, videos::Codec::Kind::Deleted, "video_1");
+    codec.buffered("", {true, ErrorKind::Truncated, {}, {}, {}, 200});
+    const auto failed = videos::typed_deleted(*acc.outcome());
+    CHECK(std::holds_alternative<Failure>(failed) && std::get<Failure>(failed).error.reason == "videos.delete.unconfirmed");
+  }
+  {
+    Accumulator acc;
+    videos::Codec codec(openai, acc, videos::Codec::Kind::Deleted, "video_1");
+    codec.buffered(R"({"id":"video_other","object":"video.deleted","deleted":true})", {true, ErrorKind::Truncated, {}, {}, {}, 200});
+    const auto failed = videos::typed_deleted(*acc.outcome());
+    CHECK(std::holds_alternative<Failure>(failed) && std::get<Failure>(failed).error.reason == "videos.delete.unconfirmed");
+  }
+  {
+    Accumulator acc;
+    videos::Codec codec(openai, acc, videos::Codec::Kind::Deleted, "video_1");
+    codec.buffered(R"({"deleted":true})", {true, ErrorKind::Truncated, {}, {}, {}, 200});
+    const auto del = std::get<videos::Deleted>(videos::typed_deleted(*acc.outcome()));
+    CHECK(del.deleted && del.id == "video_1");
+  }
+  {
+    Accumulator acc;
+    videos::Codec codec(openai, acc, videos::Codec::Kind::Deleted, "video_1");
+    codec.buffered(R"({"deleted":true})", {true, ErrorKind::Truncated, {}, {}, {}, 202});
+    CHECK(std::holds_alternative<Failure>(videos::typed_deleted(*acc.outcome())));
+  }
+  {
+    Accumulator acc;
+    videos::Codec codec(openai, acc, videos::Codec::Kind::Deleted, "video_1");
+    codec.buffered("unexpected", {true, ErrorKind::Truncated, {}, {}, {}, 204});
+    CHECK(std::holds_alternative<Failure>(videos::typed_deleted(*acc.outcome())));
+  }
+
+  // Runtime ScriptTransport round-trip for OpenAI Videos submit/list/remix/download/delete.
+  auto loaded = descriptor::load(R"({"descriptor_version":1,"revision":1,"id":"oai-videos-rt","family":"openai.chat","connection":{"base_url":"http://127.0.0.1:18080","paths":{"buffered":"/v1/chat/completions","streaming":"/v1/chat/completions"}}})",
+                                 policy_openai_at(local));
+  CHECK(std::holds_alternative<descriptor::ValidatedDescriptor>(loaded));
+  auto executor = std::make_shared<QueueExecutor>();
+  auto transport = std::make_shared<ScriptTransport>();
+  runtime::Options opts;
+  opts.api_key = "synthetic-key";
+  auto client = runtime::detail::ClientAccess::make(std::get<descriptor::ValidatedDescriptor>(std::move(loaded)), opts, executor, transport);
+  auto run = [&] { runtime::RunOptions r; r.deadline = executor->now() + 10s; return r; };
+  auto exec = [&](auto p) { auto c = client.start(std::move(p)); executor->drain(); return c.join(); };
+
+  transport->script = [](Exchange& e) { e.reply(200, "application/json", R"({"id":"video_rt","model":"sora-2","status":"completed","progress":100,"seconds":"4"})"); };
+  const auto submitted = std::get<jobs::State>(exec(client.prepare(videos::Request{"sora-2", "A fox."}, run())));
+  CHECK(submitted.handle.id == "video_rt" && submitted.outputs == 1 && submitted.progress == 100u);
+  transport->script = [](Exchange& e) { e.reply(200, "application/json", R"({"data":[{"id":"video_rt","model":"sora-2","status":"completed"}],"first_id":"video_rt","last_id":"video_rt","has_more":false})"); };
+  const auto listed = std::get<videos::Page>(exec(client.prepare(videos::List{5}, run())));
+  CHECK(listed.items.size() == 1 && listed.items[0].handle.id == "video_rt");
+  transport->script = [](Exchange& e) { e.reply(200, "application/json", R"({"id":"video_rmx","model":"sora-2","status":"queued","remixed_from_video_id":"video_rt"})"); };
+  const auto remixed = std::get<jobs::State>(exec(client.prepare(videos::Remix{"video_rt", "Night scene."}, run())));
+  CHECK(remixed.handle.id == "video_rmx" && remixed.handle.model == "sora-2" && remixed.remixed_from_video_id == "video_rt" &&
+        remixed.model.relation == ServedRelation::NotReported);
+  transport->script = [](Exchange& e) { e.reply(200, "image/webp", "RIFFWEBP"); };
+  jobs::Download thumb{submitted.handle}; thumb.variant = "thumbnail";
+  const auto dl = std::get<jobs::Content>(exec(client.prepare(thumb, run())));
+  CHECK(transport->exchanges.back()->request.url == "http://127.0.0.1:18080/v1/videos/video_rt/content?variant=thumbnail" &&
+        dl.content_type == "image/webp");
+  transport->script = [](Exchange& e) { e.reply(200, "application/json", R"({"id":"video_rt","object":"video.deleted","deleted":true})"); };
+  const auto deleted = std::get<videos::Deleted>(exec(client.prepare(videos::Delete{"video_rt"}, run())));
+  CHECK(deleted.deleted && deleted.id == "video_rt");
 }
 
 void job_requests() {
@@ -403,6 +607,6 @@ void runtime_job() {
 }  // namespace
 
 int main() {
-  try { video_submit(); job_requests(); job_states(); job_content(); interaction_jobs(); response_jobs(); runtime_job(); std::cout << "job properties passed\n"; return 0; }
+  try { video_submit(); openai_videos(); job_requests(); job_states(); job_content(); interaction_jobs(); response_jobs(); runtime_job(); std::cout << "job properties passed\n"; return 0; }
   catch (const std::exception& error) { std::cerr << "job test failed: " << error.what() << '\n'; return 1; }
 }

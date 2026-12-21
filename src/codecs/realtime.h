@@ -18,7 +18,7 @@
 #include <vector>
 
 namespace sp::realtime {
-enum class Endpoint { Auto, OpenAILive };
+enum class Endpoint { Auto, OpenAILive, OpenAITranslations };
 enum class LiveRole { Primary, Sideband, Fork };
 enum class Modality { Audio, Text };
 struct Tool {
@@ -86,6 +86,13 @@ struct Setup {
   std::shared_ptr<const json::Document> client_config{};
   // Optional client `event_id` on `session.start`.
   std::optional<std::string> start_event_id{};
+  // OpenAI Realtime Translations (`/v1/realtime/translations`):
+  // Target output language code (e.g., `"es"`, `"ko"`, `"en"`).
+  std::optional<std::string> target_language{};
+  // Noise reduction: `"near_field"`, `"far_field"`, or `"off"` (sends `null`).
+  std::optional<std::string> noise_reduction{};
+  // Output speech speed in `[0.25, 1.5]`.
+  std::optional<double> output_speed{};
 };
 
 // Client commands.
@@ -130,6 +137,13 @@ struct UpdateConfig {
   std::shared_ptr<const json::Document> delegation{};
   std::shared_ptr<const json::Document> triggers{};
   std::optional<std::string> event_id{};
+  // OpenAI Realtime Translations mid-session `session.update` fields:
+  std::optional<std::string> target_language{};
+  std::optional<std::string> voice{};
+  std::optional<std::string> noise_reduction{};
+  std::optional<double> output_speed{};
+  std::optional<bool> input_transcription{};
+  std::optional<std::string> transcription_model{};
 };
 // OpenAI GPT-Live commands (D8-rev3).
 struct InputAudioMute {

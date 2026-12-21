@@ -35,6 +35,13 @@ struct State {
   ServedModel model;
   AttemptEvidence attempt{};
   std::vector<RawWire> raw_events;
+  // OpenAI Videos metadata (optional; unset when not reported).
+  std::optional<std::uint32_t> progress{};
+  std::optional<std::uint64_t> created_at{};
+  std::optional<std::uint64_t> completed_at{};
+  std::string seconds{};
+  std::string size{};
+  std::string remixed_from_video_id{};
 };
 using Outcome = std::variant<State, Failure>;
 
@@ -46,6 +53,8 @@ struct Download {
   std::size_t index = 0;
   std::string path{};
   std::uint64_t max_bytes = std::uint64_t{1} << 32;
+  // OpenAI Videos content variant: `"video"`, `"thumbnail"`, or `"spritesheet"`.
+  std::optional<std::string> variant{};
 };
 struct Content {
   // In memory, or empty when written to `path`.

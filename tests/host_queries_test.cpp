@@ -1527,6 +1527,9 @@ constexpr BuiltinBilling builtin_billing[]{
     {"transcription", "openrouter", "transcribe", Billing::Model},
     {"videos", "openrouter", "submit", Billing::Model}, {"videos", "openrouter", "poll", Billing::None},
     {"videos", "openrouter", "download", Billing::None},
+    {"videos", "openai", "submit", Billing::Model}, {"videos", "openai", "poll", Billing::None},
+    {"videos", "openai", "download", Billing::None}, {"videos", "openai", "list", Billing::None},
+    {"videos", "openai", "delete", Billing::None}, {"videos", "openai", "remix", Billing::Unpriced},
     {"files", "openai", "upload", Billing::None}, {"files", "openai", "get", Billing::None}, {"files", "openai", "list", Billing::None},
     {"files", "openai", "delete", Billing::None}, {"files", "openai", "content", Billing::None}, {"files", "openai", "start", Billing::None},
     {"files", "openai", "part", Billing::None}, {"files", "openai", "complete", Billing::None}, {"files", "openai", "cancel", Billing::None},
@@ -1560,6 +1563,8 @@ constexpr BuiltinBilling builtin_billing[]{
     {"stores", "google", "document_get", Billing::None}, {"stores", "google", "document_list", Billing::None},
     {"stores", "google", "document_delete", Billing::None}, {"stores", "google", "operation_get", Billing::None},
     {"realtime", "google", "connect", Billing::Model}, {"realtime", "openai", "connect", Billing::Model},
+    {"realtime_translations", "openai", "connect", Billing::Model},
+    {"realtime_translations", "openai", "create_client_secret", Billing::None},
     {"live_interactions", "google", "connect", Billing::Model},
     {"live_interactions", "google", "create_auth_token", Billing::None},
     {"live_interactions", "google", "delete_auth_token", Billing::None},
@@ -1706,6 +1711,11 @@ void endpoint_facts_of_prepared_calls() {
   reports(direct.prepare(batches::Cancel{"batch_1"}), "batches", "cancel", Billing::None);
   // An OpenAI batch's results are its output file.
   reports(direct.prepare(batches::Results{batch_at(openai, "openai", "batch_1", "file-out")}), "files", "content", Billing::None);
+  reports(direct.prepare(videos::Request{"sora-2", "A fox in the snow."}), "videos", "submit", Billing::Model, "sora-2");
+  reports(direct.prepare(videos::List{}), "videos", "list", Billing::None);
+  reports(direct.prepare(videos::Delete{"video_1"}), "videos", "delete", Billing::None);
+  reports(direct.prepare(videos::Remix{"video_1", "Make it brighter."}), "videos", "remix", Billing::Unpriced);
+  reports(direct.prepare(realtime_translations::CreateClientSecret{}), "realtime_translations", "create_client_secret", Billing::None);
   auto responses = client_of(descriptor_of("openai.responses"));
   reports(responses.prepare(tokens::Count{responses::Request::simple("zz-count", "hi", 16)}), "tokens", "count", Billing::None, "zz-count");
 

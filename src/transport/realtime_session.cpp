@@ -383,7 +383,9 @@ std::variant<Session, Error> open(transport::Transport& transport, const descrip
   const std::string_view endpoint =
       setup.endpoint == Endpoint::OpenAILive
           ? "live_sessions"
-          : (descriptor.family() == "google.interactions" ? "live_interactions" : "realtime");
+          : (setup.endpoint == Endpoint::OpenAITranslations
+                 ? "realtime_translations"
+                 : (descriptor.family() == "google.interactions" ? "live_interactions" : "realtime"));
   state->is_live_interactions = endpoint == "live_interactions";
   state->is_openai_live = endpoint == "live_sessions";
   state->is_sideband = state->is_openai_live && setup.live_role == LiveRole::Sideband;

@@ -180,7 +180,8 @@ void policy_facts() {
   };
   const std::string fact = R"({"endpoint":"images","shape":"openai","origins":["https://api.openai.com"],"paths":{"generate":"/v1/images/generations"}})";
   CHECK(std::holds_alternative<descriptor::PolicySnapshot>(policy_with("[" + fact + "]")));
-  refused_at(R"([{"endpoint":"videos","shape":"openai","origins":["https://api.openai.com"],"paths":{"generate":"/v1/videos"}}])", "/endpoints/shape");
+  refused_at(R"([{"endpoint":"videos","shape":"anthropic","origins":["https://api.anthropic.com"],"paths":{"generate":"/v1/videos"}}])", "/endpoints/shape");
+  refused_at(R"([{"endpoint":"videos","shape":"openai","origins":["https://api.openai.com"],"paths":{"generate":"/v1/videos"}}])", "/endpoints/paths");
   refused_at(R"([{"endpoint":"images","shape":"openai","origins":["https://api.openai.com/v1"],"paths":{"generate":"/v1/images/generations"}}])", "/endpoints/origins");
   refused_at(R"([{"endpoint":"images","shape":"openai","origins":["https://api.openai.com"],"paths":{"generate":"v1/images"}}])", "/endpoints/paths");
   refused_at(R"([{"endpoint":"images","shape":"openai","origins":["https://api.openai.com"],"paths":{"generate":"/v1/images?x=1"}}])", "/endpoints/paths");

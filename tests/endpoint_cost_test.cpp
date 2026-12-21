@@ -215,6 +215,7 @@ const auto direct_policy = load(policy_with([](json::Value fact) {
                                  R"("operation":{"type":"string","max_length":16,"token":true}}})");
     return text;
   }
+  if (name == "videos" && fact.get("shape").as_string() == "openai") return std::string{};
   return fact.dump();
 }, [] {
   auto parsed = json::parse(config_defaults::descriptor_policy_json);
@@ -223,7 +224,7 @@ const auto direct_policy = load(policy_with([](json::Value fact) {
   for (auto fact : root.get("endpoints").elements()) {
     const auto name = fact.get("endpoint").as_string();
     if (name == "rerank") added.push_back(fact_text(fact, {}, {{"origins", R"(["https://api.openai.com"])"}}));
-    if (name == "videos")
+    if (name == "videos" && fact.get("shape").as_string() == "openrouter")
       added.push_back(fact_text(fact, {}, {{"origins", R"(["https://api.openai.com"])"},
                                            {"options", R"({"type":"object","properties":{"audio":{"type":"boolean"},"seed":{"type":"integer","minimum":0}}})"}}));
   }
@@ -698,9 +699,18 @@ void videos_bound() {
   CHECK(dimensions_of(twice_facts) == "audio=true,audio=false,operation=submit,resolution=720p");
   bound = bound_of(direct.prepare(twice));
   CHECK(!bound.total && has(bound.unbounded, UnboundedBy::Unmodeled, "dimensions"));
-  // At the routing gateway, the only origin the built-in policy admits videos at, it keeps no bound.
+  // At the routing gateway, it keeps no bound; at OpenAI direct, builtin videos admits submit (model) and remix (unpriced).
   auto router = client_of(openrouter_chat());
   CHECK(has(bound_of(router.prepare(video)).unbounded, UnboundedBy::RouteCeiling, "vendor/video"));
+  auto direct_builtin = client_of(openai_chat());
+  videos::Request openai_video{"vendor/video", "A fox in the snow."};
+  openai_video.duration = 4;
+  openai_video.size = "1280x720";
+  const auto oai_bound = bound_of(direct_builtin.prepare(openai_video));
+  CHECK(nano(oai_bound) == rounded(4 * video_second_rate + tokens));
+  const auto remix_call = direct_builtin.prepare(videos::Remix{"video_1", "Make it snow harder."});
+  CHECK(ok(remix_call).endpoint_facts().billing == descriptor::EndpointBilling::Unpriced);
+  CHECK(!bound_of(remix_call).total && has(bound_of(remix_call).unbounded, UnboundedBy::Unmodeled, "videos/remix"));
 }
 
 // ---- the estimate of a finished call, from each result type ------------------------------------------------------

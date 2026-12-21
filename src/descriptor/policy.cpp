@@ -803,12 +803,14 @@ class PolicyLoader {
           if (endpoint == "transcription" && shape == "openrouter") return {"transcribe"};
           // A job: submit starts it, poll reads its state, download fetches one output.
           if (endpoint == "videos" && shape == "openrouter") return {"submit", "poll", "download"};
+          if (endpoint == "videos" && shape == "openai") return {"submit", "poll", "download", "list", "delete", "remix"};
           // OpenAI and Google also upload a file in parts: OpenAI Uploads, and Google's resumable upload, whose later
           // steps go to the upload URL its start returns.
           if (endpoint == "files" && shape == "openai") return {"upload", "get", "list", "delete", "content", "start", "part", "complete", "cancel"};
           if (endpoint == "files" && shape == "google") return {"upload", "get", "list", "delete", "content", "start"};
           // A realtime session (D8): the WebSocket path it connects to, plus live_interactions ephemeral auth tokens.
           if (endpoint == "realtime" && (shape == "google" || shape == "openai")) return {"connect"};
+          if (endpoint == "realtime_translations" && shape == "openai") return {"connect", "create_client_secret"};
           if (endpoint == "live_interactions" && shape == "google") return {"connect", "create_auth_token", "delete_auth_token"};
           if (endpoint == "live_sessions" && shape == "openai")
             return {"connect", "attach", "fork_ws", "create", "fork", "content", "accept", "reject", "hangup", "refer"};
@@ -846,6 +848,7 @@ class PolicyLoader {
                  (endpoint == "transcription" && (operation == "transcribe" || operation == "translate")) ||
                  (endpoint == "videos" && operation == "submit") || (endpoint == "tokens" && operation == "count") ||
                  (endpoint == "realtime" && operation == "connect") ||
+                 (endpoint == "realtime_translations" && operation == "connect") ||
                  (endpoint == "live_interactions" && operation == "connect") ||
                  (endpoint == "live_sessions" && operation == "connect");
         };
@@ -854,6 +857,7 @@ class PolicyLoader {
           if (value == EndpointBilling::Carried) return endpoint == "batches" && operation == "submit";
           if (value == EndpointBilling::Unpriced)
             return endpoint == "stores" ||
+                   (endpoint == "videos" && operation == "remix") ||
                    (endpoint == "containers" && operation == "create") ||
                    (endpoint == "live_sessions" &&
                     (operation == "fork_ws" || operation == "create" || operation == "fork" || operation == "accept"));
@@ -1006,7 +1010,8 @@ class PolicyLoader {
             }
           }
           // A realtime session (D8) pins the formats of its audio and names the close codes that report a failure.
-          const bool is_realtime = fact.endpoint == "realtime" || fact.endpoint == "live_interactions" || fact.endpoint == "live_sessions";
+          const bool is_realtime = fact.endpoint == "realtime" || fact.endpoint == "realtime_translations" ||
+                                   fact.endpoint == "live_interactions" || fact.endpoint == "live_sessions";
           if (!is_realtime && (e.get("audio").valid() || e.get("close_codes").valid()))
             fail("/endpoints", "audio formats and close codes on realtime endpoints only");
           if (!is_realtime && e.get("output_cap").valid()) fail("/endpoints/output_cap", "an output cap on realtime endpoints only");

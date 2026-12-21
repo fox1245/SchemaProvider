@@ -46,7 +46,20 @@ std::variant<Encoded, Error> encode(const descriptor::ValidatedDescriptor& descr
   if (auto* error = std::get_if<Error>(&found)) return *error;
   auto& [fact, path] = std::get<0>(found);
   if (!download.max_bytes) return bad(reason::jobs_request::download_limit_invalid);
-  Encoded encoded{std::move(path) + "?index=" + std::to_string(download.index), {}, download.handle.model, false, fact->auth};
+  const bool openai_video = download.handle.endpoint == "videos" && fact->shape == "openai";
+  std::string target = std::move(path);
+  if (openai_video) {
+    if (download.index != 0) return bad(reason::jobs_request::index_unsupported);
+    if (download.variant) {
+      if (*download.variant != "video" && *download.variant != "thumbnail" && *download.variant != "spritesheet")
+        return bad(reason::jobs_request::variant_invalid);
+      target += "?variant=" + *download.variant;
+    }
+  } else {
+    if (download.variant) return reason::error(ErrorKind::Unsupported, reason::jobs_request::variant_unsupported);
+    target += "?index=" + std::to_string(download.index);
+  }
+  Encoded encoded{std::move(target), {}, download.handle.model, false, fact->auth};
   endpoints::add_fact_headers(encoded, *fact);
   encoded.method = "GET";
   encoded.content_type.clear();

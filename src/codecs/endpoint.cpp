@@ -1,5 +1,6 @@
 #include "codecs/endpoint.h"
 #include "codecs/auth_tokens.h"
+#include "codecs/realtime_translations.h"
 #include "codecs/batches.h"
 #include "codecs/live_sessions.h"
 #include "codecs/skills.h"
@@ -10,6 +11,7 @@
 #include "codecs/generations.h"
 #include "codecs/images.h"
 #include "codecs/jobs.h"
+#include "codecs/videos.h"
 #include "codecs/moderation.h"
 #include "codecs/rerank.h"
 #include "codecs/speech.h"
@@ -88,6 +90,10 @@ std::unique_ptr<Codec> make_codec(std::string_view name, const descriptor::Valid
   if (name == "transcription") return std::make_unique<transcription::Codec>(descriptor, accumulator, std::move(requested), limits);
   // A job's state, from a submit or a poll, and one output it made.
   if (name == "videos") return std::make_unique<jobs::StateCodec>(descriptor, accumulator, std::move(requested), std::string(name), limits, context.job);
+  if (name == "videos.list") return std::make_unique<videos::Codec>(descriptor, accumulator, videos::Codec::Kind::Page, std::move(requested), limits);
+  if (name == "videos.delete") return std::make_unique<videos::Codec>(descriptor, accumulator, videos::Codec::Kind::Deleted, std::move(requested), limits);
+  if (name == "realtime_translations.client_secret")
+    return std::make_unique<realtime_translations::Codec>(descriptor, accumulator, limits);
   if (name == "content") return std::make_unique<jobs::ContentCodec>(accumulator, limits);
   // A file's content and batch results are documents: a text or JSON body is the content, whatever type the provider gives it.
   if (name == "content.document") return std::make_unique<jobs::ContentCodec>(accumulator, limits, true);

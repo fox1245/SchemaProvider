@@ -16,6 +16,7 @@
 #include "codecs/speech.h"
 #include "codecs/transcription.h"
 #include "codecs/videos.h"
+#include "codecs/realtime_translations.h"
 #include "codecs/files.h"
 #include "codecs/batches.h"
 #include "codecs/stores.h"
@@ -249,6 +250,9 @@ inline speech::Outcome typed_outcome(const sp::Outcome& outcome, const speech::O
 inline transcription::Outcome typed_outcome(const sp::Outcome& outcome, const transcription::Outcome*) { return transcription::typed(outcome); }
 inline jobs::Outcome typed_outcome(const sp::Outcome& outcome, const jobs::Outcome*) { return jobs::typed(outcome); }
 inline jobs::DownloadOutcome typed_outcome(const sp::Outcome& outcome, const jobs::DownloadOutcome*) { return jobs::typed_content(outcome); }
+inline videos::PageOutcome typed_outcome(const sp::Outcome& outcome, const videos::PageOutcome*) { return videos::typed_page(outcome); }
+inline videos::DeleteOutcome typed_outcome(const sp::Outcome& outcome, const videos::DeleteOutcome*) { return videos::typed_deleted(outcome); }
+inline realtime_translations::Outcome typed_outcome(const sp::Outcome& outcome, const realtime_translations::Outcome*) { return realtime_translations::typed(outcome); }
 inline files::Outcome typed_outcome(const sp::Outcome& outcome, const files::Outcome*) { return files::typed(outcome); }
 inline files::PageOutcome typed_outcome(const sp::Outcome& outcome, const files::PageOutcome*) { return files::typed_page(outcome); }
 inline files::DeleteOutcome typed_outcome(const sp::Outcome& outcome, const files::DeleteOutcome*) { return files::typed_deleted(outcome); }
@@ -364,14 +368,24 @@ class Client {
   // Provider jobs: a video submit answers with the job's state. Poll its handle until the job finishes, then
   // download each output. A poll and a download are never charged, so they retry as ordinary reads do.
   PreparedEndpoint<jobs::Outcome> prepare(videos::Request, RunOptions = {});
+  PreparedEndpoint<videos::PageOutcome> prepare(videos::List, RunOptions = {});
+  PreparedEndpoint<videos::DeleteOutcome> prepare(videos::Delete, RunOptions = {});
+  PreparedEndpoint<jobs::Outcome> prepare(videos::Remix, RunOptions = {});
   PreparedEndpoint<jobs::Outcome> prepare(jobs::Poll, RunOptions = {});
   PreparedEndpoint<jobs::DownloadOutcome> prepare(jobs::Download, RunOptions = {});
   jobs::Outcome complete(videos::Request, RunOptions = {});
+  videos::PageOutcome complete(videos::List, RunOptions = {});
+  videos::DeleteOutcome complete(videos::Delete, RunOptions = {});
+  jobs::Outcome complete(videos::Remix, RunOptions = {});
   jobs::Outcome complete(jobs::Poll, RunOptions = {});
   jobs::DownloadOutcome complete(jobs::Download, RunOptions = {});
   jobs::Outcome complete(PreparedEndpoint<jobs::Outcome>);
+  videos::PageOutcome complete(PreparedEndpoint<videos::PageOutcome>);
+  videos::DeleteOutcome complete(PreparedEndpoint<videos::DeleteOutcome>);
   jobs::DownloadOutcome complete(PreparedEndpoint<jobs::DownloadOutcome>);
   EndpointCall<jobs::Outcome> start(PreparedEndpoint<jobs::Outcome>, std::function<void(jobs::Outcome)> on_outcome = {});
+  EndpointCall<videos::PageOutcome> start(PreparedEndpoint<videos::PageOutcome>, std::function<void(videos::PageOutcome)> on_outcome = {});
+  EndpointCall<videos::DeleteOutcome> start(PreparedEndpoint<videos::DeleteOutcome>, std::function<void(videos::DeleteOutcome)> on_outcome = {});
   EndpointCall<jobs::DownloadOutcome> start(PreparedEndpoint<jobs::DownloadOutcome>, std::function<void(jobs::DownloadOutcome)> on_outcome = {});
   // Provider files (D7) at this client's origin: upload, get, list, delete, and download the content of a file the
   // provider made. None is charged. An upload is not retried once it may have reached the provider, unless the
@@ -571,6 +585,11 @@ class Client {
   EndpointCall<containers::FileOutcome> start(PreparedEndpoint<containers::FileOutcome>, std::function<void(containers::FileOutcome)> on_outcome = {});
   EndpointCall<containers::PageOutcome> start(PreparedEndpoint<containers::PageOutcome>, std::function<void(containers::PageOutcome)> on_outcome = {});
   EndpointCall<containers::DeleteOutcome> start(PreparedEndpoint<containers::DeleteOutcome>, std::function<void(containers::DeleteOutcome)> on_outcome = {});
+  // Ephemeral client secrets for OpenAI Realtime Translations (`POST /v1/realtime/translations/client_secrets`).
+  PreparedEndpoint<realtime_translations::Outcome> prepare(realtime_translations::CreateClientSecret, RunOptions = {});
+  realtime_translations::Outcome complete(realtime_translations::CreateClientSecret, RunOptions = {});
+  realtime_translations::Outcome complete(PreparedEndpoint<realtime_translations::Outcome>);
+  EndpointCall<realtime_translations::Outcome> start(PreparedEndpoint<realtime_translations::Outcome>, std::function<void(realtime_translations::Outcome)> on_outcome = {});
   Diagnostics diagnostics() const noexcept;
  private:
   explicit Client(std::shared_ptr<detail::ClientState>);

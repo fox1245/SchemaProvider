@@ -12,6 +12,7 @@
 #include "codecs/moderation.h"
 #include "codecs/provider_cost.h"
 #include "codecs/realtime.h"
+#include "codecs/realtime_translations.h"
 #include "codecs/rerank.h"
 #include "codecs/speech.h"
 #include "codecs/transcription.h"
@@ -470,9 +471,13 @@ void endpoint_members_cover_encoders() {
   heard.prompt.reset();
   add("transcription", json_members(encoded<transcription::Encoded>(transcription::encode, router, heard).body));
 
+  using VideoEncode = std::variant<videos::Encoded, Error> (*)(const descriptor::ValidatedDescriptor&, const videos::Request&);
   videos::Request clip{"m", "a fox"};
   clip.references = {picture}; clip.duration = 4; clip.aspect_ratio = "16:9"; clip.resolution = "720p"; clip.size = "1280x720"; clip.audio = true;
-  add("videos", json_members(encoded<videos::Encoded>(videos::encode, router, clip).body));
+  add("videos", json_members(encoded<videos::Encoded>(static_cast<VideoEncode>(videos::encode), router, clip).body));
+  videos::Request oai_clip{"sora-2", "a fox"};
+  oai_clip.references = {picture}; oai_clip.duration = 4; oai_clip.size = "1280x720";
+  add("videos", form_fields(encoded<videos::Encoded>(static_cast<VideoEncode>(videos::encode), openai, oai_clip).body));
 
   files::Upload upload{{std::make_shared<const std::string>("note")}, "note.txt", "text/plain", "user_data", 3600};
   add("files", form_fields(encoded<files::Encoded>(static_cast<std::variant<files::Encoded, Error> (*)(const descriptor::ValidatedDescriptor&, const files::Upload&)>(files::encode), openai, upload).body));
@@ -582,10 +587,34 @@ void endpoint_members_cover_encoders() {
       written["live_sessions"].insert(std::string(member.key));
   }
 
+  // OpenAI Realtime Translations owns `audio` (WS `session.update`) and `model`/`audio` (HTTP `client_secrets`).
+  {
+    auto codec = realtime::make_codec(openai, realtime::Endpoint::OpenAITranslations);
+    CHECK(codec);
+    realtime::Setup tr;
+    tr.endpoint = realtime::Endpoint::OpenAITranslations;
+    tr.model = "gpt-realtime-translate";
+    tr.target_language = "es";
+    const auto opened_tr = codec->open(tr);
+    CHECK(std::holds_alternative<std::vector<realtime::Frame>>(opened_tr));
+    for (const auto& frame : std::get<std::vector<realtime::Frame>>(opened_tr)) {
+      const auto doc = document(frame.data);
+      for (auto member : doc->root().get("session").members())
+        written["realtime_translations"].insert(std::string(member.key));
+    }
+    realtime_translations::CreateClientSecret secret;
+    secret.model = "gpt-realtime-translate";
+    secret.target_language = "es";
+    const auto secret_enc = encoded<realtime_translations::Encoded>(realtime_translations::encode, openai, secret);
+    const auto secret_doc = document(secret_enc.body);
+    for (auto member : secret_doc->root().get("session").members())
+      written["realtime_translations"].insert(std::string(member.key));
+  }
+
   // The table holds every member written as written, and no member it holds as held or reserved is written. The OpenAI
   // transcription encoder also writes `response_format`, which the policy's options admit; the table owns the typed members only.
   written["transcription"].erase("response_format");
-  for (const auto endpoint : {"images", "decisions", "embeddings", "rerank", "moderation", "speech", "transcription", "videos", "files", "realtime", "live_interactions", "live_sessions", "batches"}) {
+  for (const auto endpoint : {"images", "decisions", "embeddings", "rerank", "moderation", "speech", "transcription", "videos", "files", "realtime", "realtime_translations", "live_interactions", "live_sessions", "batches"}) {
     std::set<std::string> table;
     for (const auto& member : descriptor::owned_members(endpoint)) if (member.role == descriptor::MemberRole::Written) table.insert(std::string(member.name));
     CHECK(!table.empty());
@@ -685,7 +714,10 @@ void fact_headers() {
   transcription::Request heard{"m", Media::audio("audio/wav", wav)};
   CHECK(sends(encoded<transcription::Encoded>(transcription::encode, openai, heard)));
   CHECK(sends(encoded<transcription::Encoded>(transcription::encode, router, heard)));
-  CHECK(sends(encoded<videos::Encoded>(videos::encode, router, videos::Request{"m", "a fox"})));
+  using VideoEncode = std::variant<videos::Encoded, Error> (*)(const descriptor::ValidatedDescriptor&, const videos::Request&);
+  CHECK(sends(encoded<videos::Encoded>(static_cast<VideoEncode>(videos::encode), router, videos::Request{"m", "a fox"})));
+  CHECK(sends(encoded<videos::Encoded>(static_cast<VideoEncode>(videos::encode), openai, videos::Request{"sora-2", "a fox"})));
+  CHECK(sends(encoded<realtime_translations::Encoded>(realtime_translations::encode, openai, realtime_translations::CreateClientSecret{})));
   const jobs::Handle handle{"videos", "https://openrouter.ai", "job-1", "m"};
   using PollEncode = std::variant<jobs::Encoded, Error> (*)(const descriptor::ValidatedDescriptor&, const jobs::Poll&);
   using DownloadEncode = std::variant<jobs::Encoded, Error> (*)(const descriptor::ValidatedDescriptor&, const jobs::Download&);
@@ -1093,7 +1125,56 @@ void live_sessions_endpoint() {
         "request.live_sessions.target_uri_invalid");
 }
 
+void realtime_translations_endpoint() {
+  constexpr std::string_view local = "http://127.0.0.1:18080";
+  auto parsed = json::parse(config_defaults::descriptor_policy_json);
+  CHECK(std::holds_alternative<json::Document>(parsed));
+  std::string text = "{";
+  for (auto member : std::get<json::Document>(parsed).root().members()) {
+    if (text.size() > 1) text += ',';
+    if (member.key != "endpoints") { text += json::quote(member.key) + ":" + member.value.dump(); continue; }
+    text += "\"endpoints\":[";
+    for (auto fact : member.value.elements()) text += fact.dump() + ",";
+    text += R"({"endpoint":"realtime_translations","shape":"openai","origins":[)" + json::quote(local) +
+            R"(],"paths":{"connect":"/v1/realtime/translations","create_client_secret":"/v1/realtime/translations/client_secrets"},"billing":{"connect":"model","create_client_secret":"none"},"audio":{"input":[{"mime":"audio/pcm;rate=24000","rate":24000,"sample_bytes":2}],"output":[{"mime":"audio/pcm;rate=24000","rate":24000,"sample_bytes":2}]},"close_codes":[{"code":3000,"status":401}]}])";
+  }
+  auto policy = descriptor::load_policy(text + "}", config_defaults::codec_defaults_json);
+  CHECK(std::holds_alternative<descriptor::PolicySnapshot>(policy));
+  auto loaded = descriptor::load(R"({"descriptor_version":1,"revision":1,"id":"rt-tr-rt","family":"openai.chat","connection":{"base_url":)" +
+                                 json::quote(local) + R"(,"paths":{"buffered":"/v1/chat/completions","streaming":"/v1/chat/completions"}}})",
+                                 std::get<descriptor::PolicySnapshot>(std::move(policy)));
+  CHECK(std::holds_alternative<descriptor::ValidatedDescriptor>(loaded));
+  auto executor = std::make_shared<QueueExecutor>();
+  auto wire = std::make_shared<ScriptTransport>();
+  runtime::Options opts;
+  opts.api_key = "synthetic-key";
+  auto client = runtime::detail::ClientAccess::make(std::get<descriptor::ValidatedDescriptor>(std::move(loaded)), opts, executor, wire);
+  runtime::RunOptions run;
+  run.deadline = executor->now() + 10s;
+  const std::string secret = "ek_synthetic_roundtrip_secret_42";
+  wire->script = [&](Exchange& e) {
+    e.reply(200, "application/json",
+            R"({"value":")" + secret + R"(","expires_at":1756310470,"session":{"id":"sess_rt_1","type":"translation"}})");
+  };
+  realtime_translations::CreateClientSecret req;
+  req.expires_after_seconds = 300;
+  req.model = "gpt-realtime-translate";
+  req.target_language = "es";
+  auto call = client.start(client.prepare(req, run));
+  executor->drain();
+  const auto outcome = call.join();
+  const auto& minted = std::get<realtime_translations::ClientSecret>(outcome);
+  CHECK(minted.value == secret && minted.expires_at == 1756310470u && minted.session_id == "sess_rt_1" &&
+        minted.token_sha256 == sha256_hex(secret));
+  CHECK(wire->exchanges.back()->request.method == "POST" &&
+        wire->exchanges.back()->request.url == std::string(local) + "/v1/realtime/translations/client_secrets");
+  for (const auto& ev : minted.raw_events) {
+    const std::string dumped = ev.payload ? ev.payload->root().dump() : std::string();
+    CHECK(dumped.find(secret) == std::string::npos);
+  }
+}
+
 int main() {
-  try { embedding_endpoints(); embedding_counts(); rerank_endpoint(); rerank_results(); runtime_checks(); fact_headers(); moderation_endpoint(); speech_endpoint(); transcription_endpoint(); generation_endpoint(); auth_tokens_endpoint(); live_sessions_endpoint(); mime_parameters_with_whitespace(); response_bounds(); calendar_dates(); transcription_forms(); transcription_audio(); endpoint_members_cover_encoders(); std::cout << "endpoint properties passed\n"; return 0; }
+  try { embedding_endpoints(); embedding_counts(); rerank_endpoint(); rerank_results(); runtime_checks(); fact_headers(); moderation_endpoint(); speech_endpoint(); transcription_endpoint(); generation_endpoint(); auth_tokens_endpoint(); live_sessions_endpoint(); realtime_translations_endpoint(); mime_parameters_with_whitespace(); response_bounds(); calendar_dates(); transcription_forms(); transcription_audio(); endpoint_members_cover_encoders(); std::cout << "endpoint properties passed\n"; return 0; }
   catch (const std::exception& error) { std::cerr << "endpoint test failed: " << error.what() << '\n'; return 1; }
 }

@@ -1,6 +1,7 @@
 #include "codecs/realtime.h"
 #include "codecs/endpoint.h"
 #include "codecs/live_sessions.h"
+#include "codecs/media_input.h"
 #include "codecs/reason.h"
 #include "codecs/served_model.h"
 #include "core/media.h"
@@ -9,6 +10,7 @@
 #include "descriptor/value_schema.h"
 #include "json/json.h"
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -47,10 +49,42 @@ std::optional<Count> counter(json::Value value) {
 }
 const descriptor::EndpointFact* fact_of(const descriptor::ValidatedDescriptor& descriptor,
                                           Endpoint selected = Endpoint::Auto) {
-  const std::string_view endpoint = selected == Endpoint::OpenAILive
-                                        ? "live_sessions"
-                                        : (descriptor.family() == "google.interactions" ? "live_interactions" : "realtime");
+  std::string_view endpoint;
+  if (selected == Endpoint::OpenAILive) endpoint = "live_sessions";
+  else if (selected == Endpoint::OpenAITranslations) endpoint = "realtime_translations";
+  else endpoint = descriptor.family() == "google.interactions" ? "live_interactions" : "realtime";
   return descriptor.policy()->endpoint(endpoint, descriptor.base_url());
+}
+bool valid_target_language(std::string_view value) noexcept {
+  return !value.empty() && value.size() <= 64 &&
+         std::all_of(value.begin(), value.end(), [](char c) {
+           return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '-' || c == '_';
+         });
+}
+bool valid_noise_reduction(std::string_view value) noexcept {
+  return value == "near_field" || value == "far_field" || value == "off";
+}
+bool valid_output_speed(double value) noexcept {
+  return std::isfinite(value) && value >= 0.25 && value <= 1.5;
+}
+bool valid_voice_text(std::string_view value) noexcept {
+  if (value.empty() || value.size() > 128 || !media_input::valid_utf8(value)) return false;
+  return std::all_of(value.begin(), value.end(), [](unsigned char c) { return c >= 0x20 && c != 0x7f; });
+}
+bool has_translation_setup_fields(const Setup& setup) noexcept {
+  return setup.target_language.has_value() || setup.noise_reduction.has_value() || setup.output_speed.has_value();
+}
+bool has_translation_update_fields(const UpdateConfig& update) noexcept {
+  return update.target_language.has_value() || update.voice.has_value() || update.noise_reduction.has_value() ||
+         update.output_speed.has_value() || update.input_transcription.has_value() ||
+         update.transcription_model.has_value();
+}
+std::string format_speed(double value) {
+  char buf[64];
+  const auto [ptr, ec] = std::to_chars(buf, buf + sizeof buf, value);
+  if (ec != std::errc{}) return "1";
+  return std::string(buf, ptr);
 }
 // The format of `formats` a setup names; the first when it names none.
 const descriptor::AudioFormatFact* format_of(const std::vector<descriptor::AudioFormatFact>& formats, std::string_view mime) {
@@ -330,6 +364,7 @@ class GoogleCodec final : public FormatCodec {
  public:
   GoogleCodec(const descriptor::ValidatedDescriptor& descriptor, const descriptor::EndpointFact& fact, SemanticLimits limits) : FormatCodec(descriptor, fact, limits) {}
   std::variant<std::vector<Frame>, Error> open(const Setup& setup) override {
+    if (has_translation_setup_fields(setup)) return unsupported(reason::realtime_request::translation_setup_invalid);
     if (auto error = choose(setup)) return *error;
     if (!setup.turn_detection) return unsupported(reason::realtime_request::turn_detection_unsupported);
     // A transcription model answers in text only; it refuses AUDIO.
@@ -498,6 +533,7 @@ class OpenAICodec final : public FormatCodec {
  public:
   OpenAICodec(const descriptor::ValidatedDescriptor& descriptor, const descriptor::EndpointFact& fact, SemanticLimits limits) : FormatCodec(descriptor, fact, limits) {}
   std::variant<std::vector<Frame>, Error> open(const Setup& setup) override {
+    if (has_translation_setup_fields(setup)) return unsupported(reason::realtime_request::translation_setup_invalid);
     if (auto error = choose(setup)) return *error;
     transcribing_ = setup.output.empty();
     if (transcribing_) {
@@ -667,6 +703,7 @@ class GoogleLiveInteractionsCodec final : public FormatCodec {
   GoogleLiveInteractionsCodec(const descriptor::ValidatedDescriptor& descriptor, const descriptor::EndpointFact& fact, SemanticLimits limits)
       : FormatCodec(descriptor, fact, limits) {}
   std::variant<std::vector<Frame>, Error> open(const Setup& setup) override {
+    if (has_translation_setup_fields(setup)) return unsupported(reason::realtime_request::translation_setup_invalid);
     if (auto error = choose(setup)) return *error;
     if (setup.output.empty()) return bad(reason::realtime_request::transcription_setup_invalid);
     if (setup.resume) return unsupported(reason::realtime_request::resume_unsupported);
@@ -768,7 +805,8 @@ class GoogleLiveInteractionsCodec final : public FormatCodec {
                                         ",\"is_error\":" + (result->is_error ? "true}" : "false}")}};
     }
     if (const auto* update = std::get_if<UpdateConfig>(&command)) {
-      if (update->delegation || update->triggers) return unsupported(reason::realtime_request::command_unsupported);
+      if (update->delegation || update->triggers || has_translation_update_fields(*update))
+        return unsupported(reason::realtime_request::command_unsupported);
       if (!update->instructions && !update->tools) return bad(reason::realtime_request::update_config_empty);
       const std::size_t limit = descriptor_.policy()->resources().request_bytes;
       std::string out = "{\"event_type\":\"interaction.update\"";
@@ -1023,6 +1061,7 @@ std::optional<Error> validate_openai_live_setup(const descriptor::ValidatedDescr
                                                 const descriptor::EndpointFact& fact,
                                                 const Setup& setup) {
   if (setup.output.empty()) return bad(reason::realtime_request::transcription_setup_invalid);
+  if (has_translation_setup_fields(setup)) return unsupported(reason::realtime_request::translation_setup_invalid);
   if (setup.resume) return unsupported(reason::realtime_request::resume_unsupported);
   if (!setup.turn_detection) return unsupported(reason::realtime_request::turn_detection_unsupported);
   if (!setup.tools.empty() || !setup.transcription_model.empty())
@@ -1197,6 +1236,7 @@ class OpenAILiveCodec final : public FormatCodec {
       return std::vector<Frame>{{false, std::move(out)}};
     }
     if (const auto* update = std::get_if<UpdateConfig>(&command)) {
+      if (has_translation_update_fields(*update)) return unsupported(reason::realtime_request::command_unsupported);
       if (auto err = opt_event_id(update->event_id)) return *err;
       if (update->instructions || update->tools || (!update->delegation && !update->triggers))
         return bad(reason::realtime_request::live_setup_invalid);
@@ -1472,6 +1512,344 @@ class OpenAILiveCodec final : public FormatCodec {
   LiveRole role_;
   std::set<std::string> decision_event_ids_;
 };
+
+std::optional<Error> validate_openai_translations_setup(const descriptor::ValidatedDescriptor& descriptor,
+                                                        const descriptor::EndpointFact& fact,
+                                                        const Setup& setup) {
+  if (!token(setup.model)) return bad(reason::realtime_request::model_invalid);
+  if (setup.output.size() != 1 || setup.output.front() != Modality::Audio)
+    return bad(reason::realtime_request::translation_setup_invalid);
+  if (setup.resume) return unsupported(reason::realtime_request::resume_unsupported);
+  if (!setup.turn_detection) return unsupported(reason::realtime_request::turn_detection_unsupported);
+  if (!setup.instructions.empty() || !setup.tools.empty() || setup.output_transcription ||
+      setup.interaction_id || setup.connect_background || setup.store || setup.input_mode ||
+      setup.previous_interaction_id || setup.api_revision || setup.standby_idle_timeout_seconds ||
+      setup.thinking_level || setup.thinking_summaries || setup.max_output_tokens ||
+      setup.session_id || setup.graceful_close || setup.voice_id || setup.speech_eagerness ||
+      setup.safety_identifier || setup.delegation || setup.triggers || setup.initial_input ||
+      setup.client_config || setup.start_event_id)
+    return bad(reason::realtime_request::translation_setup_invalid);
+  if (!format_of(fact.audio_input, setup.input_audio) || !format_of(fact.audio_output, setup.output_audio))
+    return bad(reason::realtime_request::audio_format_invalid);
+  if (setup.target_language && !valid_target_language(*setup.target_language))
+    return bad(reason::realtime_request::target_language_invalid);
+  if (!setup.voice.empty() && !valid_voice_text(setup.voice))
+    return bad(reason::realtime_request::voice_invalid);
+  if (setup.noise_reduction && !valid_noise_reduction(*setup.noise_reduction))
+    return bad(reason::realtime_request::noise_reduction_invalid);
+  if (setup.output_speed && !valid_output_speed(*setup.output_speed))
+    return bad(reason::realtime_request::output_speed_invalid);
+  if (setup.input_transcription) {
+    if (!token(setup.transcription_model)) return bad(reason::realtime_request::transcription_model_required);
+  } else if (!setup.transcription_model.empty()) {
+    return bad(reason::realtime_request::translation_setup_invalid);
+  }
+  if (setup.extensions) {
+    if (!fact.options) return unsupported(reason::realtime_request::options_not_admitted);
+    if (!setup.extensions->root().is_object() || descriptor::check_value(*fact.options, setup.extensions->root()))
+      return bad(reason::realtime_request::options_invalid);
+  }
+  (void)descriptor;
+  return std::nullopt;
+}
+
+void write_redacted_ws(json::BoundedWriter& out, json::Value value, std::size_t depth) {
+  if (!out.ok()) return;
+  if (value.is_object()) {
+    out.raw("{");
+    bool first = true;
+    for (auto member : value.members()) {
+      if (member.key == "client_secret" || member.key == "value" || member.key == "token" ||
+          member.key == "secret" || member.key == "api_key")
+        continue;
+      if (!first) out.raw(",");
+      first = false;
+      out.quoted(member.key).raw(":");
+      write_redacted_ws(out, member.value, depth + 1);
+    }
+    out.raw("}");
+  } else if (value.is_array()) {
+    out.raw("[");
+    bool first = true;
+    for (auto item : value.elements()) {
+      if (!first) out.raw(",");
+      first = false;
+      write_redacted_ws(out, item, depth + 1);
+    }
+    out.raw("]");
+  } else {
+    out.value(value, depth);
+  }
+}
+std::shared_ptr<const json::Document> redact_ws_document(json::Value value, SemanticLimits limits) {
+  if (!value.valid()) return nullptr;
+  std::string out;
+  json::BoundedWriter w({limits.max_content_bytes, limits.max_json_depth}, &out);
+  write_redacted_ws(w, value, 0);
+  if (!w.ok()) return nullptr;
+  return document(out, limits);
+}
+void check_token_field(json::Value usage, std::string_view key, Usage& out) {
+  const auto node = usage.get(key);
+  if (node.valid() && !node.is_null() && !node.is_uint()) {
+    out.quality = UsageQuality::Inconsistent;
+    out.conflicts.push_back({std::string(key), "usage counter must be a non-negative integer"});
+  }
+}
+Usage openai_translation_usage(json::Value usage, bool final) {
+  const bool has_tokens = usage.get("input_tokens").valid() || usage.get("output_tokens").valid() ||
+                          usage.get("total_tokens").valid() || usage.get("input_token_details").valid() ||
+                          usage.get("output_token_details").valid();
+  const bool has_seconds = usage.get("seconds").valid() || usage.get("active_seconds").valid() ||
+                           usage.get("paused_seconds").valid();
+  Usage value;
+  if (has_tokens) {
+    value = openai_usage(usage);
+    check_token_field(usage, "input_tokens", value);
+    check_token_field(usage, "output_tokens", value);
+    check_token_field(usage, "total_tokens", value);
+    if (const auto details = usage.get("input_token_details"); details.is_object()) {
+      check_token_field(details, "cached_tokens", value);
+      check_token_field(details, "text_tokens", value);
+      check_token_field(details, "audio_tokens", value);
+      check_token_field(details, "image_tokens", value);
+    }
+    if (const auto details = usage.get("output_token_details"); details.is_object()) {
+      check_token_field(details, "reasoning_tokens", value);
+    }
+    if (has_seconds) {
+      // Map duration strictly onto total_audio_seconds / total_standby_seconds so pricing.cpp
+      // never double-counts duration alongside `seconds`.
+      value.extra.erase("seconds");
+      value.extra.erase("active_seconds");
+      value.extra.erase("paused_seconds");
+      const auto dur = openai_live_usage(usage, final);
+      if (dur.quality == UsageQuality::Inconsistent) {
+        value.quality = UsageQuality::Inconsistent;
+        value.conflicts.insert(value.conflicts.end(), dur.conflicts.begin(), dur.conflicts.end());
+      }
+      for (const auto& [k, v] : dur.extra) value.extra.emplace(k, v);
+    }
+  } else {
+    value = openai_live_usage(usage, final);
+  }
+  value.stage = final ? UsageStage::Final : UsageStage::Partial;
+  return value;
+}
+
+class OpenAITranslationsCodec final : public FormatCodec {
+ public:
+  OpenAITranslationsCodec(const descriptor::ValidatedDescriptor& descriptor, const descriptor::EndpointFact& fact,
+                          SemanticLimits limits)
+      : FormatCodec(descriptor, fact, limits), fact_(&fact) {}
+  std::variant<std::vector<Frame>, Error> open(const Setup& setup) override {
+    if (auto err = validate_openai_translations_setup(descriptor_, *fact_, setup)) return *err;
+    if (auto err = choose(setup)) return *err;
+    const auto& resources = descriptor_.policy()->resources();
+    std::string out;
+    json::BoundedWriter w({resources.request_bytes, resources.json_depth}, &out);
+    w.raw("{\"type\":\"session.update\",\"session\":{\"audio\":{\"input\":{\"format\":")
+        .raw(wire_format(input_));
+    if (setup.noise_reduction) {
+      w.raw(",\"noise_reduction\":");
+      if (*setup.noise_reduction == "off") w.raw("null");
+      else w.raw("{\"type\":").quoted(*setup.noise_reduction).raw("}");
+    }
+    if (setup.input_transcription)
+      w.raw(",\"transcription\":{\"model\":").quoted(setup.transcription_model).raw("}");
+    w.raw("},\"output\":{\"format\":").raw(wire_format(output_));
+    if (setup.target_language) w.raw(",\"language\":").quoted(*setup.target_language);
+    if (!setup.voice.empty()) w.raw(",\"voice\":").quoted(setup.voice);
+    if (setup.output_speed) w.raw(",\"speed\":").raw(format_speed(*setup.output_speed));
+    w.raw("}}");
+    if (setup.extensions)
+      for (auto member : setup.extensions->root().members())
+        w.raw(",").quoted(member.key).raw(":").value(member.value, 2);
+    w.raw("}}");
+    if (!w.ok()) return refusal(ErrorKind::ResourceLimit, reason::realtime_request::setup_bounds);
+    return std::vector<Frame>{{false, std::move(out)}};
+  }
+  std::variant<std::vector<Frame>, Error> encode(const Command& command) override {
+    const auto& resources = descriptor_.policy()->resources();
+    if (const auto* audio = std::get_if<Audio>(&command)) {
+      constexpr std::string_view prefix = R"({"type":"session.input_audio_buffer.append","audio":")";
+      constexpr std::string_view suffix = R"("})";
+      const std::size_t overhead = prefix.size() + suffix.size();
+      if (audio->pcm.size() > resources.request_bytes ||
+          overhead > resources.request_bytes ||
+          audio->pcm.size() > ((resources.request_bytes - overhead) / 4) * 3)
+        return refusal(ErrorKind::ResourceLimit, reason::realtime_request::setup_bounds);
+      std::string out;
+      const std::size_t encoded_len = ((audio->pcm.size() + 2) / 3) * 4;
+      out.reserve(overhead + encoded_len);
+      out.append(prefix).append(base64_encode(audio->pcm)).append(suffix);
+      return std::vector<Frame>{{false, std::move(out)}};
+    }
+    if (std::holds_alternative<EndAudio>(command))
+      return std::vector<Frame>{{false, R"({"type":"session.input_audio_buffer.commit"})"}};
+    if (const auto* complete = std::get_if<Complete>(&command)) {
+      if (complete->event_id && !live_sessions::detail::valid_event_id(*complete->event_id))
+        return bad(reason::realtime_request::event_id_invalid);
+      std::string out = R"({"type":"session.close")";
+      if (complete->event_id) out += ",\"event_id\":" + json::quote(*complete->event_id);
+      return std::vector<Frame>{{false, out + "}"}};
+    }
+    if (const auto* update = std::get_if<UpdateConfig>(&command)) {
+      if (update->instructions || update->tools || update->delegation || update->triggers)
+        return unsupported(reason::realtime_request::command_unsupported);
+      if (!has_translation_update_fields(*update))
+        return bad(reason::realtime_request::update_config_empty);
+      if (update->event_id && !live_sessions::detail::valid_event_id(*update->event_id))
+        return bad(reason::realtime_request::event_id_invalid);
+      if (update->target_language && !valid_target_language(*update->target_language))
+        return bad(reason::realtime_request::target_language_invalid);
+      if (update->voice && !valid_voice_text(*update->voice))
+        return bad(reason::realtime_request::voice_invalid);
+      if (update->noise_reduction && !valid_noise_reduction(*update->noise_reduction))
+        return bad(reason::realtime_request::noise_reduction_invalid);
+      if (update->output_speed && !valid_output_speed(*update->output_speed))
+        return bad(reason::realtime_request::output_speed_invalid);
+      if (update->input_transcription) {
+        if (*update->input_transcription) {
+          if (!update->transcription_model || !token(*update->transcription_model))
+            return bad(reason::realtime_request::transcription_model_required);
+        } else if (update->transcription_model && !update->transcription_model->empty()) {
+          return bad(reason::realtime_request::translation_setup_invalid);
+        }
+      } else if (update->transcription_model) {
+        return bad(reason::realtime_request::translation_setup_invalid);
+      }
+      const bool has_input = update->noise_reduction.has_value() || update->input_transcription.has_value();
+      const bool has_output = update->target_language.has_value() || update->voice.has_value() || update->output_speed.has_value();
+      std::string out;
+      json::BoundedWriter w({resources.request_bytes, resources.json_depth}, &out);
+      w.raw("{\"type\":\"session.update\"");
+      if (update->event_id) w.raw(",\"event_id\":").quoted(*update->event_id);
+      w.raw(",\"session\":{\"audio\":{");
+      if (has_input) {
+        w.raw("\"input\":{");
+        bool first = true;
+        if (update->noise_reduction) {
+          w.raw("\"noise_reduction\":");
+          if (*update->noise_reduction == "off") w.raw("null");
+          else w.raw("{\"type\":").quoted(*update->noise_reduction).raw("}");
+          first = false;
+        }
+        if (update->input_transcription) {
+          if (!first) w.raw(",");
+          w.raw("\"transcription\":");
+          if (*update->input_transcription) w.raw("{\"model\":").quoted(*update->transcription_model).raw("}");
+          else w.raw("null");
+        }
+        w.raw("}");
+      }
+      if (has_output) {
+        if (has_input) w.raw(",");
+        w.raw("\"output\":{");
+        bool first = true;
+        if (update->target_language) {
+          w.raw("\"language\":").quoted(*update->target_language);
+          first = false;
+        }
+        if (update->voice) {
+          if (!first) w.raw(",");
+          w.raw("\"voice\":").quoted(*update->voice);
+          first = false;
+        }
+        if (update->output_speed) {
+          if (!first) w.raw(",");
+          w.raw("\"speed\":").raw(format_speed(*update->output_speed));
+        }
+        w.raw("}");
+      }
+      w.raw("}}}");
+      if (!w.ok()) return refusal(ErrorKind::ResourceLimit, reason::realtime_request::setup_bounds);
+      return std::vector<Frame>{{false, std::move(out)}};
+    }
+    if (std::holds_alternative<VideoFrame>(command)) return unsupported(reason::realtime_request::video_unsupported);
+    return unsupported(reason::realtime_request::command_unsupported);
+  }
+  std::variant<std::vector<Event>, Error> decode(bool, std::string_view data) override {
+    auto wire = document(data, limits_);
+    if (!wire || !wire->root().is_object() || !wire->root().get("type").is_string())
+      return reject(ErrorKind::ProtocolCorrupt, reason::realtime::message_invalid);
+    const auto root = wire->root();
+    const auto type = root.get("type").as_string();
+    std::vector<Event> events;
+    if (type == "session.created") {
+      const auto session = root.get("session");
+      if (session.is_object()) {
+        if (const auto model = session.get("model"); model.is_string()) reported_ = std::string(model.as_string());
+        events.push_back(Ready{text_of(session.get("id")), optional_u64(session.get("expires_at")),
+                               redact_ws_document(session, limits_)});
+      } else {
+        events.push_back(Ready{});
+      }
+    } else if (type == "session.updated") {
+      const auto session = root.get("session");
+      StatusUpdate update;
+      update.interaction_id = session.is_object() ? text_of(session.get("id")) : std::string();
+      update.status = session.is_object() ? text_of(session.get("status")) : std::string();
+      if (update.status.empty()) update.status = "updated";
+      update.event_id = text_of(root.get("event_id"));
+      update.raw = redact_ws_document(root, limits_);
+      events.push_back(std::move(update));
+    } else if (type == "session.output_audio.delta") {
+      std::string pcm;
+      if (!base64_decode(text_of(root.get("delta")), pcm))
+        return reject(ErrorKind::ProtocolCorrupt, reason::realtime::audio_not_base64);
+      events.push_back(AudioDelta{std::move(pcm), output_.mime, {}, false,
+                                  optional_u64(root.get("start_ms")), optional_u64(root.get("end_ms"))});
+    } else if (type == "session.output_transcript.delta" || type == "session.input_transcript.delta") {
+      const bool input = type == "session.input_transcript.delta";
+      events.push_back(Transcript{input, text_of(root.get("delta")), true, text_of(root.get("item_id")), {}, false, false,
+                                  optional_u64(root.get("start_ms")), optional_u64(root.get("end_ms")),
+                                  text_of(root.get("event_id"))});
+    } else if (type == "session.output_transcript.done" || type == "session.input_transcript.done") {
+      const bool input = type == "session.input_transcript.done";
+      std::string text = text_of(root.get("transcript"));
+      if (text.empty()) text = text_of(root.get("text"));
+      events.push_back(Transcript{input, std::move(text), false, text_of(root.get("item_id")), {}, false, true,
+                                  optional_u64(root.get("start_ms")), optional_u64(root.get("end_ms")),
+                                  text_of(root.get("event_id"))});
+    } else if (type == "session.input_audio_buffer.speech_started") {
+      events.push_back(SpeechStarted{});
+    } else if (type == "session.input_audio_buffer.speech_stopped") {
+      events.push_back(SpeechStopped{});
+    } else if (type == "session.closed") {
+      const auto session = root.get("session");
+      StatusUpdate update;
+      update.interaction_id = session.is_object() ? text_of(session.get("id")) : std::string();
+      update.status = text_of(root.get("reason"));
+      update.event_id = text_of(root.get("event_id"));
+      if (const auto usage = root.get("usage"); usage.is_object()) update.usage = openai_translation_usage(usage, true);
+      update.terminal = true;
+      update.raw = redact_ws_document(root, limits_);
+      events.push_back(std::move(update));
+    } else if (type == "error") {
+      const auto err = root.get("error");
+      Error value = reject(ErrorKind::RemoteFailure, reason::realtime::session_provider_error);
+      value.vendor_code = err.is_object() ? text_of(err.get("code")) : std::string();
+      ProviderError out;
+      out.error = std::move(value);
+      out.event_id = text_of(root.get("event_id"));
+      out.client_event_id = err.is_object() ? text_of(err.get("client_event_id")) : std::string();
+      if (out.client_event_id.empty()) out.client_event_id = text_of(root.get("client_event_id"));
+      out.param = err.is_object() ? text_of(err.get("param")) : std::string();
+      out.error_type = err.is_object() ? text_of(err.get("type")) : std::string();
+      events.push_back(std::move(out));
+    } else if (type == "session.input_audio_buffer.committed" ||
+               type == "session.input_audio_buffer.cleared" ||
+               type == "rate_limits.updated") {
+      // Recognised translation session bookkeeping events.
+    } else {
+      events.push_back(Unmodelled{wire});
+    }
+    return events;
+  }
+ private:
+  const descriptor::EndpointFact* fact_;
+};
 }  // namespace
 
 std::variant<std::vector<Frame>, Error> Codec::encode_batch(const std::vector<Command>& commands) {
@@ -1488,6 +1866,7 @@ std::variant<Connection, Error> connect(const descriptor::ValidatedDescriptor& d
   const auto* fact = fact_of(descriptor, setup.endpoint);
   if (!fact) return unsupported(reason::realtime_request::endpoint_not_admitted);
   const bool openai_live = fact->endpoint == "live_sessions";
+  const bool openai_translations = fact->endpoint == "realtime_translations";
   const bool live_interactions = fact->endpoint == "live_interactions";
   std::string_view op = "connect";
   if (openai_live) {
@@ -1497,6 +1876,20 @@ std::variant<Connection, Error> connect(const descriptor::ValidatedDescriptor& d
   const auto path_view = descriptor::endpoint_path(*fact, op);
   if (!path_view) return unsupported(reason::realtime_request::path_missing);
   std::string path(*path_view);
+  if (openai_translations) {
+    if (auto err = validate_openai_translations_setup(descriptor, *fact, setup)) return *err;
+    auto credential = endpoints::credential(fact->auth, api_key);
+    if (auto* refused = std::get_if<Error>(&credential)) return std::move(*refused);
+    std::string origin(descriptor.base_url());
+    if (origin.starts_with("https://")) origin.replace(0, 5, "wss");
+    else if (origin.starts_with("http://")) origin.replace(0, 4, "ws");
+    Connection connection{origin + path + "?model=" + setup.model};
+    if (auto& header = std::get<0>(credential)) connection.headers.push_back(std::move(*header));
+    for (const auto& header : fact->headers) connection.headers.push_back(header);
+    return connection;
+  }
+  if (!openai_live && has_translation_setup_fields(setup))
+    return unsupported(reason::realtime_request::translation_setup_invalid);
   if (openai_live) {
     if (auto err = validate_openai_live_setup(descriptor, *fact, setup)) return *err;
     if (setup.live_role == LiveRole::Sideband || setup.live_role == LiveRole::Fork) {
@@ -1580,6 +1973,7 @@ std::unique_ptr<Codec> make_codec(const descriptor::ValidatedDescriptor& descrip
   const auto* fact = fact_of(descriptor, endpoint);
   if (!fact) return nullptr;
   if (fact->endpoint == "live_sessions") return std::make_unique<OpenAILiveCodec>(descriptor, *fact, role, limits);
+  if (fact->endpoint == "realtime_translations") return std::make_unique<OpenAITranslationsCodec>(descriptor, *fact, limits);
   if (fact->endpoint == "live_interactions") return std::make_unique<GoogleLiveInteractionsCodec>(descriptor, *fact, limits);
   if (fact->shape == "google") return std::make_unique<GoogleCodec>(descriptor, *fact, limits);
   if (fact->shape == "openai") return std::make_unique<OpenAICodec>(descriptor, *fact, limits);
@@ -1617,6 +2011,9 @@ pricing::EndpointBound response_bound(const descriptor::ValidatedDescriptor& des
   if (fact->endpoint == "live_sessions")
     return block(pricing::UnboundedBy::Unmodeled, "live_sessions",
                  "OpenAI Live sessions are turnless and billed cumulatively by duration");
+  if (fact->endpoint == "realtime_translations")
+    return block(pricing::UnboundedBy::Unmodeled, "realtime_translations",
+                 "OpenAI realtime translation sessions are continuous streams billed cumulatively");
   if (setup.output.empty()) {
     const auto facts = transcription_facts(descriptor, setup);
     pricing::EndpointWorstCaseInput call;

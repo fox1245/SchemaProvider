@@ -1520,6 +1520,7 @@ inline constexpr Reason response_not_object{"jobs.response.not_object", "respons
 inline constexpr Reason state_id_and_status_required{"jobs.state.id_and_status_required", "a job names its id and status"};
 inline constexpr Reason state_id_mismatch{"jobs.state.id_mismatch", "a poll answers for the job it names"};
 inline constexpr Reason state_outputs_invalid{"jobs.state.outputs_invalid", "job outputs are a list"};
+inline constexpr Reason state_progress_invalid{"jobs.state.progress_invalid", "job progress must be an integer between 0 and 100"};
 inline constexpr Reason download_is_document{"jobs.download.is_document", "a download is not a document"};
 inline constexpr Reason download_status{"jobs.download.status", "a download is the body of a 200 response"};
 inline constexpr Reason download_empty{"jobs.download.empty", "a download is empty"};
@@ -1527,7 +1528,7 @@ inline constexpr Reason download_limit{"jobs.download.limit", "a download exceed
 // Every constant of the source, for the enumeration test.
 inline constexpr Reason all[]{
     response_json_invalid, response_not_object, state_id_and_status_required, state_id_mismatch,
-    state_outputs_invalid, download_is_document, download_status, download_empty, download_limit,
+    state_outputs_invalid, state_progress_invalid, download_is_document, download_status, download_empty, download_limit,
 };
 }  // namespace jobs
 namespace jobs_request {
@@ -1536,11 +1537,31 @@ inline constexpr Reason endpoint_not_admitted{"request.jobs.endpoint_not_admitte
 inline constexpr Reason path_missing{"request.jobs.path_missing", "the job endpoint has no path for this operation"};
 inline constexpr Reason id_invalid{"request.jobs.id_invalid", "a job id is a token"};
 inline constexpr Reason download_limit_invalid{"request.jobs.download_limit_invalid", "a download needs a positive byte limit"};
+inline constexpr Reason index_unsupported{"request.jobs.index_unsupported", "this video endpoint has a single output and takes no index"};
+inline constexpr Reason variant_invalid{"request.jobs.variant_invalid", "video download variant must be video, thumbnail or spritesheet"};
+inline constexpr Reason variant_unsupported{"request.jobs.variant_unsupported", "this job endpoint takes no download variant"};
 // Every constant of the source, for the enumeration test.
 inline constexpr Reason all[]{
     origin_mismatch, endpoint_not_admitted, path_missing, id_invalid, download_limit_invalid,
+    index_unsupported, variant_invalid, variant_unsupported,
 };
 }  // namespace jobs_request
+namespace videos {
+inline constexpr Reason endpoint_not_admitted{"videos.endpoint.not_admitted", "video endpoints are not admitted at this origin"};
+inline constexpr Reason response_json_invalid{"videos.response.json_invalid", "invalid videos response JSON"};
+inline constexpr Reason response_not_object{"videos.response.not_object", "videos response must be an object"};
+inline constexpr Reason item_invalid{"videos.item.invalid", "invalid video item object"};
+inline constexpr Reason page_list_required{"videos.page.list_required", "videos page requires a data array"};
+inline constexpr Reason page_limit{"videos.page.limit", "videos page exceeds the part limit"};
+inline constexpr Reason page_cursor_invalid{"videos.page.cursor_invalid", "videos page cursor must be a string"};
+inline constexpr Reason page_cursor_missing{"videos.page.cursor_missing", "videos page reports more results without last_id"};
+inline constexpr Reason delete_unconfirmed{"videos.delete.unconfirmed", "video deletion was not confirmed"};
+// Every constant of the source, for the enumeration test.
+inline constexpr Reason all[]{
+    endpoint_not_admitted, response_json_invalid, response_not_object, item_invalid,
+    page_list_required, page_limit, page_cursor_invalid, page_cursor_missing, delete_unconfirmed,
+};
+}  // namespace videos
 namespace videos_request {
 inline constexpr Reason endpoint_not_admitted{"request.videos.endpoint_not_admitted", "video endpoints are not admitted at this origin"};
 inline constexpr Reason path_missing{"request.videos.path_missing", "the video endpoint has no submit path"};
@@ -1551,10 +1572,21 @@ inline constexpr Reason reference_unsupported{"request.videos.reference_unsuppor
 inline constexpr Reason options_not_admitted{"request.videos.options_not_admitted", "the video endpoint admits no options"};
 inline constexpr Reason options_invalid{"request.videos.options_invalid", "video options do not match the policy's schema"};
 inline constexpr Reason json_limit{"request.videos.json_limit", "video request exceeds JSON limits"};
+inline constexpr Reason field_unsupported{"request.videos.field_unsupported", "this video endpoint does not support this request field"};
+inline constexpr Reason references_limit{"request.videos.references_limit", "OpenAI videos accepts at most one input_reference image"};
+inline constexpr Reason reference_not_base64{"request.videos.reference_not_base64", "video reference image data is not valid base64"};
+inline constexpr Reason boundary_unavailable{"request.videos.boundary_unavailable", "multipart boundary entropy unavailable"};
+inline constexpr Reason id_invalid{"request.videos.id_invalid", "invalid video id"};
+inline constexpr Reason prompt_required{"request.videos.prompt_required", "video prompt must be non-empty valid UTF-8"};
+inline constexpr Reason limit_invalid{"request.videos.limit_invalid", "videos list limit must be positive"};
+inline constexpr Reason cursor_invalid{"request.videos.cursor_invalid", "videos list cursor must be bounded valid UTF-8"};
+inline constexpr Reason order_invalid{"request.videos.order_invalid", "videos list order must be asc or desc"};
 // Every constant of the source, for the enumeration test.
 inline constexpr Reason all[]{
     endpoint_not_admitted, path_missing, model_and_prompt_required, shape_invalid, duration_invalid,
     reference_unsupported, options_not_admitted, options_invalid, json_limit,
+    field_unsupported, references_limit, reference_not_base64, boundary_unavailable, id_invalid,
+    prompt_required, limit_invalid, cursor_invalid, order_invalid,
 };
 }  // namespace videos_request
 namespace realtime {
@@ -1605,6 +1637,10 @@ inline constexpr Reason item_invalid{"request.realtime.item_invalid", "live item
 inline constexpr Reason item_id_invalid{"request.realtime.item_id_invalid", "invalid live item id"};
 inline constexpr Reason dtmf_invalid{"request.realtime.dtmf_invalid", "DTMF key must be one of 0-9, A-D, * or #"};
 inline constexpr Reason role_command_unsupported{"request.realtime.role_command_unsupported", "this OpenAI Live connection role does not support this command"};
+inline constexpr Reason translation_setup_invalid{"request.realtime.translation_setup_invalid", "invalid OpenAI realtime translation session setup"};
+inline constexpr Reason target_language_invalid{"request.realtime.target_language_invalid", "translation target language must be a bounded language token"};
+inline constexpr Reason noise_reduction_invalid{"request.realtime.noise_reduction_invalid", "noise reduction must be near_field, far_field or off"};
+inline constexpr Reason output_speed_invalid{"request.realtime.output_speed_invalid", "translation output speed must be finite and between 0.25 and 1.5"};
 // Every constant of the source, for the enumeration test.
 inline constexpr Reason all[]{
     endpoint_not_admitted, path_missing, model_invalid, transcription_setup_invalid, audio_format_invalid,
@@ -1615,9 +1651,45 @@ inline constexpr Reason all[]{
     session_id_invalid, live_setup_invalid, voice_invalid, speech_eagerness_invalid, delegation_invalid,
     triggers_invalid, initial_input_invalid, client_config_invalid, event_id_invalid, decision_event_id_duplicate,
     fixture_audio_invalid, context_content_invalid, item_invalid, item_id_invalid, dtmf_invalid,
-    role_command_unsupported,
+    role_command_unsupported, translation_setup_invalid, target_language_invalid, noise_reduction_invalid,
+    output_speed_invalid,
 };
 }  // namespace realtime_request
+namespace realtime_translations {
+inline constexpr Reason endpoint_not_admitted{"realtime_translations.endpoint.not_admitted", "realtime_translations endpoints are not admitted at this origin"};
+inline constexpr Reason response_json_invalid{"realtime_translations.response.json_invalid", "invalid realtime_translations response JSON"};
+inline constexpr Reason response_not_object{"realtime_translations.response.not_object", "realtime_translations response must be an object"};
+inline constexpr Reason response_remote_error{"realtime_translations.response.remote_error", "remote error property"};
+inline constexpr Reason secret_required{"realtime_translations.secret.required", "ephemeral client secret value string required"};
+inline constexpr Reason expires_at_invalid{"realtime_translations.expires_at.invalid", "client secret expires_at must be an unsigned integer"};
+inline constexpr Reason session_invalid{"realtime_translations.session.invalid", "client secret session must be a JSON object"};
+// Every constant of the source, for the enumeration test.
+inline constexpr Reason all[]{
+    endpoint_not_admitted, response_json_invalid, response_not_object, response_remote_error,
+    secret_required, expires_at_invalid, session_invalid,
+};
+}  // namespace realtime_translations
+namespace realtime_translations_request {
+inline constexpr Reason endpoint_not_admitted{"request.realtime_translations.endpoint_not_admitted", "realtime_translations endpoints are not admitted at this origin"};
+inline constexpr Reason path_missing{"request.realtime_translations.path_missing", "the realtime_translations endpoint has no path for this operation"};
+inline constexpr Reason expires_after_invalid{"request.realtime_translations.expires_after_invalid", "client secret expires_after seconds must be positive"};
+inline constexpr Reason model_invalid{"request.realtime_translations.model_invalid", "a realtime translation model is a token"};
+inline constexpr Reason target_language_invalid{"request.realtime_translations.target_language_invalid", "translation target language must be a bounded language token"};
+inline constexpr Reason voice_invalid{"request.realtime_translations.voice_invalid", "translation voice must be bounded valid UTF-8 without control characters"};
+inline constexpr Reason output_speed_invalid{"request.realtime_translations.output_speed_invalid", "translation output speed must be finite and between 0.25 and 1.5"};
+inline constexpr Reason audio_format_invalid{"request.realtime_translations.audio_format_invalid", "a realtime translation audio format is one the endpoint's fact lists"};
+inline constexpr Reason noise_reduction_invalid{"request.realtime_translations.noise_reduction_invalid", "noise reduction must be near_field, far_field or off"};
+inline constexpr Reason transcription_model_invalid{"request.realtime_translations.transcription_model_invalid", "translation transcription model must be a token"};
+inline constexpr Reason options_not_admitted{"request.realtime_translations.options_not_admitted", "the realtime_translations endpoint admits no options"};
+inline constexpr Reason options_invalid{"request.realtime_translations.options_invalid", "realtime_translations options do not match the policy's schema"};
+inline constexpr Reason size_limit{"request.realtime_translations.size_limit", "realtime_translations request exceeds bounds or JSON limits"};
+// Every constant of the source, for the enumeration test.
+inline constexpr Reason all[]{
+    endpoint_not_admitted, path_missing, expires_after_invalid, model_invalid, target_language_invalid,
+    voice_invalid, output_speed_invalid, audio_format_invalid, noise_reduction_invalid,
+    transcription_model_invalid, options_not_admitted, options_invalid, size_limit,
+};
+}  // namespace realtime_translations_request
 namespace live_sessions {
 inline constexpr Reason endpoint_not_admitted{"live_sessions.endpoint.not_admitted", "live_sessions endpoints are not admitted at this origin"};
 inline constexpr Reason response_json_invalid{"live_sessions.response.json_invalid", "invalid live_sessions response JSON"};
@@ -2050,9 +2122,12 @@ inline constexpr Constants sources[]{
     {"request.transcription", transcription_request::all},
     {"jobs", jobs::all},
     {"request.jobs", jobs_request::all},
+    {"videos", videos::all},
     {"request.videos", videos_request::all},
     {"realtime", realtime::all},
     {"request.realtime", realtime_request::all},
+    {"realtime_translations", realtime_translations::all},
+    {"request.realtime_translations", realtime_translations_request::all},
     {"live_sessions", live_sessions::all},
     {"request.live_sessions", live_sessions_request::all},
     {"auth_tokens", auth_tokens::all},

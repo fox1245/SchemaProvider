@@ -149,6 +149,7 @@ inline constexpr OwnedMember k_transcription[] = {
 
 inline constexpr OwnedMember k_videos[] = {
     {"model", MemberRole::Written}, {"prompt", MemberRole::Written}, {"input_references", MemberRole::Written},
+    {"input_reference", MemberRole::Written}, {"seconds", MemberRole::Written},
     {"frame_images", MemberRole::Held}, {"duration", MemberRole::Written}, {"aspect_ratio", MemberRole::Written},
     {"resolution", MemberRole::Written}, {"size", MemberRole::Written}, {"generate_audio", MemberRole::Written},
 };
@@ -163,6 +164,10 @@ inline constexpr OwnedMember k_realtime[] = {
     {"inputAudioTranscription", MemberRole::Written}, {"outputAudioTranscription", MemberRole::Written},
     {"sessionResumption", MemberRole::Written}, {"type", MemberRole::Written}, {"instructions", MemberRole::Written},
     {"output_modalities", MemberRole::Written}, {"audio", MemberRole::Written},
+};
+
+inline constexpr OwnedMember k_realtime_translations[] = {
+    {"audio", MemberRole::Written}, {"model", MemberRole::Written},
 };
 
 inline constexpr OwnedMember k_live_interactions[] = {
@@ -223,6 +228,7 @@ inline constexpr Scope endpoints[] = {
     {"videos", k_videos},
     {"files", k_files},
     {"realtime", k_realtime},
+    {"realtime_translations", k_realtime_translations},
     {"live_interactions", k_live_interactions},
     {"live_sessions", k_live_sessions},
     {"batches", k_batches},

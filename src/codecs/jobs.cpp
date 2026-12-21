@@ -1,6 +1,7 @@
 #include "codecs/jobs.h"
 #include "codecs/provider_cost.h"
 #include "codecs/reason.h"
+#include "codecs/served_model.h"
 #include "crypto/crypto.h"
 #include "descriptor/policy.h"
 #include "json/json.h"
@@ -55,11 +56,22 @@ bool StateCodec::buffered(std::string_view body, Close close) {
   if (!job_.empty() && id.as_string() != job_) return fail(ErrorKind::ProtocolCorrupt, reason::jobs::state_id_mismatch);
   for (const char* key : {"urls", "unsigned_urls"})
     if (root.get(key).valid() && !root.get(key).is_null() && !root.get(key).is_array()) return fail(ErrorKind::ProtocolCorrupt, reason::jobs::state_outputs_invalid);
-  // Which job this is, for the typed state: the endpoint and origin the call reached.
-  auto handle = json::parse("{\"endpoint\":" + json::quote(endpoint_) + ",\"origin\":" + json::quote(descriptor_.base_url()) +
-                            ",\"model\":" + json::quote(requested_) + "}");
+  if (const auto progress = root.get("progress"); progress.valid() && !progress.is_null())
+    if (!progress.is_uint() || progress.as_uint() > 100)
+      return fail(ErrorKind::ProtocolCorrupt, reason::jobs::state_progress_invalid);
+  const auto* fact = descriptor_.policy()->endpoint(endpoint_, descriptor_.base_url());
+  const std::string_view shape = fact ? std::string_view(fact->shape) : std::string_view{};
+  const std::string reported = root.get("model").is_string() ? std::string(root.get("model").as_string()) : std::string();
+  const std::string& handle_model = requested_.empty() && !reported.empty() ? reported : requested_;
+  // Which job this is, for the typed state: the endpoint, shape, and origin the call reached.
+  auto handle = json::parse("{\"endpoint\":" + json::quote(endpoint_) + ",\"shape\":" + json::quote(shape) +
+                            ",\"origin\":" + json::quote(descriptor_.base_url()) +
+                            ",\"model\":" + json::quote(handle_model) + "}");
+  if (!std::holds_alternative<json::Document>(handle))
+    return fail(ErrorKind::ProtocolCorrupt, reason::jobs::response_json_invalid);
   if (!emit(RawWire{"job.handle", std::make_shared<const json::Document>(std::move(std::get<json::Document>(handle)))})) return false;
-  accumulator_.served_model({requested_, {}, ServedRelation::NotReported});
+  const auto relation = requested_.empty() ? ServedRelation::NotReported : served::relation(descriptor_, requested_, reported);
+  accumulator_.served_model({requested_, reported, relation});
   if (!emit(Begin{std::string(id.as_string())}) || !emit(MessageBegin{{0}, std::string(id.as_string()), Role::Assistant, nullptr})) return false;
   Usage usage;
   if (const auto reported = root.get("usage"); reported.is_object()) {
@@ -124,21 +136,35 @@ Outcome typed(const sp::Outcome& internal) {
   if (const auto* failure = std::get_if<Failure>(&internal)) return *failure;
   const auto& completion = std::get<Completion>(internal);
   State state;
+  std::string shape;
   for (const auto& raw : completion.raw_events) {
-    if (!raw.payload) continue;
+    if (raw.type != "job.handle" || !raw.payload) continue;
     const auto root = raw.payload->root();
-    if (raw.type == "job.handle") {
-      state.handle.endpoint = std::string(root.get("endpoint").as_string());
-      state.handle.origin = std::string(root.get("origin").as_string());
-      state.handle.model = std::string(root.get("model").as_string());
-    } else if (raw.type == "job.response") {
-      state.handle.id = std::string(root.get("id").as_string());
-      state.raw_status = std::string(root.get("status").as_string());
-      state.status = status_of(state.raw_status);
-      state.outputs = root.get("unsigned_urls").is_array() ? root.get("unsigned_urls").size() : root.get("urls").is_array() ? root.get("urls").size() : 0;
-      if (root.get("expires_at").is_uint()) state.expires_at = root.get("expires_at").as_uint();
-      if (root.get("generation_id").is_string()) state.generation = std::string(root.get("generation_id").as_string());
-    }
+    if (root.get("endpoint").is_string()) state.handle.endpoint = std::string(root.get("endpoint").as_string());
+    if (root.get("shape").is_string()) shape = std::string(root.get("shape").as_string());
+    if (root.get("origin").is_string()) state.handle.origin = std::string(root.get("origin").as_string());
+    if (root.get("model").is_string()) state.handle.model = std::string(root.get("model").as_string());
+  }
+  for (const auto& raw : completion.raw_events) {
+    if (raw.type != "job.response" || !raw.payload) continue;
+    const auto root = raw.payload->root();
+    state.handle.id = std::string(root.get("id").as_string());
+    state.raw_status = std::string(root.get("status").as_string());
+    state.status = status_of(state.raw_status);
+    if (root.get("unsigned_urls").is_array()) state.outputs = root.get("unsigned_urls").size();
+    else if (root.get("urls").is_array()) state.outputs = root.get("urls").size();
+    else if (shape == "openai" && state.status == Status::Completed) state.outputs = 1;
+    else state.outputs = 0;
+    if (root.get("expires_at").is_uint()) state.expires_at = root.get("expires_at").as_uint();
+    if (root.get("generation_id").is_string()) state.generation = std::string(root.get("generation_id").as_string());
+    if (root.get("progress").is_uint()) state.progress = static_cast<std::uint32_t>(root.get("progress").as_uint());
+    if (root.get("created_at").is_uint()) state.created_at = root.get("created_at").as_uint();
+    if (root.get("completed_at").is_uint()) state.completed_at = root.get("completed_at").as_uint();
+    if (root.get("seconds").is_string()) state.seconds = std::string(root.get("seconds").as_string());
+    else if (root.get("seconds").is_uint()) state.seconds = std::to_string(root.get("seconds").as_uint());
+    if (root.get("size").is_string()) state.size = std::string(root.get("size").as_string());
+    if (root.get("remixed_from_video_id").is_string())
+      state.remixed_from_video_id = std::string(root.get("remixed_from_video_id").as_string());
   }
   state.usage = completion.usage;
   state.model = completion.model;
