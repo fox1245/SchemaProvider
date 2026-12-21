@@ -71,7 +71,7 @@ std::string query_value(std::string_view value) {
 }
 void append_include(std::string& path, bool& has_query, const std::vector<std::string>& include) {
   for (const auto& entry : include) {
-    path.append(has_query ? "&" : "?").append("include=").append(query_value(entry));
+    path.append(has_query ? "&" : "?").append("include[]=").append(query_value(entry));
     has_query = true;
   }
 }

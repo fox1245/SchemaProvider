@@ -288,33 +288,28 @@ struct Codec::Impl {
 
   std::variant<std::string, Error> encode_buffer_create(const CreateContentPartBuffer& req) {
     if (auto err = check_descriptor()) return *err;
-    if (req.buffer_id && !token(*req.buffer_id)) return bad(req_why::buffer_id_invalid);
+    if (!token(req.buffer_id, 32)) return bad(req_why::buffer_id_invalid);
     if (req.stream_id && !token(*req.stream_id)) return bad(req_why::stream_id_invalid);
     if (req.content) {
-      if (!req.format.empty() || !req.mime_type.empty()) return bad(req_why::buffer_content_invalid);
+      if (!req.format.empty()) return bad(req_why::buffer_content_invalid);
       const auto root = req.content->root();
       if (!root.is_object() || !root.get("type").is_string() || root.get("type").as_string().empty())
         return bad(req_why::buffer_content_invalid);
     } else {
-      if (!token(req.content_type, 64)) return bad(req_why::buffer_content_invalid);
-      if (req.format.empty() && req.mime_type.empty()) return bad(req_why::buffer_content_invalid);
-      if (!req.format.empty() && !token(req.format, 32)) return bad(req_why::buffer_content_invalid);
-      if (!req.mime_type.empty() && !audio_mime(req.mime_type)) return bad(req_why::buffer_content_invalid);
+      if (!token(req.content_type, 64) || !audio_mime(req.format))
+        return bad(req_why::buffer_content_invalid);
     }
     const auto& res = descriptor.policy()->resources();
     const json::Limits lim{res.request_bytes, res.json_depth};
     return serialize(lim, req_why::size_limit, [&](json::BoundedWriter& w) {
-      w.raw("{\"type\":\"content_part_buffer.create\"");
-      if (req.buffer_id) w.raw(",\"buffer_id\":").quoted(*req.buffer_id);
+      w.raw("{\"type\":\"content_part_buffer.create\",\"buffer_id\":").quoted(req.buffer_id);
       if (req.stream_id) w.raw(",\"stream_id\":").quoted(*req.stream_id);
       w.raw(",\"content\":");
       if (req.content) {
         w.value(req.content->root(), 1);
       } else {
-        w.raw("{\"type\":").quoted(req.content_type);
-        if (!req.format.empty()) w.raw(",\"format\":").quoted(req.format);
-        if (!req.mime_type.empty()) w.raw(",\"mime_type\":").quoted(req.mime_type);
-        w.raw("}");
+        w.raw("{\"type\":").quoted(req.content_type)
+         .raw(",\"format\":{\"type\":").quoted(req.format).raw("}}");
       }
       w.raw("}");
     });
@@ -322,7 +317,7 @@ struct Codec::Impl {
 
   std::variant<std::string, Error> encode_buffer_append(const AppendContentPartBuffer& req) {
     if (auto err = check_descriptor()) return *err;
-    if (!token(req.buffer_id)) return bad(req_why::buffer_id_invalid);
+    if (!token(req.buffer_id, 32)) return bad(req_why::buffer_id_invalid);
     if (req.stream_id && !token(*req.stream_id)) return bad(req_why::stream_id_invalid);
     if (req.data.empty()) return bad(req_why::buffer_data_invalid);
     const auto decoded_bytes = decoded_base64_size(req.data);
@@ -340,7 +335,7 @@ struct Codec::Impl {
 
   std::variant<std::string, Error> encode_buffer_delete(const DeleteContentPartBuffer& req) {
     if (auto err = check_descriptor()) return *err;
-    if (!token(req.buffer_id)) return bad(req_why::buffer_id_invalid);
+    if (!token(req.buffer_id, 32)) return bad(req_why::buffer_id_invalid);
     if (req.stream_id && !token(*req.stream_id)) return bad(req_why::stream_id_invalid);
     const auto& res = descriptor.policy()->resources();
     const json::Limits lim{res.request_bytes, res.json_depth};

@@ -227,23 +227,34 @@ void test_codec_pure() {
     responses_ws::CreateContentPartBuffer cb;
     cb.buffer_id = "buf_1";
     cb.stream_id = "lane-b";
-    cb.format = "pcm16";
+    cb.format = "audio/wav";
     const auto cb_doc = parse(enc_ok(codec, cb));
     CHECK(cb_doc.root().get("type").as_string() == "content_part_buffer.create" &&
           cb_doc.root().get("buffer_id").as_string() == "buf_1" &&
-          cb_doc.root().get("content").get("type").as_string() == "content_part_buffer_audio" &&
-          cb_doc.root().get("content").get("format").as_string() == "pcm16");
+          cb_doc.root().get("content").get("type").as_string() == "input_audio" &&
+          cb_doc.root().get("content").get("format").get("type").as_string() == "audio/wav");
 
     responses_ws::CreateContentPartBuffer bad_cb;
+    CHECK(enc_err(codec, bad_cb).reason == "request.responses_ws.buffer_id_invalid");
+    bad_cb.buffer_id = std::string(33, 'a');
+    bad_cb.format = "audio/wav";
+    CHECK(enc_err(codec, bad_cb).reason == "request.responses_ws.buffer_id_invalid");
+    bad_cb.buffer_id = "buf_1";
+    bad_cb.format.clear();
     CHECK(enc_err(codec, bad_cb).reason == "request.responses_ws.buffer_content_invalid");
     bad_cb.format = "pcm16";
-    bad_cb.content = doc_ptr(R"({"type":"content_part_buffer_audio"})");
+    CHECK(enc_err(codec, bad_cb).reason == "request.responses_ws.buffer_content_invalid");
+    bad_cb.format = "audio/wav";
+    bad_cb.content = doc_ptr(R"({"type":"input_audio","format":{"type":"audio/wav"}})");
     CHECK(enc_err(codec, bad_cb).reason == "request.responses_ws.buffer_content_invalid");
 
     responses_ws::AppendContentPartBuffer ap;
     ap.buffer_id = "buf_1";
     ap.data = "YWJj";  // "abc"
     CHECK(parse(enc_ok(codec, ap)).root().get("data").as_string() == "YWJj");
+    ap.buffer_id = std::string(33, 'a');
+    CHECK(enc_err(codec, ap).reason == "request.responses_ws.buffer_id_invalid");
+    ap.buffer_id = "buf_1";
     ap.data = "not-b64!";
     CHECK(enc_err(codec, ap).reason == "request.responses_ws.buffer_data_invalid");
     // 262145 bytes -> ceil(262145/3)*4 = 349528 chars of valid base64 ('A') -> exceeds 256 KiB decoded.
@@ -254,6 +265,8 @@ void test_codec_pure() {
     responses_ws::DeleteContentPartBuffer del;
     del.buffer_id = "buf_1";
     CHECK(parse(enc_ok(codec, del)).root().get("type").as_string() == "content_part_buffer.delete");
+    del.buffer_id = std::string(33, 'a');
+    CHECK(enc_err(codec, del).reason == "request.responses_ws.buffer_id_invalid");
   }
 
   // Binary frames, malformed frames, empty stream_id, unmodelled events.
@@ -366,7 +379,7 @@ void test_codec_pure() {
   {
     responses_ws::Codec bad_c(chat_d);
     CHECK(enc_err(bad_c, responses_ws::SteerResponse{"r1", "hi"}).reason == "request.responses_ws.descriptor_family_mismatch");
-    CHECK(enc_err(bad_c, responses_ws::CreateContentPartBuffer{std::nullopt, std::nullopt, "content_part_buffer_audio", "pcm16", {}, nullptr}).reason == "request.responses_ws.descriptor_family_mismatch");
+    CHECK(enc_err(bad_c, responses_ws::CreateContentPartBuffer{"b1", std::nullopt, "input_audio", "audio/wav", nullptr}).reason == "request.responses_ws.descriptor_family_mismatch");
     CHECK(enc_err(bad_c, responses_ws::AppendContentPartBuffer{"b1", "YWJj", std::nullopt}).reason == "request.responses_ws.descriptor_family_mismatch");
     CHECK(enc_err(bad_c, responses_ws::DeleteContentPartBuffer{"b1", std::nullopt}).reason == "request.responses_ws.descriptor_family_mismatch");
 
@@ -380,13 +393,15 @@ void test_codec_pure() {
     exact.data = std::string(349526, 'A') + "A=";
     CHECK(enc_err(codec, exact).kind == ErrorKind::ResourceLimit &&
           enc_err(codec, exact).reason == "request.responses_ws.buffer_chunk_limit");
-    // mime_type and content override paths.
+    // audio/mpeg and content override paths.
     responses_ws::CreateContentPartBuffer by_mime;
-    by_mime.mime_type = "audio/wav";
-    CHECK(parse(enc_ok(codec, by_mime)).root().get("content").get("mime_type").as_string() == "audio/wav");
+    by_mime.buffer_id = "b_mp3";
+    by_mime.format = "audio/mpeg";
+    CHECK(parse(enc_ok(codec, by_mime)).root().get("content").get("format").get("type").as_string() == "audio/mpeg");
     responses_ws::CreateContentPartBuffer by_doc;
-    by_doc.content = doc_ptr(R"({"type":"content_part_buffer_audio","format":"mp3"})");
-    CHECK(parse(enc_ok(codec, by_doc)).root().get("content").get("format").as_string() == "mp3");
+    by_doc.buffer_id = "b_doc";
+    by_doc.content = doc_ptr(R"({"type":"input_audio","format":{"type":"audio/wav"}})");
+    CHECK(parse(enc_ok(codec, by_doc)).root().get("content").get("format").get("type").as_string() == "audio/wav");
     // response.steer.pending / failed.
     auto sp_ev = dec_ok(codec, R"({"type":"response.steer.pending","steer":{"id":"st1","previous_response_id":"r1"}})");
     CHECK(sp_ev.size() == 1 && std::holds_alternative<responses_ws::SteerEvent>(sp_ev[0]) &&
@@ -501,7 +516,7 @@ void test_session_loopback() {
     CHECK(saw_a && saw_b && saw_w && saw_err && renewals == 3);
 
     responses_ws::CreateContentPartBuffer cb;
-    cb.buffer_id = "buf_rt"; cb.stream_id = "sB"; cb.format = "pcm16";
+    cb.buffer_id = "buf_rt"; cb.stream_id = "sB"; cb.format = "audio/wav";
     CHECK(s.send(cb));
     auto created = await_event<responses_ws::ContentPartBufferEvent>(s);
     CHECK(created.kind == responses_ws::BufferEventKind::Created && created.buffer_id == "buf_rt");

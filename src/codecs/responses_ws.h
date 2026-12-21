@@ -45,12 +45,14 @@ struct SteerResponse {
   std::variant<std::string, std::vector<std::shared_ptr<const json::Document>>> input;
 };
 struct CreateContentPartBuffer {
-  std::optional<std::string> buffer_id{};
+  // Required client-assigned buffer id (1..32 token characters).
+  std::string buffer_id{};
   std::optional<std::string> stream_id{};
-  std::string content_type = "content_part_buffer_audio";
+  // Content type (default `"input_audio"`) and audio MIME type (`format.type`, e.g. `"audio/wav"`, `"audio/mpeg"`).
+  // Ignored when `content` override is provided.
+  std::string content_type = "input_audio";
   std::string format{};
-  std::string mime_type{};
-  // Optional full JSON object override for `content`; when set, `format` and `mime_type` must be empty.
+  // Optional full JSON object override for `content`; when set, `format` must be empty.
   std::shared_ptr<const json::Document> content{};
 };
 struct AppendContentPartBuffer {

@@ -194,7 +194,7 @@ function upgrade(socket, target, headers, rest, owned) {
       const tag = event.stream_id !== undefined ? { stream_id: event.stream_id } : {};
       const emitWs = obj => write(frame(1, JSON.stringify({ ...obj, ...tag })));
       if (event.type === 'content_part_buffer.create') {
-        emitWs({ type: 'content_part_buffer.created', buffer_id: event.buffer_id || 'buf_server_1', expires_at: 1800000300 });
+        emitWs({ type: 'content_part_buffer.created', buffer_id: event.buffer_id || 'buf_server_1', content: event.content, expires_at: 1800000300 });
         return;
       }
       if (event.type === 'content_part_buffer.append') {

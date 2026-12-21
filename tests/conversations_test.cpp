@@ -145,7 +145,7 @@ void test_encode_and_validation() {
   ci.include = {"reasoning.encrypted_content", "file_search_call.results"};
   const auto ci_enc = enc_ok(openai, ci);
   CHECK(ci_enc.method == "POST" &&
-        ci_enc.path == "/v1/conversations/conv_1/items?include=reasoning.encrypted_content&include=file_search_call.results");
+        ci_enc.path == "/v1/conversations/conv_1/items?include[]=reasoning.encrypted_content&include[]=file_search_call.results");
   CHECK(ci_enc.model == "conv_1");
 
   // Duplicate/invalid include refused.
@@ -163,7 +163,7 @@ void test_encode_and_validation() {
   // GetItem context is conversation_id/item_id.
   const auto gi_enc = enc_ok(openai, conversations::GetItem{"conv_1", "item_2", {"message.output_text.logprobs"}});
   CHECK(gi_enc.method == "GET" &&
-        gi_enc.path == "/v1/conversations/conv_1/items/item_2?include=message.output_text.logprobs" &&
+        gi_enc.path == "/v1/conversations/conv_1/items/item_2?include[]=message.output_text.logprobs" &&
         gi_enc.model == "conv_1/item_2");
 
   // ListItems query params and validation.
@@ -175,7 +175,7 @@ void test_encode_and_validation() {
   li.include = {"code_interpreter_call.outputs"};
   const auto li_enc = enc_ok(openai, li);
   CHECK(li_enc.method == "GET" &&
-        li_enc.path == "/v1/conversations/conv_1/items?limit=10&after=item_a%2Bb&order=asc&include=code_interpreter_call.outputs");
+        li_enc.path == "/v1/conversations/conv_1/items?limit=10&after=item_a%2Bb&order=asc&include[]=code_interpreter_call.outputs");
   {
     auto bad = li;
     bad.limit = 0;
