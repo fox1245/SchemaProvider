@@ -2158,6 +2158,49 @@ inline constexpr Reason all[]{
     filename_invalid, mime_invalid, boundary_unavailable, limit_invalid, cursor_invalid, size_limit,
 };
 }  // namespace voices_request
+namespace responses_ws {
+inline constexpr Reason endpoint_not_admitted{"responses_ws.endpoint.not_admitted", "responses_ws endpoint is not admitted at this origin"};
+inline constexpr Reason path_missing{"responses_ws.path.missing", "the responses_ws endpoint has no connect path"};
+inline constexpr Reason descriptor_family_mismatch{"responses_ws.descriptor.family_mismatch", "descriptor family does not match Responses WebSocket codec"};
+inline constexpr Reason binary_frame_unsupported{"responses_ws.frame.binary_unsupported", "Responses WebSocket accepts text JSON frames only"};
+inline constexpr Reason frame_json_invalid{"responses_ws.frame.json_invalid", "invalid Responses WebSocket frame JSON"};
+inline constexpr Reason frame_not_object{"responses_ws.frame.not_object", "Responses WebSocket frame must be a JSON object"};
+inline constexpr Reason event_type_required{"responses_ws.event.type_required", "Responses WebSocket event requires a non-empty type"};
+inline constexpr Reason stream_id_invalid{"responses_ws.stream_id.invalid", "Responses WebSocket stream_id must be a non-empty string"};
+inline constexpr Reason event_invalid{"responses_ws.event.invalid", "invalid Responses WebSocket event payload"};
+inline constexpr Reason lane_limit{"responses_ws.lane.limit", "Responses WebSocket lane or pending response limit exceeded"};
+inline constexpr Reason remote_error{"responses_ws.remote.error", "remote Responses WebSocket error event"};
+inline constexpr Reason all[]{
+    endpoint_not_admitted, path_missing, descriptor_family_mismatch, binary_frame_unsupported,
+    frame_json_invalid, frame_not_object, event_type_required, stream_id_invalid, event_invalid,
+    lane_limit, remote_error,
+};
+}  // namespace responses_ws
+namespace responses_ws_request {
+inline constexpr Reason endpoint_not_admitted{"request.responses_ws.endpoint_not_admitted", "responses_ws endpoint is not admitted at this origin"};
+inline constexpr Reason path_missing{"request.responses_ws.path_missing", "the responses_ws endpoint has no connect path"};
+inline constexpr Reason descriptor_family_mismatch{"request.responses_ws.descriptor_family_mismatch", "descriptor family does not match Responses WebSocket codec"};
+inline constexpr Reason stream_id_invalid{"request.responses_ws.stream_id_invalid", "invalid Responses WebSocket stream_id"};
+inline constexpr Reason conversation_invalid{"request.responses_ws.conversation_invalid", "invalid Responses WebSocket conversation id"};
+inline constexpr Reason conversation_cursor_conflict{"request.responses_ws.conversation_cursor_conflict", "conversation and previous_response_id are mutually exclusive"};
+inline constexpr Reason background_unsupported{"request.responses_ws.background_unsupported", "background is not supported on Responses WebSocket"};
+inline constexpr Reason lifecycle_unsupported{"request.responses_ws.lifecycle_unsupported", "only Lifecycle::Create is supported on Responses WebSocket"};
+inline constexpr Reason extra_input_invalid{"request.responses_ws.extra_input_invalid", "extra_input_items must be bounded JSON objects"};
+inline constexpr Reason previous_response_id_invalid{"request.responses_ws.previous_response_id_invalid", "invalid previous_response_id for response.steer"};
+inline constexpr Reason steer_input_invalid{"request.responses_ws.steer_input_invalid", "invalid input for response.steer"};
+inline constexpr Reason buffer_id_invalid{"request.responses_ws.buffer_id_invalid", "invalid content_part_buffer id"};
+inline constexpr Reason buffer_content_invalid{"request.responses_ws.buffer_content_invalid", "invalid content_part_buffer content descriptor"};
+inline constexpr Reason buffer_data_invalid{"request.responses_ws.buffer_data_invalid", "content_part_buffer data must be non-empty canonical base64"};
+inline constexpr Reason buffer_chunk_limit{"request.responses_ws.buffer_chunk_limit", "content_part_buffer append exceeds chunk size limit"};
+inline constexpr Reason lane_limit{"request.responses_ws.lane_limit", "Responses WebSocket lane or pending response limit exceeded"};
+inline constexpr Reason size_limit{"request.responses_ws.size_limit", "Responses WebSocket request exceeds size or depth limit"};
+inline constexpr Reason all[]{
+    endpoint_not_admitted, path_missing, descriptor_family_mismatch, stream_id_invalid,
+    conversation_invalid, conversation_cursor_conflict, background_unsupported, lifecycle_unsupported,
+    extra_input_invalid, previous_response_id_invalid, steer_input_invalid, buffer_id_invalid,
+    buffer_content_invalid, buffer_data_invalid, buffer_chunk_limit, lane_limit, size_limit,
+};
+}  // namespace responses_ws_request
 // The transport's texts for an abnormal close. The failure is the transport's, so it has no code.
 namespace transport {
 inline constexpr Reason response_close{"", "abnormal response close"};
@@ -2231,6 +2274,8 @@ inline constexpr Constants sources[]{
     {"conversations", conversations::all},
     {"request.conversations", conversations_request::all},
     {"voices", voices::all},
-    {"request.voices", voices_request::all}
+    {"request.voices", voices_request::all},
+    {"responses_ws", responses_ws::all},
+    {"request.responses_ws", responses_ws_request::all}
 };
 }  // namespace sp::reason

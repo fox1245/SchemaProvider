@@ -687,6 +687,9 @@
               "delete":"/v1/audio/voices/{id}","consent_create":"/v1/audio/voice_consents",
               "consent_get":"/v1/audio/voice_consents/{id}","consent_list":"/v1/audio/voice_consents",
               "consent_update":"/v1/audio/voice_consents/{id}","consent_delete":"/v1/audio/voice_consents/{id}"},
-     "billing":"none"}
+     "billing":"none"},
+    {"endpoint":"responses_ws","shape":"openai","origins":["https://api.openai.com"],
+     "paths":{"connect":"/v1/responses"},"billing":{"connect":"model"},
+     "close_codes":[{"code":3000,"status":401}]}
   ]
 }

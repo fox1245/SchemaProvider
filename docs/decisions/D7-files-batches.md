@@ -53,3 +53,11 @@ The transport sent only an in-memory body, bounded by a policy limit (16 MiB by 
   - every provider shape's upload, read, listing, deletion and download request;
   - `files::media` refuses another origin, a file not yet active and an expired one.
 - The live e2e report carries one upload of each kind at each provider, and a chat request that reads an uploaded file.
+
+## Implementation Update (2026-12-22)
+The following OpenAI resource surfaces are now implemented in interface 7 behind closed policy facts:
+- **OpenAI Videos (`videos`, shape `openai`)**: submit, poll, download (with `variant`), list, delete, and remix.
+- **Skills (`skills`)**: `/v1/skills`, version management, and binary content download (all billing `None`).
+- **Containers (`containers`)**: `/v1/containers`, container files, and binary file download (`create` is `charge_on_accept: true` / `Unpriced`; remaining operations `None`).
+- **Conversations (`conversations`)**: `/v1/conversations` and `/v1/conversations/{id}/items` (8 operations, all billing `None`).
+- **Voices & Voice Consents (`voices`)**: `/v1/audio/voices` (`audio_sample` multipart or `prompt` JSON) and `/v1/audio/voice_consents` (9 operations, all billing `None`).

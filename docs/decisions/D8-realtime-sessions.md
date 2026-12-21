@@ -76,3 +76,19 @@ OpenAI GPT-Live (`gpt-live-1`, `gpt-live-1.1`, `gpt-live-1.2`) is a turnless ful
 - **Transport-free codec reuse.** `OpenAILiveCodec` implements all 15 Primary + 1 Sideband client events and all 28 Primary/Fork + 2 Sideband server events without I/O (reusable over WebRTC DataChannels). `realtime::Setup::endpoint` (`Endpoint::OpenAILive`) and `Setup::live_role` (`LiveRole::{Primary,Sideband,Fork}`) select it explicitly without touching `/v1/realtime`.
 - **REST surface.** `sp::live_sessions` adds `Create`, `Fork`, `DownloadRecording`, `Accept`, `Reject`, `Hangup`, and `Refer` on `runtime::Client` (`sp_codecs` / `sp_runtime`, independent of `sp_transport`).
 - **Duration usage mapping.** `openai_live_usage` maps `active_seconds` / `paused_seconds` (or total `seconds` when split fields are absent) strictly onto `Usage::extra["total_audio_seconds"]` and `Usage::extra["total_standby_seconds"]` (never `Usage::extra["seconds"]`), preventing double-counting in `pricing.cpp`. `gpt-live-1`, `gpt-live-1.1`, and `gpt-live-1.2` entries carry explicit zero token prices alongside `item:second[mode=...]` rates.
+
+---
+
+## Revision 4 — OpenAI Realtime Translations & Responses WebSocket (`realtime_translations`, `responses_ws`)
+
+- Status: FIRM, 2026-12-22. Extends D8 without breaking `/v1/realtime` or HTTP/SSE `openai.responses`.
+
+### OpenAI Realtime Translations (`realtime_translations`)
+- Separate policy endpoint `"realtime_translations"` (`shape: "openai"`, operations `connect` billed as `model`, `create_client_secret` billed as `none`), selected via `realtime::Endpoint::OpenAITranslations` (`OpenAITranslationsCodec`).
+- Ephemeral client secrets (`sp::realtime_translations::CreateClientSecret`) redact secret-bearing keys in `RawWire` while keeping the token in `Completion::secret`. `openai_translation_usage` avoids double-counting duration alongside token usage.
+
+### OpenAI Responses WebSocket (`responses_ws`)
+- Separate policy endpoint `"responses_ws"` (`shape: "openai"`, operation `connect` at `/v1/responses`, billed as `model`, `close_codes: [{"code": 3000, "status": 401}]`). Unlike realtime endpoints, `responses_ws` carries no `audio` or `output_cap` policy facts.
+- Transport-free codec `sp::responses_ws::Codec` (`<codecs/responses_ws.h>`) encodes `response.create` (optional `stream_id` multiplexing, `generate: false` warm-up, `conversation`, `extra_input_items`; strips `stream`, forbids `background`/non-`Create` lifecycles and `conversation`+`previous_response_id` conflict), `response.steer` (strictly `type`, `previous_response_id`, `input`; never `stream_id`), and `content_part_buffer.{create,append,delete}` (256 KiB decoded / 512 KiB JSON chunk bounds).
+- Incoming `response.*` frames are routed per `stream_id` lane (bounded at 64 lanes / 64 pending turns per lane) through `responses::Codec`. Turns using `generate: false`, `conversation`, `extra_input_items`, or steering continuations strip `Message::native` so WS-only state never grants client-held native replay authority.
+- `sp::responses_ws::Session` (`<transport/responses_ws_session.h>`) mirrors `realtime::Session`: bounded pull queue (`inbound_event_bytes`), `renew` outside the lock after each completed `ResponseTerminal`, blocking refusal on host-pumped/I/O threads, provider close-code classification, and no automatic reconnect.

@@ -43,6 +43,7 @@ function realtimeAnswers(event) {
 const isRealtime = path =>
   path === '/v1/realtime' || path === '/v1beta/interactions/live' || path === '/v1/live/sessions' ||
   /^\/v1\/live\/sessions\/[^/]+\/(attach|fork)$/.test(path) || path.startsWith('/realtime/');
+const isResponsesWs = path => path === '/v1/responses' || path.startsWith('/responses_ws/close/');
 const sockets = new Set();
 let directory;
 
@@ -160,6 +161,8 @@ function upgrade(socket, target, headers, rest, owned) {
   } else socket.write(response);
 
   let sentClose = false;
+  let heldSteer = null;
+  let wsSeq = 0;
   const sendClose = (code, reason) => {
     if (sentClose) return;
     sentClose = true;
@@ -186,6 +189,121 @@ function upgrade(socket, target, headers, rest, owned) {
     if (opcode === 9) return;
     stats.messages += 1;
     if (path === '/hold-reading') return;
+    if (isResponsesWs(path)) {
+      const event = JSON.parse(payload.toString());
+      const tag = event.stream_id !== undefined ? { stream_id: event.stream_id } : {};
+      const emitWs = obj => write(frame(1, JSON.stringify({ ...obj, ...tag })));
+      if (event.type === 'content_part_buffer.create') {
+        emitWs({ type: 'content_part_buffer.created', buffer_id: event.buffer_id || 'buf_server_1', expires_at: 1800000300 });
+        return;
+      }
+      if (event.type === 'content_part_buffer.append') {
+        const bytes = event.data ? Buffer.from(event.data, 'base64').length : 0;
+        emitWs({ type: 'content_part_buffer.appended', buffer_id: event.buffer_id, expires_at: 1800000600, bytes });
+        return;
+      }
+      if (event.type === 'content_part_buffer.delete') {
+        emitWs({ type: 'content_part_buffer.deleted', buffer_id: event.buffer_id });
+        return;
+      }
+      if (event.type === 'response.steer') {
+        if (heldSteer && heldSteer.id === event.previous_response_id) {
+          const { model, streamId } = heldSteer;
+          const steerTag = streamId !== undefined ? { stream_id: streamId } : {};
+          const emitSteer = obj => write(frame(1, JSON.stringify({ ...obj, ...steerTag })));
+          heldSteer = null;
+          emitSteer({ type: 'response.steer.accepted', sequence_number: wsSeq++, steer: { id: 'steer_1', previous_response_id: event.previous_response_id } });
+          emitSteer({
+            type: 'response.incomplete',
+            sequence_number: wsSeq++,
+            response: {
+              id: event.previous_response_id, object: 'response', model, created_at: 1700000000,
+              status: 'incomplete', incomplete_details: { reason: 'steered' }, output: [],
+              usage: { input_tokens: 4, output_tokens: 1, total_tokens: 5 }
+            }
+          });
+          const nextId = 'resp_ws_steered_2';
+          emitSteer({
+            type: 'response.created', sequence_number: wsSeq++,
+            response: { id: nextId, object: 'response', model, created_at: 1700000001, status: 'in_progress', output: [] }
+          });
+          emitSteer({
+            type: 'response.output_item.added', sequence_number: wsSeq++, output_index: 0,
+            item: { id: 'msg_s2', type: 'message', role: 'assistant', status: 'in_progress', content: [] }
+          });
+          emitSteer({
+            type: 'response.content_part.added', sequence_number: wsSeq++, output_index: 0, item_id: 'msg_s2', content_index: 0,
+            part: { type: 'output_text', text: '', annotations: [] }
+          });
+          emitSteer({
+            type: 'response.output_text.delta', sequence_number: wsSeq++, output_index: 0, item_id: 'msg_s2', content_index: 0,
+            delta: 'steered-ok'
+          });
+          emitSteer({
+            type: 'response.output_text.done', sequence_number: wsSeq++, output_index: 0, item_id: 'msg_s2', content_index: 0,
+            text: 'steered-ok'
+          });
+          emitSteer({
+            type: 'response.content_part.done', sequence_number: wsSeq++, output_index: 0, item_id: 'msg_s2', content_index: 0,
+            part: { type: 'output_text', text: 'steered-ok', annotations: [] }
+          });
+          emitSteer({
+            type: 'response.output_item.done', sequence_number: wsSeq++, output_index: 0,
+            item: { id: 'msg_s2', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'steered-ok', annotations: [] }] }
+          });
+          emitSteer({
+            type: 'response.completed', sequence_number: wsSeq++,
+            response: {
+              id: nextId, object: 'response', model, created_at: 1700000001, status: 'completed',
+              output: [{ id: 'msg_s2', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'steered-ok', annotations: [] }] }],
+              usage: { input_tokens: 6, output_tokens: 3, total_tokens: 9 }
+            }
+          });
+        } else {
+          emitWs({ type: 'response.steer.failed', sequence_number: wsSeq++, previous_response_id: event.previous_response_id || '', error: { code: 'not_steerable', message: 'no held response' } });
+        }
+        return;
+      }
+      if (event.type === 'response.create') {
+        const model = event.model || 'gpt-5-nano';
+        if (model === 'trigger-error') {
+          emitWs({ type: 'error', status: 400, error: { type: 'invalid_request_error', code: 'bad_req', message: 'synthetic error', param: 'model' } });
+          return;
+        }
+        const id = event.stream_id ? `resp_${event.stream_id}` : `resp_ws_${wsSeq + 1}`;
+        const itemId = `msg_${id}`;
+        if (model === 'flood-ws') {
+          emitWs({ type: 'response.created', sequence_number: wsSeq++, response: { id, object: 'response', model, created_at: 1700000000, status: 'in_progress', output: [] } });
+          emitWs({ type: 'response.output_item.added', sequence_number: wsSeq++, output_index: 0, item: { id: itemId, type: 'message', role: 'assistant', status: 'in_progress', content: [] } });
+          emitWs({ type: 'response.content_part.added', sequence_number: wsSeq++, output_index: 0, item_id: itemId, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
+          const big = 'z'.repeat(65536);
+          for (let i = 0; i < 8; ++i)
+            emitWs({ type: 'response.output_text.delta', sequence_number: wsSeq++, output_index: 0, item_id: itemId, content_index: 0, delta: big });
+          return;
+        }
+        if (model === 'hold-steer') {
+          heldSteer = { id, model, streamId: event.stream_id };
+          emitWs({ type: 'response.created', sequence_number: wsSeq++, response: { id, object: 'response', model, created_at: 1700000000, status: 'in_progress', output: [] } });
+          return;
+        }
+        if (event.generate === false) {
+          emitWs({ type: 'response.created', sequence_number: wsSeq++, response: { id, object: 'response', model, created_at: 1700000000, status: 'in_progress', output: [] } });
+          emitWs({ type: 'response.completed', sequence_number: wsSeq++, response: { id, object: 'response', model, created_at: 1700000000, status: 'completed', output: [], usage: { input_tokens: 3, output_tokens: 0, total_tokens: 3 } } });
+          return;
+        }
+        const replyText = event.stream_id ? `ok-${event.stream_id}` : 'ws-ok';
+        emitWs({ type: 'response.created', sequence_number: wsSeq++, response: { id, object: 'response', model, created_at: 1700000000, status: 'in_progress', output: [] } });
+        emitWs({ type: 'response.output_item.added', sequence_number: wsSeq++, output_index: 0, item: { id: itemId, type: 'message', role: 'assistant', status: 'in_progress', content: [] } });
+        emitWs({ type: 'response.content_part.added', sequence_number: wsSeq++, output_index: 0, item_id: itemId, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
+        emitWs({ type: 'response.output_text.delta', sequence_number: wsSeq++, output_index: 0, item_id: itemId, content_index: 0, delta: replyText });
+        emitWs({ type: 'response.output_text.done', sequence_number: wsSeq++, output_index: 0, item_id: itemId, content_index: 0, text: replyText });
+        emitWs({ type: 'response.content_part.done', sequence_number: wsSeq++, output_index: 0, item_id: itemId, content_index: 0, part: { type: 'output_text', text: replyText, annotations: [] } });
+        emitWs({ type: 'response.output_item.done', sequence_number: wsSeq++, output_index: 0, item: { id: itemId, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: replyText, annotations: [] }] } });
+        emitWs({ type: 'response.completed', sequence_number: wsSeq++, response: { id, object: 'response', model, created_at: 1700000000, status: 'completed', output: [{ id: itemId, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: replyText, annotations: [] }] }], usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } });
+        return;
+      }
+      return;
+    }
     if (isRealtime(path)) {
       const event = JSON.parse(payload.toString());
       if (event.event_type) {
@@ -282,7 +400,10 @@ function upgrade(socket, target, headers, rest, owned) {
   }
 
   const closing = /^\/realtime\/close\/(\d+)\/(.*)$/.exec(path);
-  if (isRealtime(path)) {
+  const wsClosing = /^\/responses_ws\/close\/(\d+)\/(.*)$/.exec(path);
+  if (wsClosing) {
+    sendClose(Number(wsClosing[1]), decodeURIComponent(wsClosing[2]));
+  } else if (isRealtime(path)) {
     const isOpenAILive = path === '/v1/live/sessions' || /^\/v1\/live\/sessions\/[^/]+\/(attach|fork)$/.test(path);
     if (!path.startsWith('/realtime/google') && path !== '/v1beta/interactions/live' && path !== '/realtime/live-reconnect' && !isOpenAILive)
       write(frame(1, JSON.stringify({ type: 'session.created', session: { id: 'sess-local' } })));

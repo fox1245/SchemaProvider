@@ -92,6 +92,7 @@ void interface_contract_capabilities() {
   static_assert((RequiredProvider & OpenAISkillsAndContainers) == OpenAISkillsAndContainers);
   static_assert((RequiredProvider & OpenAITranslationsAndVideos) == OpenAITranslationsAndVideos);
   static_assert((RequiredProvider & OpenAIConversationsAndVoices) == OpenAIConversationsAndVoices);
+  static_assert((RequiredProvider & OpenAIResponsesWebSocket) == OpenAIResponsesWebSocket);
   static_assert((RequiredProvider & EndpointCostBounds) == 0);
   const auto linked = sp::runtime::interface_contract();
   require(linked.revision == sp::EXPECTED_INTERFACE_REVISION, "linked interface revision differs");
@@ -121,6 +122,7 @@ void interface_contract_capabilities() {
   require((sp::core_interface_contract().capabilities & OpenAISkillsAndContainers) != 0, "core omits OpenAISkillsAndContainers");
   require((sp::core_interface_contract().capabilities & OpenAITranslationsAndVideos) != 0, "core omits OpenAITranslationsAndVideos");
   require((sp::core_interface_contract().capabilities & OpenAIConversationsAndVoices) != 0, "core omits OpenAIConversationsAndVoices");
+  require((sp::core_interface_contract().capabilities & OpenAIResponsesWebSocket) != 0, "core omits OpenAIResponsesWebSocket");
   require((linked.capabilities & EndpointCostBounds) != 0, "the runtime omits endpoint cost bounds");
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, OpenRouterRoutingMaxPrice);
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, ErrorReason);
@@ -147,6 +149,7 @@ void interface_contract_capabilities() {
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, OpenAISkillsAndContainers);
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, OpenAITranslationsAndVideos);
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, OpenAIConversationsAndVoices);
+  sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, OpenAIResponsesWebSocket);
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, EndpointCostBounds);
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION, RequiredProvider);
   constexpr std::uint64_t ungranted = 1ULL << 63;

@@ -1614,7 +1614,8 @@ constexpr BuiltinBilling builtin_billing[]{
     {"voices", "openai", "consent_get", Billing::None},
     {"voices", "openai", "consent_list", Billing::None},
     {"voices", "openai", "consent_update", Billing::None},
-    {"voices", "openai", "consent_delete", Billing::None}};
+    {"voices", "openai", "consent_delete", Billing::None},
+    {"responses_ws", "openai", "connect", Billing::Model}};
 
 void endpoint_billing_builtin() {
   const auto policy = descriptor::builtin_policy();

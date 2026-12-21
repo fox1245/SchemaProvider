@@ -840,6 +840,7 @@ class PolicyLoader {
           if (endpoint == "voices" && shape == "openai")
             return {"create", "get", "list", "delete", "consent_create", "consent_get", "consent_list",
                     "consent_update", "consent_delete"};
+          if (endpoint == "responses_ws" && shape == "openai") return {"connect"};
           return {};
         };
         // What an operation's billing may be: `none` for any; `model` where the call's request names the model it bills
@@ -855,7 +856,8 @@ class PolicyLoader {
                  (endpoint == "realtime" && operation == "connect") ||
                  (endpoint == "realtime_translations" && operation == "connect") ||
                  (endpoint == "live_interactions" && operation == "connect") ||
-                 (endpoint == "live_sessions" && operation == "connect");
+                 (endpoint == "live_sessions" && operation == "connect") ||
+                 (endpoint == "responses_ws" && operation == "connect");
         };
         const auto admitted = [&](std::string_view endpoint, std::string_view operation, EndpointBilling value) {
           if (value == EndpointBilling::Model) return names_model(endpoint, operation);
@@ -1014,11 +1016,15 @@ class PolicyLoader {
               fact.headers.emplace_back(std::string(member.key), value);
             }
           }
-          // A realtime session (D8) pins the formats of its audio and names the close codes that report a failure.
+          // A realtime session (D8) pins the formats of its audio and names the close codes that report a failure;
+          // WebSocket endpoints such as responses_ws also declare close_codes.
           const bool is_realtime = fact.endpoint == "realtime" || fact.endpoint == "realtime_translations" ||
                                    fact.endpoint == "live_interactions" || fact.endpoint == "live_sessions";
-          if (!is_realtime && (e.get("audio").valid() || e.get("close_codes").valid()))
-            fail("/endpoints", "audio formats and close codes on realtime endpoints only");
+          const bool is_ws = is_realtime || fact.endpoint == "responses_ws";
+          if (!is_realtime && e.get("audio").valid())
+            fail("/endpoints", "audio formats on realtime endpoints only");
+          if (!is_ws && e.get("close_codes").valid())
+            fail("/endpoints", "close codes on WebSocket endpoints only");
           if (!is_realtime && e.get("output_cap").valid()) fail("/endpoints/output_cap", "an output cap on realtime endpoints only");
           // The option that caps a response's output tokens: a property of `options` that admits an integer.
           if (const auto cap = e.get("output_cap"); cap.valid()) {
@@ -1064,6 +1070,8 @@ class PolicyLoader {
             };
             fact.audio_input = formats(audio.get("input"), "/endpoints/audio/input");
             fact.audio_output = formats(audio.get("output"), "/endpoints/audio/output");
+          }
+          if (is_ws) {
             if (const auto closes = e.get("close_codes"); closes.valid()) {
               if (!closes.is_array() || closes.size() > 32) fail("/endpoints/close_codes", "at most 32 close codes");
               for (auto item : closes.elements()) {

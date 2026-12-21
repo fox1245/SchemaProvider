@@ -38,7 +38,7 @@ The original stages explain the order of design/experiments, not today's invento
 |---|---|---|
 | 0: foundations | Strict JSON/descriptor admission, fixture runner, shared accumulator, runtime scheduling seam and explicit decision records. | A generic descriptor-constraints engine, generated full-target schema or every proposed mutant/dependency gate. |
 | 1: Chat and Messages | Typed buffered/SSE encoders/codecs/runtime; recorded semantic, ownership and bounded live cohorts. | Nightly canary cadence, every model/operator or statistical equivalence. |
-| 2: Responses/OpenRouter | Responses HTTP/SSE, typed controls/native carry, and interface4 provider-held cursor state with new input and private tool ownership. | WebSocket, automatic full transcript retrieval, unrestricted gateway/model qualification or native authority from cursor strings. |
+| 2: Responses/OpenRouter | Responses HTTP/SSE, WebSocket (`wss://api.openai.com/v1/responses`), typed controls/tools parity/native carry, and interface4 provider-held cursor state with new input and private tool ownership. | Automatic full transcript retrieval, unrestricted gateway/model qualification or native authority from cursor strings. |
 | 3: Gemini/Interactions | Native Generate and model-only stateless Interactions HTTP/SSE; local and bounded paid observations. | Agents/environments, arbitrary server tools, native-signature consumption or universal vision correctness. |
 | 4: NeoGraph cutover | Typed adapter, full outcome preservation and explicit archive/host custody integration; no legacy interpreter shim. | Automatic migration of old native-ineligible records, mid-tool-loop origin switching or cross-platform stable ABI. |
 
@@ -58,15 +58,17 @@ The paid baseline recorded 293/300 pairs: Chat/Responses/Messages 60/60 each, Ge
 
 Remote mixed-gRPC TSan limits belong to the NeoGraph integrated cohort and are not a race-freedom claim. Earlier SDK, sanitizer and installed-consumer observations retain their original dates/counts; future verification must record a new cohort rather than relabel old outputs current.
 
-Not scheduled, with the scope unchanged: the realtime translation and Lyria RealTime sessions ([D8](decisions/D8-realtime-sessions.md)), and the provider-side stores: provider-held caches, file search stores, vector stores, conversations and voices ([D7](decisions/D7-files-batches.md)). Each gets its own issue when work on it starts.
+Implemented in interface 7 since the initial roadmap snapshot: OpenAI GPT-Live (`live_sessions`, [D8](decisions/D8-realtime-sessions.md)), OpenAI Realtime Translations (`realtime_translations`), OpenAI Responses active tools parity and Responses WebSocket (`responses_ws`), OpenAI Videos (`videos` shape `openai`), Skills (`skills`), Containers (`containers`), Conversations (`conversations`), and Voices/Voice Consents (`voices`, [D7](decisions/D7-files-batches.md)).
+
+Not scheduled, with the scope unchanged: Lyria RealTime sessions ([D8](decisions/D8-realtime-sessions.md)) and provider-held caches ([D7](decisions/D7-files-batches.md)). Each gets its own issue when work on it starts.
 
 ## Explicitly outside the current SDK
 
-- Responses WebSocket, automatic server-state transcript retrieval/backfill and transparent cursor-failure resend; implemented previous_response_id state is a distinct bounded path.
+- Automatic server-state transcript retrieval/backfill and transparent cursor-failure resend; implemented `previous_response_id` state and Responses WebSocket are distinct bounded paths.
 - Native Bedrock/Vertex authentication: SigV4, OAuth refresh and binary event framing.
 - Cross-origin native equivalence and general Drop/Demote treatments; Generate's explicit unsealed PortableForeign/sentinel path is implemented separately and never repairs native carry.
 - Generic descriptor constraints/model-selector/options programs and full target schema generation.
-- Standalone image, Veo and Decisions endpoints; NeoGraph retains separate typed clients.
+- Standalone Veo endpoint (use Gemini Omni through Interactions); OpenAI/OpenRouter image generation, OpenAI/OpenRouter video jobs, and OpenAI/OpenRouter Decisions endpoints are implemented.
 - An independent SDK Python package, graph runtime, tool executor or financial budget authority.
 - Qualified enterprise proxy and broader platform/TLS-backend matrices.
 

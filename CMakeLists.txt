@@ -430,6 +430,7 @@ add_library(sp_codecs src/codecs/accumulator.cpp src/codecs/request_routing.cpp 
             src/codecs/containers.cpp src/codecs/containers_request.cpp
             src/codecs/conversations.cpp src/codecs/conversations_request.cpp
             src/codecs/voices.cpp src/codecs/voices_request.cpp
+            src/codecs/responses_ws.cpp
             src/codecs/endpoint.cpp)
 target_compile_options(sp_codecs PRIVATE ${SP_WARNING_OPTIONS})
 target_link_libraries(sp_codecs PUBLIC sp_core sp_json sp_descriptor)
@@ -441,7 +442,7 @@ target_compile_options(sp_wire PRIVATE ${SP_WARNING_OPTIONS})
 # The libcurl backend and the public Client constructor that uses it.
 if(SP_TRANSPORT)
 add_library(sp_transport src/transport/http_transport.cpp src/transport/real_attempt_transport.cpp src/transport/catalogue_refresh.cpp
-            src/transport/realtime_session.cpp)
+            src/transport/realtime_session.cpp src/transport/responses_ws_session.cpp)
 target_include_directories(sp_transport SYSTEM PRIVATE "${SP_ASIO_INCLUDE_DIR}")
 target_compile_definitions(sp_transport PRIVATE ASIO_STANDALONE ASIO_NO_DEPRECATED)
 target_compile_options(sp_transport PRIVATE ${SP_WARNING_OPTIONS})
@@ -760,6 +761,9 @@ if(SP_BUILD_TESTS)
   add_executable(sp_voices_tests tests/voices_test.cpp)
   target_link_libraries(sp_voices_tests PRIVATE sp_runtime sp_transport sp_codecs sp_core sp_descriptor sp_json)
   target_compile_options(sp_voices_tests PRIVATE ${SP_WARNING_OPTIONS})
+  add_executable(sp_responses_ws_tests tests/responses_ws_test.cpp)
+  target_link_libraries(sp_responses_ws_tests PRIVATE sp_transport sp_runtime sp_codecs sp_core sp_descriptor sp_json Threads::Threads)
+  target_compile_options(sp_responses_ws_tests PRIVATE ${SP_WARNING_OPTIONS})
   add_executable(sp_batches_tests tests/batches_test.cpp)
   target_link_libraries(sp_batches_tests PRIVATE sp_codecs sp_descriptor sp_json)
   add_executable(sp_tokens_tests tests/tokens_test.cpp)
@@ -902,6 +906,9 @@ if(SP_BUILD_TESTS)
   add_test(NAME containers_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_containers_tests>)
   add_test(NAME conversations_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_conversations_tests>)
   add_test(NAME voices_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_voices_tests>)
+  add_test(NAME responses_ws_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_responses_ws_tests>
+           ${SP_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/support/ws_server.mjs)
+  set_tests_properties(responses_ws_properties PROPERTIES TIMEOUT 180)
   add_test(NAME tokens_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_tokens_tests>)
   add_test(NAME webhooks_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_webhooks_tests>)
   add_test(NAME provider_limits COMMAND ${sp_test_runner} $<TARGET_FILE:sp_provider_limits_tests>)
