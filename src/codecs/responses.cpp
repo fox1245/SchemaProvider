@@ -25,7 +25,8 @@ bool item_status(json::Value v, bool optional, bool final) {
   return v.as_string() == "completed" || v.as_string() == "incomplete" || (!final && v.as_string() == "in_progress");
 }
 bool opaque(std::string_view type) {
-  return type != "message" && type != "function_call" && type != "reasoning" && type != "computer_call" && type != "mcp_approval_request";
+  return type != "message" && type != "function_call" && type != "reasoning" && type != "computer_call" &&
+         type != "mcp_approval_request" && type != "custom_tool_call" && type != "apply_patch_call";
 }
 bool is_video_call(std::string_view type) {
   return type == "video_metadata_call" || type == "video_read_call";
@@ -35,10 +36,24 @@ bool client_video_call(json::Value v) {
   const auto exec = v.get("execution");
   return type.is_string() && is_video_call(type.as_string()) && exec.is_string() && exec.as_string() == "client";
 }
-bool item_is_opaque(json::Value v) {
+bool client_shell_call(json::Value v, const NativeContext* ctx) {
+  const auto type = v.get("type");
+  if (!type.is_string() || type.as_string() != "shell_call") return false;
+  const auto env = v.get("environment");
+  if (env.is_object() && env.get("type").is_string()) return env.get("type").as_string() == "local";
+  return (!env.valid() || env.is_null()) && ctx && ctx->responses_local_shell();
+}
+bool client_tool_search_call(json::Value v) {
+  const auto type = v.get("type");
+  const auto exec = v.get("execution");
+  return type.is_string() && type.as_string() == "tool_search_call" && exec.is_string() && exec.as_string() == "client";
+}
+bool item_is_opaque(json::Value v, const NativeContext* ctx) {
   const auto type = v.get("type");
   if (!type.is_string()) return false;
   if (is_video_call(type.as_string())) return !client_video_call(v);
+  if (type.as_string() == "shell_call") return !client_shell_call(v, ctx);
+  if (type.as_string() == "tool_search_call") return !client_tool_search_call(v);
   return opaque(type.as_string());
 }
 // Opaque server execution is observable metadata, never a host tool invocation.
@@ -49,7 +64,10 @@ bool server_event(std::string_view type) {
          type == "response.mcp_call.in_progress" || type == "response.mcp_call.completed" || type == "response.mcp_call.failed" ||
          type == "response.mcp_list_tools.in_progress" || type == "response.mcp_list_tools.completed" || type == "response.mcp_list_tools.failed" ||
          type == "response.image_generation_call.in_progress" || type == "response.image_generation_call.generating" ||
-         type == "response.image_generation_call.partial_image" || type == "response.image_generation_call.completed";
+         type == "response.image_generation_call.partial_image" || type == "response.image_generation_call.completed" ||
+         type == "response.shell_call_command.added" || type == "response.shell_call_command.delta" ||
+         type == "response.shell_call_command.done" || type == "response.shell_call_output_content.delta" ||
+         type == "response.shell_call_output_content.done" || type == "response.compaction.compacting";
 }
 uint64_t order(uint64_t output, uint64_t content = 0) { return (output << 32) | content; }
 bool valid_annotation(json::Value value) {
@@ -277,6 +295,7 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
     return fail(event == "response.cancelled" ? ErrorKind::Cancelled : ErrorKind::RemoteFailure, reason::responses::remote_failure);
   }
   const bool supported = server_event(event) || event == "response.function_call_arguments.delta" || event == "response.function_call_arguments.done" ||
+      event == "response.custom_tool_call_input.delta" || event == "response.custom_tool_call_input.done" ||
       event == "response.content_part.added" || event == "response.content_part.done" || event == "response.reasoning_summary_part.added" || event == "response.reasoning_summary_part.done" ||
       event == "response.output_text.delta" || event == "response.output_text.done" || event == "response.refusal.delta" || event == "response.refusal.done" ||
       event == "response.reasoning_summary_text.delta" || event == "response.reasoning_summary_text.done" || event == "response.reasoning_text.delta" || event == "response.reasoning_text.done" ||
@@ -318,6 +337,26 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
     }
     return true;
   }
+  if (event == "response.custom_tool_call_input.delta" || event == "response.custom_tool_call_input.done") {
+    if (item->type != "custom_tool_call" || item->arguments_done)
+      return fail(ErrorKind::ProtocolCorrupt, reason::responses::custom_tool_input_lifecycle_mismatch);
+    const bool done = event.ends_with(".done");
+    auto text = root.get(done ? "input" : "delta");
+    if (!text.is_string()) return fail(ErrorKind::ProtocolCorrupt, reason::responses::custom_tool_input_string_required);
+    if (done) {
+      if (!text.as_string().starts_with(item->arguments))
+        return fail(ErrorKind::ProtocolCorrupt, reason::responses::custom_tool_input_snapshot_contradiction);
+      if (text.as_string().size() > limits_.max_tool_bytes)
+        return fail(ErrorKind::ResourceLimit, reason::responses::arguments_limit);
+      item->arguments.assign(text.as_string());
+      item->arguments_done = true;
+    } else {
+      if (text.as_string().size() > limits_.max_tool_bytes - std::min(item->arguments.size(), limits_.max_tool_bytes))
+        return fail(ErrorKind::ResourceLimit, reason::responses::arguments_limit);
+      item->arguments.append(text.as_string());
+    }
+    return true;
+  }
   if (event == "response.content_part.added" || event == "response.content_part.done" || event == "response.reasoning_summary_part.added" || event == "response.reasoning_summary_part.done") {
     const bool summary = event.starts_with("response.reasoning_summary");
     uint64_t content;
@@ -339,8 +378,14 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
   }
   if (server_event(event) || progress) {
     const auto prefix = std::string("response.") + item->type;
-    const bool named = event.starts_with(prefix) && event.size() > prefix.size() && (event[prefix.size()] == '.' || event[prefix.size()] == '_');
-    const bool server_or_video = opaque(item->type) || is_video_call(item->type);
+    bool named = event.starts_with(prefix) && event.size() > prefix.size() && (event[prefix.size()] == '.' || event[prefix.size()] == '_');
+    if (event.starts_with("response.shell_call_output_content."))
+      named = item->type == "shell_call_output";
+    else if (event.starts_with("response.shell_call_command."))
+      named = item->type == "shell_call";
+    const bool server_or_video = opaque(item->type) || is_video_call(item->type) ||
+                                 item->type == "shell_call" || item->type == "apply_patch_call" ||
+                                 item->type == "tool_search_call";
     if (progress && (!server_or_video || !named)) return fail(ErrorKind::Unsupported, reason::responses::event_unsupported);
     if (!server_or_video || !named) return fail(ErrorKind::ProtocolCorrupt, reason::responses::server_event_item_mismatch);
     // A preview frame is an observation retained as raw wire; the finished image arrives with the
@@ -454,7 +499,7 @@ bool Codec::response(json::Value v, std::string_view event, bool streaming) {
     for (const auto& [position, item] : items_) {
       (void)position;
       auto item_state = item.done->root().get("status");
-      if (!item_is_opaque(item.done->root()) && item_state.is_string() && item_state.as_string() != "completed")
+      if (!item_is_opaque(item.done->root(), context_.get()) && item_state.is_string() && item_state.as_string() != "completed")
         return fail(ErrorKind::ProtocolCorrupt, reason::responses::output_incomplete_item);
     }
     // The stop table gives the kind of a completed response; under EndTurn its content decides a call or a refusal.
@@ -481,7 +526,37 @@ bool Codec::item_fields(json::Value v, bool final) {
   } else if (type == "function_call") {
     if (!nonempty(v.get("call_id")) || !nonempty(v.get("name")) || !v.get("arguments").is_string() || !item_status(v.get("status"), true, final)) return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_function_invalid);
     if (v.get("arguments").as_string().size() > limits_.max_tool_bytes) return fail(ErrorKind::ResourceLimit, reason::responses::arguments_limit);
-    unknown(v, {"id", "type", "call_id", "name", "arguments", "status"});
+    unknown(v, {"id", "type", "call_id", "name", "arguments", "status", "namespace", "caller", "async"});
+  } else if (type == "custom_tool_call") {
+    const auto ns = v.get("namespace"), caller = v.get("caller");
+    if (!nonempty(v.get("call_id")) || !nonempty(v.get("name")) || !v.get("input").is_string() ||
+        !item_status(v.get("status"), true, final) || !nullable_string(ns) ||
+        (caller.valid() && !caller.is_null() && !caller.is_object()))
+      return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_custom_tool_call_invalid);
+    if (v.get("input").as_string().size() > limits_.max_tool_bytes)
+      return fail(ErrorKind::ResourceLimit, reason::responses::arguments_limit);
+  } else if (type == "apply_patch_call") {
+    const auto op = v.get("operation");
+    const auto op_type = op.is_object() ? op.get("type") : json::Value{};
+    const bool valid_op = op.is_object() && op_type.is_string() &&
+                          (op_type.as_string() == "create_file" || op_type.as_string() == "delete_file" || op_type.as_string() == "update_file") &&
+                          nonempty(op.get("path"));
+    if (!nonempty(v.get("call_id")) || !valid_op || !item_status(v.get("status"), true, final))
+      return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_apply_patch_call_invalid);
+  } else if (type == "shell_call" && v.get("environment").valid() && !v.get("environment").is_null() &&
+             (!v.get("environment").is_object() || !nonempty(v.get("environment").get("type")))) {
+    return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_shell_call_invalid);
+  } else if (client_shell_call(v, context_.get())) {
+    const auto action = v.get("action");
+    const auto commands = action.is_object() ? action.get("commands") : json::Value{};
+    bool valid_cmds = commands.is_array();
+    if (valid_cmds)
+      for (auto cmd : commands.elements()) if (!cmd.is_string()) { valid_cmds = false; break; }
+    if (!nonempty(v.get("call_id")) || !valid_cmds || !item_status(v.get("status"), true, final))
+      return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_shell_call_invalid);
+  } else if (client_tool_search_call(v)) {
+    if (!nonempty(v.get("call_id")) || !item_status(v.get("status"), true, final))
+      return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_tool_search_call_invalid);
   } else if (type == "computer_call") {
     // A computer action for the caller to perform: one action or a batch of them.
     const auto action = v.get("action"), actions = v.get("actions"), checks = v.get("pending_safety_checks");
@@ -500,7 +575,7 @@ bool Codec::item_fields(json::Value v, bool final) {
     if (!v.get("summary").is_array() || !nullable_string(v.get("encrypted_content")) || !item_status(v.get("status"), true, final) ||
         (v.get("content").valid() && !v.get("content").is_null() && !v.get("content").is_array())) return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_reasoning_invalid);
     unknown(v, {"id", "type", "summary", "content", "encrypted_content", "status"});
-  } else if (item_is_opaque(v)) {
+  } else if (item_is_opaque(v, context_.get())) {
     auto status = v.get("status");
     if (status.valid() && !nonempty(status)) return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_server_status_invalid);
     if (status.is_string()) {
@@ -531,10 +606,28 @@ bool Codec::add_item(json::Value v, uint64_t position, bool streaming) {
   if (streaming) { item.added = own(v); if (!item.added) return false; }
   PartHeader header; header.wire_type = item.type; header.wire_id = item.id;
   if (item.type == "computer_call" || client_video_call(v)) {
-    // Its part opens when the item is done, with the final arguments/actions as the call's input.
+    // Its part opens when the item is done, with the final wire item object as the call's input.
     item.call_id = v.get("call_id").as_string();
     if (!call_ids_.insert(item.call_id).second) return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_call_id_duplicate);
     function_seen_ = true;
+  } else if (item.type == "apply_patch_call" || client_shell_call(v, context_.get()) || client_tool_search_call(v)) {
+    item.call_id = v.get("call_id").as_string();
+    if (!call_ids_.insert(item.call_id).second) return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_call_id_duplicate);
+    header.wire_id = item.call_id;
+    header.name = item.type == "apply_patch_call" ? "apply_patch"
+                : item.type == "shell_call" ? "shell"
+                : "tool_search";
+    function_seen_ = true;
+    if (!begin_part(item.local, PartKind::ToolCall, std::move(header), order(position))) return false;
+  } else if (item.type == "custom_tool_call") {
+    item.call_id = v.get("call_id").as_string();
+    item.name = v.get("name").as_string();
+    item.arguments = v.get("input").as_string();
+    if (!call_ids_.insert(item.call_id).second) return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_call_id_duplicate);
+    header.wire_id = item.call_id;
+    header.name = item.name;
+    function_seen_ = true;
+    if (!begin_part(item.local, PartKind::ToolCall, std::move(header), order(position))) return false;
   } else if (item.type == "mcp_approval_request") {
     // An approval request waits for the caller like a client call does, so the stop is ToolUse.
     function_seen_ = true;
@@ -545,7 +638,7 @@ bool Codec::add_item(json::Value v, uint64_t position, bool streaming) {
     if (!begin_part(item.local, PartKind::ToolCall, std::move(header), order(position))) return false;
     item.arguments = v.get("arguments").as_string();
     if (!emit(PartDelta{item.local, {PartKind::ToolCall, item.arguments}})) return false;
-  } else if (item.type == "reasoning" || (item_is_opaque(v) && item.type != "image_generation_call")) {
+  } else if (item.type == "reasoning" || (item_is_opaque(v, context_.get()) && item.type != "image_generation_call")) {
     if (!begin_part(item.local, item.type == "reasoning" ? PartKind::Reasoning : PartKind::Opaque, std::move(header), order(position))) return false;
   }
   auto [where, inserted] = items_.emplace(position, std::move(item)); (void)inserted;
@@ -715,8 +808,20 @@ bool Codec::done_item(json::Value v, uint64_t position, bool streaming) {
   // and the final opaque snapshot without inventing field-level semantics.
   if (item.added && is_video_call(item.type) && client_video_call(item.added->root()) != client_video_call(v))
     return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_done_identity_mismatch);
-  if (item.added && !item_is_opaque(v) &&
-      !initial_metadata(item.added->root(), v, {"status", "content", "summary", "arguments", "encrypted_content", "output", "error", "code", "results", "action", "actions", "pending_safety_checks", "tools", "file_id", "video_id", "start_seconds", "end_seconds", "modalities", "frames", "compression"})) return false;
+  if (item.added && item.type == "shell_call" &&
+      client_shell_call(item.added->root(), context_.get()) != client_shell_call(v, context_.get()))
+    return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_done_identity_mismatch);
+  if (item.added && item.type == "tool_search_call" &&
+      client_tool_search_call(item.added->root()) != client_tool_search_call(v))
+    return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_done_identity_mismatch);
+  if (item.added && !item_is_opaque(v, context_.get())) {
+    const auto base_ok = initial_metadata(item.added->root(), v,
+        {"status", "content", "summary", "arguments", "encrypted_content", "output", "error", "code", "results",
+         "action", "actions", "pending_safety_checks", "tools", "file_id", "video_id", "start_seconds",
+         "end_seconds", "modalities", "frames", "compression",
+         item.type == "custom_tool_call" ? "input" : item.type == "apply_patch_call" ? "operation" : "status"});
+    if (!base_ok) return false;
+  }
   if (item.added) {
     auto previous = item.added->root().get("status"), next = v.get("status");
     if (previous.is_string() && (previous.as_string() == "completed" || previous.as_string() == "incomplete" || previous.as_string() == "failed") &&
@@ -739,12 +844,33 @@ bool Codec::done_item(json::Value v, uint64_t position, bool streaming) {
     if (!begin_part(item.local, PartKind::ToolCall, std::move(header), order(position)) ||
         !emit(PartSeal{item.local, v.get("arguments").as_string(), metadata})) return false;
     item.done = std::move(metadata);
+  } else if (item.type == "custom_tool_call") {
+    const auto input_str = v.get("input").as_string();
+    if (v.get("call_id").as_string() != item.call_id || v.get("name").as_string() != item.name ||
+        (item.arguments_done ? input_str != item.arguments : !input_str.starts_with(item.arguments)))
+      return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_function_snapshot_contradiction);
+    const auto serialized = v.dump();
+    if (serialized.size() > limits_.max_tool_bytes)
+      return fail(ErrorKind::ResourceLimit, reason::responses::arguments_limit);
+    auto metadata = own(v); if (!metadata) return false;
+    if (!emit(PartSeal{item.local, serialized, metadata})) return false;
+    item.done = std::move(metadata);
+  } else if (item.type == "apply_patch_call" || client_shell_call(v, context_.get()) || client_tool_search_call(v)) {
+    if (v.get("call_id").as_string() != item.call_id) return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_function_snapshot_contradiction);
+    const auto input = v.dump();
+    if (input.size() > limits_.max_tool_bytes)
+      return fail(ErrorKind::ResourceLimit, reason::responses::arguments_limit);
+    auto metadata = own(v); if (!metadata) return false;
+    if (!emit(PartSeal{item.local, input, metadata})) return false;
+    item.done = std::move(metadata);
   } else if (item.type == "computer_call" || client_video_call(v)) {
     if (v.get("call_id").as_string() != item.call_id) return fail(ErrorKind::ProtocolCorrupt, reason::responses::item_function_snapshot_contradiction);
+    const auto input = v.dump();
+    if (input.size() > limits_.max_tool_bytes)
+      return fail(ErrorKind::ResourceLimit, reason::responses::arguments_limit);
     auto metadata = own(v); if (!metadata) return false;
     PartHeader header; header.wire_type = item.type; header.wire_id = item.call_id;
     header.name = item.type == "computer_call" ? "computer" : item.type;
-    const auto input = v.dump();
     if (!begin_part(item.local, PartKind::ToolCall, std::move(header), order(position)) ||
         !emit(PartSeal{item.local, input, metadata})) return false;
     item.done = std::move(metadata);
@@ -774,7 +900,8 @@ bool Codec::done_item(json::Value v, uint64_t position, bool streaming) {
       std::string_view mime = url_mime;
       if (format.is_string()) {
         const auto name = format.as_string();
-        mime = name == "png" ? "image/png" : name == "jpeg" ? "image/jpeg" : name == "webp" ? "image/webp" : url_mime;
+        mime = name == "png" ? "image/png" : name == "jpeg" ? "image/jpeg" : name == "webp" ? "image/webp"
+             : name == "gif" ? "image/gif" : name == "svg" ? "image/svg+xml" : url_mime;
       }
       header.media = media_output::describe(mime, MediaSource::Inline);
       header.media.kind = MediaKind::Image;

@@ -345,7 +345,13 @@ Part Accumulator::seal_value(Cursor& c, bool partial) {
     return ServerToolResult{c.header.wire_id, c.header.wire_type, std::move(content)};
   }
   auto invalid = [&](InvalidReason reason) -> Part { return InvalidToolCall{c.header.wire_id, c.header.name, c.header.tool_kind, std::move(c.bytes), reason, c.header.wire_type, c.header.wire_metadata}; };
-  if (partial || (c.header.wire_type == "function_call" && c.header.wire_metadata &&
+  const auto is_responses_call = [](std::string_view t) {
+    return t == "function_call" || t == "custom_tool_call" || t == "apply_patch_call" ||
+           t == "shell_call" || t == "tool_search_call" || t == "computer_call" ||
+           t == "video_metadata_call" || t == "video_read_call";
+  };
+  if (partial || (is_responses_call(c.header.wire_type) && c.header.wire_metadata &&
+      c.header.wire_metadata->root().get("status").is_string() &&
       c.header.wire_metadata->root().get("status").as_string() == "incomplete"))
     return invalid(InvalidReason::Truncated);
   if (c.header.wire_type == "functionCall" && stop_ &&

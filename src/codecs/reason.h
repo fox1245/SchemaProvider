@@ -371,6 +371,13 @@ inline constexpr Reason usage_total_overflow{"responses.usage.total_overflow", "
 inline constexpr Reason terminal_missing{"responses.terminal.missing", "missing Responses terminal evidence"};
 inline constexpr Reason delete_unconfirmed{"responses.delete.unconfirmed", "response deletion was not confirmed"};
 inline constexpr Reason item_video_call_invalid{"responses.item.video_call_invalid", "invalid client video call item fields"};
+inline constexpr Reason item_custom_tool_call_invalid{"responses.item.custom_tool_call_invalid", "invalid custom tool call item fields"};
+inline constexpr Reason item_apply_patch_call_invalid{"responses.item.apply_patch_call_invalid", "invalid apply_patch call item fields"};
+inline constexpr Reason item_shell_call_invalid{"responses.item.shell_call_invalid", "invalid client shell call item fields"};
+inline constexpr Reason item_tool_search_call_invalid{"responses.item.tool_search_call_invalid", "invalid client tool_search call item fields"};
+inline constexpr Reason custom_tool_input_lifecycle_mismatch{"responses.custom_tool_input.lifecycle_mismatch", "custom tool input event does not match item lifecycle"};
+inline constexpr Reason custom_tool_input_string_required{"responses.custom_tool_input.string_required", "custom tool input event requires a string payload"};
+inline constexpr Reason custom_tool_input_snapshot_contradiction{"responses.custom_tool_input.snapshot_contradiction", "custom tool input snapshot contradicts streamed prefix"};
 // Every constant of the source, for the enumeration test.
 inline constexpr Reason all[]{
     retained_metadata_limit, retained_metadata_invalid, buffered_unexpected, stream_frame_unexpected,
@@ -398,7 +405,9 @@ inline constexpr Reason all[]{
     content_item_contradiction, content_index_gap, item_done_mismatch, item_done_identity_mismatch,
     item_status_changed, item_image_snapshot_changed, item_function_snapshot_contradiction, usage_counter_invalid,
     usage_leaf_invalid, usage_object_invalid, usage_details_invalid, usage_total_overflow, terminal_missing,
-    delete_unconfirmed, item_video_call_invalid,
+    delete_unconfirmed, item_video_call_invalid, item_custom_tool_call_invalid, item_apply_patch_call_invalid,
+    item_shell_call_invalid, item_tool_search_call_invalid, custom_tool_input_lifecycle_mismatch,
+    custom_tool_input_string_required, custom_tool_input_snapshot_contradiction,
 };
 }  // namespace responses
 namespace gemini {
@@ -1008,6 +1017,20 @@ inline constexpr Reason video_input_requires_video_read_tool{"request.responses.
 inline constexpr Reason video_reference_id_too_long{"request.responses.video_reference_id_too_long", "video reference id must be at most 64 bytes"};
 inline constexpr Reason captured_video_requires_client_tool{"request.responses.captured_video_requires_client_tool", "captured client video call requires a declared client video_read tool"};
 inline constexpr Reason video_call_result_forbids_parts{"request.responses.video_call_result_forbids_parts", "video call outputs use content rather than content_parts"};
+inline constexpr Reason allowed_callers_invalid{"request.responses.allowed_callers_invalid", "allowed_callers must contain unique direct or programmatic entries"};
+inline constexpr Reason tool_output_schema_invalid{"request.responses.tool_output_schema_invalid", "function tool output_schema must be an object schema"};
+inline constexpr Reason custom_tool_invalid{"request.responses.custom_tool_invalid", "custom tool name, description or format is invalid"};
+inline constexpr Reason custom_tool_choice_must_be_declared{"request.responses.custom_tool_choice_must_be_declared", "custom tool choice must name a declared custom tool"};
+inline constexpr Reason namespace_tool_invalid{"request.responses.namespace_tool_invalid", "namespace tool name, description or member tools are invalid"};
+inline constexpr Reason tool_search_config_invalid{"request.responses.tool_search_config_invalid", "tool_search execution, description or parameters are invalid"};
+inline constexpr Reason shell_environment_invalid{"request.responses.shell_environment_invalid", "shell environment configuration is invalid or ambiguous"};
+inline constexpr Reason image_generation_format_options_invalid{"request.responses.image_generation_format_options_invalid", "image_generation gif or svg options require matching output_format and valid values"};
+inline constexpr Reason file_search_options_invalid{"request.responses.file_search_options_invalid", "file_search filters or ranking_options are invalid"};
+inline constexpr Reason web_search_image_options_invalid{"request.responses.web_search_image_options_invalid", "web_search search_content_types or image_settings are invalid"};
+inline constexpr Reason captured_tool_call_requires_declared_tool{"request.responses.captured_tool_call_requires_declared_tool", "captured client tool call requires its corresponding declared tool"};
+inline constexpr Reason apply_patch_result_forbids_parts{"request.responses.apply_patch_result_forbids_parts", "apply_patch call outputs use content rather than content_parts"};
+inline constexpr Reason shell_call_result_invalid{"request.responses.shell_call_result_invalid", "shell_call_output content must be an array or an object containing an output array"};
+inline constexpr Reason tool_search_result_invalid{"request.responses.tool_search_result_invalid", "tool_search_output content must be an array or an object containing a tools array"};
 // Every constant of the source, for the enumeration test.
 inline constexpr Reason all[]{
     an_openrouter_server_tool_is_not_admitted_by, openrouter_server_tool_parameters_do_not_match,
@@ -1059,7 +1082,11 @@ inline constexpr Reason all[]{
     persistent_forbids_effort, invalid_reasoning_context, invalid_reasoning_mode, video_read_execution_invalid,
     video_read_bg_requires_store_false, video_read_bg_forbids_cursor, audio_pcm_sample_rate_invalid,
     audio_container_forbids_sample_rate, video_input_requires_video_read_tool, video_reference_id_too_long,
-    captured_video_requires_client_tool, video_call_result_forbids_parts,
+    captured_video_requires_client_tool, video_call_result_forbids_parts, allowed_callers_invalid,
+    tool_output_schema_invalid, custom_tool_invalid, custom_tool_choice_must_be_declared, namespace_tool_invalid,
+    tool_search_config_invalid, shell_environment_invalid, image_generation_format_options_invalid,
+    file_search_options_invalid, web_search_image_options_invalid, captured_tool_call_requires_declared_tool,
+    apply_patch_result_forbids_parts, shell_call_result_invalid, tool_search_result_invalid,
 };
 }  // namespace responses_request
 namespace gemini_request {

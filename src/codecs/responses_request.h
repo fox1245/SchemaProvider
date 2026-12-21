@@ -10,6 +10,9 @@ struct ToolDefinition {
   std::shared_ptr<const json::Document> parameters;
   std::optional<bool> strict;
   std::optional<bool> defer_loading;
+  std::vector<std::string> allowed_callers{};
+  std::optional<bool> async{};
+  std::shared_ptr<const json::Document> output_schema{};
 };
 struct ReasoningOptions {
   std::optional<std::string> effort, summary;
@@ -18,11 +21,20 @@ struct ReasoningOptions {
 // The service's enumerations (sizes, qualities, environments, ...) are sent as given: the SDK checks their
 // syntax, and the service decides which values a model accepts.
 struct ApproximateLocation { std::optional<std::string> city, country, region, timezone; };
+struct WebSearchImageSettings {
+  std::optional<bool> caption{};
+  std::optional<std::uint32_t> max_results{};
+};
 struct WebSearchTool {
   std::vector<std::string> allowed_domains;  // filters.allowed_domains
   std::optional<ApproximateLocation> user_location;
   std::optional<std::string> search_context_size;
   std::optional<bool> external_web_access;
+  std::vector<std::string> search_content_types{};
+  std::optional<WebSearchImageSettings> image_settings{};
+};
+struct ImageGenerationSvg {
+  std::optional<std::string> model{}, reasoning_effort{};
 };
 struct ImageGenerationTool {
   std::optional<std::string> size, quality, output_format;
@@ -30,12 +42,26 @@ struct ImageGenerationTool {
   std::optional<std::uint32_t> output_compression, partial_images;
   // input_image_mask, for an edit.
   std::optional<std::string> mask_file_id, mask_image_url;
+  std::optional<std::string> complexity{};
+  std::optional<std::uint32_t> frame_count{}, frame_duration_ms{};
+  std::optional<ImageGenerationSvg> svg{};
 };
-struct FileSearchTool { std::vector<std::string> vector_store_ids; std::optional<std::uint32_t> max_num_results; };
-struct ToolSearchTool {};
-struct SkillReference { std::string skill_id; };
-struct ContainerAutoEnvironment { std::vector<SkillReference> skills; };
-struct ShellTool { ContainerAutoEnvironment environment; };
+struct FileSearchRankingOptions {
+  std::optional<std::string> ranker{};
+  std::optional<double> score_threshold{};
+  std::optional<double> hybrid_embedding_weight{}, hybrid_text_weight{};
+};
+struct FileSearchTool {
+  std::vector<std::string> vector_store_ids;
+  std::optional<std::uint32_t> max_num_results;
+  std::shared_ptr<const json::Document> filters{};
+  std::optional<FileSearchRankingOptions> ranking_options{};
+};
+struct ToolSearchTool {
+  std::optional<std::string> execution{};  // "server" | "client"
+  std::optional<std::string> description{};
+  std::shared_ptr<const json::Document> parameters{};
+};
 // A secret injected for one allow-listed domain. The value is sent but never bound to replay.
 struct DomainSecret { std::string domain, name, value; };
 struct ContainerNetworkPolicy {
@@ -43,12 +69,37 @@ struct ContainerNetworkPolicy {
   std::vector<std::string> allowed_domains;
   std::vector<DomainSecret> domain_secrets;
 };
+struct SkillReference {
+  std::string skill_id;
+  std::optional<std::string> version{};
+};
+struct InlineSkill {
+  std::string name, description, data;
+  std::string media_type = "application/zip";
+};
+struct LocalSkill { std::string name, description, path; };
+struct LocalEnvironment { std::vector<LocalSkill> skills{}; };
+struct ContainerReferenceEnvironment { std::string container_id; };
+struct ContainerAutoEnvironment {
+  std::vector<SkillReference> skills;
+  std::vector<InlineSkill> inline_skills{};
+  std::vector<std::string> file_ids{};
+  std::optional<std::string> memory_limit{};
+  std::optional<ContainerNetworkPolicy> network_policy{};
+};
+struct ShellTool {
+  ContainerAutoEnvironment environment;
+  std::optional<ContainerReferenceEnvironment> container_reference{};
+  std::optional<LocalEnvironment> local_environment{};
+  std::vector<std::string> allowed_callers{};
+};
 // code_interpreter: an existing container by id, or else an automatic one with these settings.
 struct CodeInterpreterTool {
   std::optional<std::string> container_id;
   std::vector<std::string> file_ids;
   std::optional<std::string> memory_limit;  // "1g", "4g", ...
   std::optional<ContainerNetworkPolicy> network_policy;
+  std::vector<std::string> allowed_callers{};
 };
 struct McpToolFilter { std::vector<std::string> tool_names; std::optional<bool> read_only; };
 // A remote MCP server, or a connector or tunnel, whose tools the service calls. Exactly one of server_url,
@@ -64,6 +115,7 @@ struct McpTool {
   std::optional<McpToolFilter> approval_always, approval_never;
   std::optional<std::string> server_description;
   std::optional<bool> defer_loading;
+  std::vector<std::string> allowed_callers{};
 };
 // The model acts on a computer through computer_call items: the caller performs the actions and answers each with
 // a ToolResult holding a screenshot. `computer` has no settings; `computer_use_preview` names the display.
@@ -82,10 +134,36 @@ struct ClockTool {};
 struct VideoReadTool {
   std::string execution = "server";
 };
+// Free-form custom tool (`type: "custom"`), optional text or grammar format.
+struct CustomToolFormat {
+  std::string type = "text";  // "text" | "grammar"
+  std::string syntax{};       // "lark" | "regex" (grammar only)
+  std::string definition{};   // grammar only
+};
+struct CustomTool {
+  std::string name, description{};
+  std::optional<CustomToolFormat> format{};
+  std::optional<bool> defer_loading{};
+  std::optional<bool> async{};
+  std::vector<std::string> allowed_callers{};
+};
+// Unified-diff file editing tool (`type: "apply_patch"`).
+struct ApplyPatchTool {
+  std::vector<std::string> allowed_callers{};
+};
+// Namespace grouping functions/custom tools under a shared prefix (`type: "namespace"`).
+struct NamespaceTool {
+  std::string name, description;
+  std::vector<ToolDefinition> functions{};
+  std::vector<CustomTool> custom_tools{};
+};
+// Hosted V8 programmatic tool orchestration (`type: "programmatic_tool_calling"`).
+struct ProgrammaticToolCallingTool {};
 // New alternatives go at the end: the configuration digest binds the index.
 using HostedTool = std::variant<WebSearchTool, ImageGenerationTool, FileSearchTool, ToolSearchTool, ShellTool,
                                 CodeInterpreterTool, McpTool, ComputerTool, ComputerUsePreviewTool, OpenRouterServerTool,
-                                GenericHostedTool, ClockTool, VideoReadTool>;
+                                GenericHostedTool, ClockTool, VideoReadTool,
+                                CustomTool, ApplyPatchTool, NamespaceTool, ProgrammaticToolCallingTool>;
 // The type a hosted tool has on the wire, which its per-use fee is listed under in the catalogue (`tool:<type>`). The
 // view borrows from the tool.
 std::string_view tool_type(const HostedTool&) noexcept;
@@ -93,11 +171,11 @@ std::string_view tool_type(const HostedTool&) noexcept;
 struct McpApproval { std::string request_id; bool approve = false; std::optional<std::string> reason; };
 // What the model may call (`tool_choice`). Auto, Required and None stand alone, or Auto and Required come with
 // `allowed`, the declared tools the model is limited to: Auto lets it pick one of them or answer, Required makes it
-// call one. Function, Hosted and Mcp name one declared tool. New values go at the end.
-enum class ToolChoiceMode { Auto, Required, None, Function, Hosted, Mcp };
-// What an allowed tool names, always a tool the request declares: a function by its name, an MCP server by its
-// label, a hosted tool by its type. New values go at the end.
-enum class AllowedToolKind { Function, Mcp, Hosted };
+// call one. Function, Hosted, Mcp and Custom name one declared tool. New values go at the end.
+enum class ToolChoiceMode { Auto, Required, None, Function, Hosted, Mcp, Custom };
+// What an allowed tool names, always a tool the request declares: a function or custom tool by its name, an MCP
+// server by its label, a hosted tool by its type. New values go at the end.
+enum class AllowedToolKind { Function, Mcp, Hosted, Custom };
 struct AllowedTool { AllowedToolKind kind = AllowedToolKind::Function; std::string name; };
 struct ToolChoice {
   ToolChoiceMode mode = ToolChoiceMode::Auto;

@@ -139,12 +139,17 @@ inline constexpr std::uint64_t LiveInteractionsDuplex = 1ULL << 32;
 // and GPT-Live `realtime::Command`/`Event` extensions (D8-rev3). A library built before them lacks these fields and
 // endpoints, so a require_interface_contract call with RequiredProvider refuses it.
 inline constexpr std::uint64_t OpenAILiveSessions = 1ULL << 33;
+// OpenAI Responses active tools parity: CustomTool, ApplyPatchTool, NamespaceTool, ProgrammaticToolCallingTool,
+// ShellTool local/container_reference/inline skills, BYOT client ToolSearchTool, allowed_callers/async/output_schema,
+// image_generation gif/svg/complexity, file_search filters/ranking_options, and web_search content/image settings.
+inline constexpr std::uint64_t ResponsesToolsParity = 1ULL << 34;
 inline constexpr std::uint64_t RequiredProvider = TypedRuntime | PreparedAdmission |
     NullableUsage | All5Native | TrustedArchive | OrderedWireEvents | NativeSocketRuntime |
     RetainedJsonSize | CompleteAttemptEvidence | OpenRouterRoutingMaxPrice | ErrorReason | PolicyAdmittedExtensions |
     CompletionSecret | PartCacheMarks | ServedByUpstream | TransportConnectionCache | ModelControlFacts | TypedToolChoice |
     RealtimeRuntimeDefaults | ChatVoiceId | PricedExtensions | EndpointTierAndPin | RealtimeResponseBound | CachedAudioPrice | DecisionAssets | ProviderFileShape |
-    GatewayEndpointRows | ResponseTrailers | ResponsesPersistentAndLifecycle | LiveInteractionsDuplex | OpenAILiveSessions;
+    GatewayEndpointRows | ResponseTrailers | ResponsesPersistentAndLifecycle | LiveInteractionsDuplex | OpenAILiveSessions |
+    ResponsesToolsParity;
 }
 InterfaceContract core_interface_contract() noexcept;
 std::uint32_t codec_interface_revision() noexcept;

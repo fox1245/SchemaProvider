@@ -493,7 +493,8 @@ class PolicyLoader {
             // The typed hosted tools the Responses encoder can write, or a generic one with declared options.
             // OpenRouter's server tools have their own facts.
             constexpr std::string_view types[]{"web_search","image_generation","file_search","tool_search","shell",
-                                               "code_interpreter","mcp","computer","computer_use_preview","clock","video_read"};
+                                               "code_interpreter","mcp","computer","computer_use_preview","clock","video_read",
+                                               "custom","apply_patch","namespace","programmatic_tool_calling"};
             const bool typed = std::find(std::begin(types), std::end(types), fact.type) != std::end(types);
             const bool token = !fact.type.empty() && fact.type.size() <= 64 && std::all_of(fact.type.begin(), fact.type.end(), [](unsigned char c) {
               return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';

@@ -413,6 +413,32 @@ bool configuration_digest(const descriptor::ValidatedDescriptor& descriptor, con
     hash.number(value.has_value());
     if (value) { texts(value->tool_names); optional_number(value->read_only); }
   };
+  auto hash_function_tool = [&](const responses::ToolDefinition& tool) {
+    const auto& defaults = descriptor::model_defaults(descriptor, request.model);
+    hash.text(tool.name); hash.text(tool.description); hash.document(tool.parameters);
+    // Binds the requested strictness, not the sent flag. The encoder derives the
+    // sent flag from it and the schema hashed above (a policy default on an
+    // incompatible schema is sent as false), so existing digests stay unchanged.
+    const auto strict = tool.strict ? tool.strict : defaults.strict_tools;
+    hash.number(strict.has_value()); if (strict) hash.number(*strict);
+    hash.number(tool.defer_loading.value_or(false));
+    if (!tool.allowed_callers.empty() || tool.async || tool.output_schema) {
+      hash.text("sp.responses.function.options.v1");
+      texts(tool.allowed_callers);
+      optional_number(tool.async);
+      hash.document(tool.output_schema);
+    }
+  };
+  auto hash_custom_tool = [&](const responses::CustomTool& tool) {
+    hash.text(tool.name); hash.text(tool.description);
+    hash.number(tool.format.has_value());
+    if (tool.format) {
+      hash.text(tool.format->type); hash.text(tool.format->syntax); hash.text(tool.format->definition);
+    }
+    optional_number(tool.defer_loading);
+    optional_number(tool.async);
+    texts(tool.allowed_callers);
+  };
   for (const auto& hosted : request.hosted_tools) {
     hash.number(hosted.index());
     std::visit([&](const auto& tool) {
@@ -429,10 +455,28 @@ bool configuration_digest(const descriptor::ValidatedDescriptor& descriptor, con
           optional_text(tool.input_fidelity); optional_number(tool.output_compression); optional_number(tool.partial_images);
           optional_text(tool.mask_file_id); optional_text(tool.mask_image_url);
         }
+        if (tool.complexity || tool.frame_count || tool.frame_duration_ms || tool.svg) {
+          hash.text("sp.responses.image.options.v2");
+          optional_text(tool.complexity); optional_number(tool.frame_count); optional_number(tool.frame_duration_ms);
+          hash.number(tool.svg.has_value());
+          if (tool.svg) { optional_text(tool.svg->model); optional_text(tool.svg->reasoning_effort); }
+        }
       } else if constexpr (std::is_same_v<T, responses::FileSearchTool>) {
         hash.number(tool.vector_store_ids.size());
         for (const auto& id : tool.vector_store_ids) hash.text(id);
         if (tool.max_num_results) { hash.text("sp.responses.file_search.max_num_results.v1"); hash.number(*tool.max_num_results); }
+        if (tool.filters || tool.ranking_options) {
+          hash.text("sp.responses.file_search.options.v1");
+          hash.document(tool.filters);
+          hash.number(tool.ranking_options.has_value());
+          if (tool.ranking_options) {
+            const auto& ro = *tool.ranking_options;
+            optional_text(ro.ranker);
+            hash.number(ro.score_threshold.has_value()); if (ro.score_threshold) hash.number(std::bit_cast<uint64_t>(*ro.score_threshold));
+            hash.number(ro.hybrid_embedding_weight.has_value()); if (ro.hybrid_embedding_weight) hash.number(std::bit_cast<uint64_t>(*ro.hybrid_embedding_weight));
+            hash.number(ro.hybrid_text_weight.has_value()); if (ro.hybrid_text_weight) hash.number(std::bit_cast<uint64_t>(*ro.hybrid_text_weight));
+          }
+        }
       } else if constexpr (std::is_same_v<T, responses::WebSearchTool>) {
         if (!tool.allowed_domains.empty() || tool.user_location || tool.search_context_size || tool.external_web_access) {
           hash.text("sp.responses.web_search.options.v1");
@@ -444,10 +488,22 @@ bool configuration_digest(const descriptor::ValidatedDescriptor& descriptor, con
           }
           optional_text(tool.search_context_size); optional_number(tool.external_web_access);
         }
+        if (!tool.search_content_types.empty() || tool.image_settings) {
+          hash.text("sp.responses.web_search.options.v2");
+          texts(tool.search_content_types);
+          hash.number(tool.image_settings.has_value());
+          if (tool.image_settings) { optional_number(tool.image_settings->caption); optional_number(tool.image_settings->max_results); }
+        }
+      } else if constexpr (std::is_same_v<T, responses::ToolSearchTool>) {
+        if (tool.execution || tool.description || tool.parameters) {
+          hash.text("sp.responses.tool_search.options.v1");
+          optional_text(tool.execution); optional_text(tool.description); hash.document(tool.parameters);
+        }
       } else if constexpr (std::is_same_v<T, responses::CodeInterpreterTool>) {
         // The container is not bound (#101): an id, or the settings of an automatic one, names state the service
         // holds and reports, so a conversation moves to the reported container without changing what it means.
         // The tool itself is bound by its kind.
+        if (!tool.allowed_callers.empty()) { hash.text("sp.responses.code_interpreter.callers.v1"); texts(tool.allowed_callers); }
       } else if constexpr (std::is_same_v<T, responses::McpTool>) {
         // The authorization and header values are credentials: a rotated one keeps history replayable.
         hash.text(tool.server_label); optional_text(tool.server_url); optional_text(tool.connector_id); optional_text(tool.tunnel_id);
@@ -455,6 +511,7 @@ bool configuration_digest(const descriptor::ValidatedDescriptor& descriptor, con
         hash.number(tool.headers.size()); for (const auto& header : tool.headers) hash.text(header.first);
         filter(tool.allowed_tools); optional_text(tool.require_approval); filter(tool.approval_always); filter(tool.approval_never);
         optional_text(tool.server_description); optional_number(tool.defer_loading);
+        if (!tool.allowed_callers.empty()) { hash.text("sp.responses.mcp.callers.v1"); texts(tool.allowed_callers); }
       } else if constexpr (std::is_same_v<T, responses::ComputerUsePreviewTool>) {
         hash.text(tool.environment); hash.number(tool.display_width); hash.number(tool.display_height);
       } else if constexpr (std::is_same_v<T, responses::OpenRouterServerTool>) {
@@ -465,25 +522,45 @@ bool configuration_digest(const descriptor::ValidatedDescriptor& descriptor, con
       } else if constexpr (std::is_same_v<T, responses::ShellTool>) {
         hash.number(tool.environment.skills.size());
         for (const auto& skill : tool.environment.skills) hash.text(skill.skill_id);
+        const bool any_version = std::any_of(tool.environment.skills.begin(), tool.environment.skills.end(),
+                                             [](const auto& s) { return s.version.has_value(); });
+        // Hosted container settings (file_ids, memory_limit, network_policy, container_reference) stay unbound
+        // like CodeInterpreterTool (#101), so a conversation can move to a service-reported container.
+        if (any_version || !tool.environment.inline_skills.empty() ||
+            tool.local_environment.has_value() || !tool.allowed_callers.empty()) {
+          hash.text("sp.responses.shell.options.v2");
+          for (const auto& s : tool.environment.skills) optional_text(s.version);
+          hash.number(tool.environment.inline_skills.size());
+          for (const auto& s : tool.environment.inline_skills) { hash.text(s.name); hash.text(s.description); hash.text(s.media_type); hash.text(s.data); }
+          hash.number(tool.local_environment.has_value());
+          if (tool.local_environment) {
+            hash.number(tool.local_environment->skills.size());
+            for (const auto& s : tool.local_environment->skills) { hash.text(s.name); hash.text(s.description); hash.text(s.path); }
+          }
+          texts(tool.allowed_callers);
+        }
       } else if constexpr (std::is_same_v<T, responses::ClockTool>) {
         // Bound by variant index above; ClockTool carries no options.
       } else if constexpr (std::is_same_v<T, responses::VideoReadTool>) {
         hash.text(tool.execution);
+      } else if constexpr (std::is_same_v<T, responses::CustomTool>) {
+        hash_custom_tool(tool);
+      } else if constexpr (std::is_same_v<T, responses::ApplyPatchTool>) {
+        texts(tool.allowed_callers);
+      } else if constexpr (std::is_same_v<T, responses::NamespaceTool>) {
+        hash.text(tool.name); hash.text(tool.description);
+        hash.number(tool.functions.size());
+        for (const auto& fn : tool.functions) hash_function_tool(fn);
+        hash.number(tool.custom_tools.size());
+        for (const auto& ct : tool.custom_tools) hash_custom_tool(ct);
+      } else if constexpr (std::is_same_v<T, responses::ProgrammaticToolCallingTool>) {
+        // Bound by variant index above; carries no options.
       }
     }, hosted);
   }
   // Per-turn tool selection (required_tool, tool_choice) can be cleared after the forced client call.
   hash.number(request.tools.size());
-  for (const auto& tool : request.tools) {
-    const auto& defaults = descriptor::model_defaults(descriptor, request.model);
-    hash.text(tool.name); hash.text(tool.description); hash.document(tool.parameters);
-    // Binds the requested strictness, not the sent flag. The encoder derives the
-    // sent flag from it and the schema hashed above (a policy default on an
-    // incompatible schema is sent as false), so existing digests stay unchanged.
-    const auto strict = tool.strict ? tool.strict : defaults.strict_tools;
-    hash.number(strict.has_value()); if (strict) hash.number(*strict);
-    hash.number(tool.defer_loading.value_or(false));
-  }
+  for (const auto& tool : request.tools) hash_function_tool(tool);
   if (!request.plugins.empty()) {
     hash.text("sp.responses.plugins.v1"); hash.number(request.plugins.size());
     for (const auto& plugin : request.plugins) { hash.text(plugin.id); hash.document(plugin.options); }
@@ -727,6 +804,7 @@ std::shared_ptr<const NativeContext> NativeContext::decoding_only() const {
   context->interaction_lifecycle_ = interaction_lifecycle_;
   context->responses_lifecycle_ = responses_lifecycle_;
   context->responses_background_ = responses_background_;
+  context->responses_local_shell_ = responses_local_shell_;
   return context;
 }
 NativeReplay::NativeReplay(std::shared_ptr<const NativeContext> context, StopKind stop, Digest content, bool complete)
@@ -768,6 +846,11 @@ NativeContext::NativeContext(const descriptor::ValidatedDescriptor& descriptor, 
     : family_(Family::Responses), model_(request.model), route_(bound_route(descriptor, streaming, request.model)), prefix_count_(request.messages.size()), policy_(descriptor.policy()) {
   responses_lifecycle_ = static_cast<std::uint8_t>(request.lifecycle);
   responses_background_ = request.background.value_or(false);
+  responses_local_shell_ = std::any_of(request.hosted_tools.begin(), request.hosted_tools.end(),
+                                       [](const responses::HostedTool& tool) {
+                                         const auto* shell = std::get_if<responses::ShellTool>(&tool);
+                                         return shell && shell->local_environment.has_value();
+                                       });
   valid_ = !route_.empty() && descriptor.family() == "openai.responses" && origin_digest(descriptor, origin_) && configuration_digest(descriptor, request, choices, prefix_);
   if (request.lifecycle != responses::Lifecycle::Create || !request_controls::extensions_replay_eligible(descriptor, request.extensions))
     replay_eligible_ = false;
@@ -966,7 +1049,7 @@ InterfaceContract core_interface_contract() noexcept {
       capability::RealtimeRuntimeDefaults | capability::ChatVoiceId | capability::PricedExtensions | capability::EndpointTierAndPin |
       capability::RealtimeResponseBound | capability::CachedAudioPrice | capability::DecisionAssets | capability::ProviderFileShape |
       capability::GatewayEndpointRows | capability::ResponseTrailers | capability::ResponsesPersistentAndLifecycle |
-      capability::LiveInteractionsDuplex | capability::OpenAILiveSessions;
+      capability::LiveInteractionsDuplex | capability::OpenAILiveSessions | capability::ResponsesToolsParity;
   if (json::retained_size_contract() == 1) capabilities |= capability::RetainedJsonSize;
   if (custody_ops::available()) capabilities |= capability::HostArchiveCustody;
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)

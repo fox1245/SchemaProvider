@@ -457,22 +457,22 @@ void admitted_options() {
   r.hosted_tools = {responses::OpenRouterServerTool{"openrouter:datetime", owned(R"({"unlisted":1})")}}; CHECK(refused(responses::encode(responses_d, r, false)) == ErrorKind::InvalidRequest);
   // A generic tool: a type the SDK has no struct for, admitted with the schema of its members.
   std::string text(config_defaults::descriptor_policy_json);
-  const std::string last = R"("type":"video_read"}])";
+  const std::string last = R"("type":"programmatic_tool_calling"}])";
   const auto at = text.find(last); CHECK(at != std::string::npos);
-  text.replace(at, last.size(), R"("type":"video_read"},{"generic":true,"max_uses":false,"name":"apply_patch","options":{"type":"object","properties":{"mode":{"type":"enum","values":["diff"]}}},"type":"apply_patch"}])");
+  text.replace(at, last.size(), R"("type":"programmatic_tool_calling"},{"generic":true,"max_uses":false,"name":"custom_fixture_tool","options":{"type":"object","properties":{"mode":{"type":"enum","values":["diff"]}}},"type":"custom_fixture_tool"}])");
   auto loaded = descriptor::load_policy(text, config_defaults::codec_defaults_json);
   CHECK(std::holds_alternative<descriptor::PolicySnapshot>(loaded));
   const auto patch_d = load("openai.responses", "https://api.openai.com", std::get<descriptor::PolicySnapshot>(loaded));
-  r.hosted_tools = {responses::GenericHostedTool{"apply_patch", owned(R"({"mode":"diff"})")}};
+  r.hosted_tools = {responses::GenericHostedTool{"custom_fixture_tool", owned(R"({"mode":"diff"})")}};
   auto sent = responses::encode(patch_d, r, false); CHECK(std::holds_alternative<responses::EncodedRequest>(sent));
   CHECK(parse(std::get<responses::EncodedRequest>(sent).body).root().get("tools").at(0).get("mode").as_string() == "diff");
-  r.hosted_tools = {responses::GenericHostedTool{"apply_patch", owned(R"({"mode":"full"})")}}; CHECK(refused(responses::encode(patch_d, r, false)) == ErrorKind::InvalidRequest);
-  r.hosted_tools = {responses::GenericHostedTool{"apply_patch", {}}}; CHECK(std::holds_alternative<responses::EncodedRequest>(responses::encode(patch_d, r, false)));
-  r.hosted_tools = {responses::GenericHostedTool{"apply_patch", owned(R"({"mode":"diff"})")}}; CHECK(refused(responses::encode(responses_d, r, false)) == ErrorKind::Unsupported);
+  r.hosted_tools = {responses::GenericHostedTool{"custom_fixture_tool", owned(R"({"mode":"full"})")}}; CHECK(refused(responses::encode(patch_d, r, false)) == ErrorKind::InvalidRequest);
+  r.hosted_tools = {responses::GenericHostedTool{"custom_fixture_tool", {}}}; CHECK(std::holds_alternative<responses::EncodedRequest>(responses::encode(patch_d, r, false)));
+  r.hosted_tools = {responses::GenericHostedTool{"custom_fixture_tool", owned(R"({"mode":"diff"})")}}; CHECK(refused(responses::encode(responses_d, r, false)) == ErrorKind::Unsupported);
   r.hosted_tools = {responses::GenericHostedTool{"web_search", {}}}; CHECK(refused(responses::encode(patch_d, r, false)) == ErrorKind::Unsupported);
   // A generic fact needs options, and a typed one may not have them.
   text = std::string(config_defaults::descriptor_policy_json);
-  text.replace(text.find(last), last.size(), R"("type":"video_read"},{"generic":true,"max_uses":false,"name":"apply_patch","type":"apply_patch"}])");
+  text.replace(text.find(last), last.size(), R"("type":"programmatic_tool_calling"},{"generic":true,"max_uses":false,"name":"custom_fixture_tool","type":"custom_fixture_tool"}])");
   CHECK(std::holds_alternative<descriptor::ConfigError>(descriptor::load_policy(text, config_defaults::codec_defaults_json)));
 }
 // What each guard that names the members an encoder owns answers, for every member name any of them holds. A name

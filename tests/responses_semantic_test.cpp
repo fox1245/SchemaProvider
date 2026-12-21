@@ -1706,10 +1706,589 @@ void persistent_and_lifecycle_contracts() {
     }
   }
 }
+void responses_tools_parity() {
+  const auto openai = std::get<descriptor::ValidatedDescriptor>(descriptor::presets::try_openai_responses());
+  // 1. CustomTool (text + grammar regex/lark), ToolChoiceMode::Custom, AllowedToolKind::Custom,
+  //    Hosted("custom") refusal, and streaming response.custom_tool_call_input.{delta,done} round-trip.
+  {
+    auto req = request();
+    req.tools.clear();
+    responses::CustomTool text_ct;
+    text_ct.name = "sql_exec";
+    text_ct.description = "Run free-form SQL";
+    text_ct.format = responses::CustomToolFormat{"text", {}, {}};
+    responses::CustomTool lark_ct;
+    lark_ct.name = "expr_eval";
+    lark_ct.description = "Run Lark expression";
+    lark_ct.format = responses::CustomToolFormat{"grammar", "lark", "start: /[0-9]+/"};
+    responses::CustomTool regex_ct;
+    regex_ct.name = "code_exec";
+    regex_ct.format = responses::CustomToolFormat{"grammar", "regex", "[a-z]+"};
+    req.hosted_tools = {text_ct, lark_ct, regex_ct};
+    req.tool_choice = responses::ToolChoice{responses::ToolChoiceMode::Custom, "sql_exec", {}, {}};
+    const auto enc = encoded_ok(openai, req);
+    const auto wire = parse(enc.body);
+    CHECK(wire.root().get("tools").size() == 3);
+    CHECK(wire.root().get("tools").at(0).get("type").as_string() == "custom");
+    CHECK(wire.root().get("tools").at(0).get("format").get("type").as_string() == "text");
+    CHECK(wire.root().get("tools").at(1).get("format").get("syntax").as_string() == "lark");
+    CHECK(wire.root().get("tools").at(2).get("format").get("syntax").as_string() == "regex");
+    CHECK(wire.root().get("tool_choice").get("type").as_string() == "custom" &&
+          wire.root().get("tool_choice").get("name").as_string() == "sql_exec");
+
+    auto allowed = req;
+    allowed.tool_choice = responses::ToolChoice{
+        responses::ToolChoiceMode::Required, {}, {}, std::vector<responses::AllowedTool>{{responses::AllowedToolKind::Custom, "sql_exec"}}};
+    const auto allowed_wire = parse(encoded_ok(openai, allowed).body);
+    CHECK(allowed_wire.root().get("tool_choice").get("type").as_string() == "allowed_tools" &&
+          allowed_wire.root().get("tool_choice").get("tools").at(0).get("type").as_string() == "custom" &&
+          allowed_wire.root().get("tool_choice").get("tools").at(0).get("name").as_string() == "sql_exec");
+
+    auto hosted_custom = req;
+    hosted_custom.tool_choice = responses::ToolChoice{responses::ToolChoiceMode::Hosted, "custom", {}, {}};
+    CHECK(refused(responses::encode(openai, hosted_custom, false)) == ErrorKind::InvalidRequest);
+
+    auto undeclared_custom = req;
+    undeclared_custom.tool_choice = responses::ToolChoice{responses::ToolChoiceMode::Custom, "missing", {}, {}};
+    CHECK(refused(responses::encode(openai, undeclared_custom, false)) == ErrorKind::InvalidRequest);
+
+    // Streaming custom_tool_call_input.delta/.done -> ToolCall -> custom_tool_call_output replay.
+    const std::string ct_add = R"({"id":"ct_1","type":"custom_tool_call","call_id":"call_ct_1","name":"sql_exec","input":"","status":"in_progress"})";
+    const std::string ct_done = R"({"id":"ct_1","type":"custom_tool_call","call_id":"call_ct_1","name":"sql_exec","input":"SELECT 1;","status":"completed"})";
+    Accumulator acc;
+    responses::Codec codec(openai, responses::Mode::Sse, acc, enc.context);
+    const std::vector<Frame> frames{
+        created(),
+        event("response.in_progress", ",\"response\":" + body("[]", "in_progress", "null")),
+        added(0, ct_add),
+        event("response.custom_tool_call_input.delta", R"(,"item_id":"ct_1","output_index":0,"delta":"SELECT ")"),
+        event("response.custom_tool_call_input.done", R"(,"item_id":"ct_1","output_index":0,"input":"SELECT 1;")"),
+        item_done(0, ct_done),
+        event("response.completed", ",\"response\":" + body("[" + ct_done + "]"))};
+    for (const auto& [name, data] : frames) CHECK(codec.frame(name, data));
+    codec.finish();
+    CHECK(acc.outcome());
+    const auto& ans = completed(*acc.outcome());
+    CHECK(ans.stop.kind == StopKind::ToolUse && ans.messages[0].parts.size() == 1);
+    const auto& call = std::get<ToolCall>(ans.messages[0].parts[0]);
+    CHECK(call.wire_type == "custom_tool_call" && call.name == "sql_exec" && call.id == "call_ct_1");
+
+    auto next = req;
+    next.messages.push_back(ans.messages[0]);
+    next.messages.push_back(Message{"", Role::Tool, {ToolResult{"call_ct_1", "1"}}});
+    const auto next_wire = parse(encoded_ok(openai, next).body);
+    CHECK(next_wire.root().get("input").at(2).get("type").as_string() == "custom_tool_call_output" &&
+          next_wire.root().get("input").at(2).get("call_id").as_string() == "call_ct_1" &&
+          next_wire.root().get("input").at(2).get("output").as_string() == "1");
+
+    // Contradicting custom tool input snapshot fails ProtocolCorrupt.
+    Accumulator bad_acc;
+    responses::Codec bad_codec(openai, responses::Mode::Sse, bad_acc, enc.context);
+    const std::vector<Frame> bad_frames{
+        created(),
+        event("response.in_progress", ",\"response\":" + body("[]", "in_progress", "null")),
+        added(0, ct_add),
+        event("response.custom_tool_call_input.delta", R"(,"item_id":"ct_1","output_index":0,"delta":"SELECT ")"),
+        event("response.custom_tool_call_input.done", R"(,"item_id":"ct_1","output_index":0,"input":"DELETE 1;")")};
+    for (const auto& [name, data] : bad_frames) if (!bad_codec.frame(name, data)) break;
+    bad_codec.finish();
+    CHECK(bad_acc.outcome() && failed(*bad_acc.outcome(), ErrorKind::ProtocolCorrupt).error.reason ==
+                                   "responses.custom_tool_input.snapshot_contradiction");
+  }
+  // 2. ApplyPatchTool, ToolChoiceMode::Hosted{"apply_patch"}, apply_patch_call -> apply_patch_call_output.
+  {
+    auto req = request();
+    req.tools.clear();
+    req.hosted_tools = {responses::ApplyPatchTool{}};
+    req.tool_choice = responses::ToolChoice{responses::ToolChoiceMode::Hosted, "apply_patch", {}, {}};
+    const auto enc = encoded_ok(openai, req);
+    const auto wire = parse(enc.body);
+    CHECK(wire.root().get("tools").at(0).get("type").as_string() == "apply_patch");
+    CHECK(wire.root().get("tool_choice").get("type").as_string() == "apply_patch");
+
+    const std::string ap_item = R"({"id":"ap_1","type":"apply_patch_call","call_id":"call_ap_1","status":"completed","operation":{"type":"update_file","path":"a.txt","diff":"@@"}})";
+    Accumulator acc;
+    responses::Codec codec(openai, responses::Mode::Buffered, acc, enc.context);
+    codec.buffered(body("[" + ap_item + "]"), {});
+    CHECK(acc.outcome());
+    const auto& ans = completed(*acc.outcome());
+    CHECK(ans.stop.kind == StopKind::ToolUse && std::get<ToolCall>(ans.messages[0].parts[0]).wire_type == "apply_patch_call");
+
+    for (bool is_err : {false, true}) {
+      auto next = req;
+      next.messages.push_back(ans.messages[0]);
+      ToolResult res{"call_ap_1", is_err ? "patch failed" : "updated"};
+      res.is_error = is_err;
+      next.messages.push_back(Message{"", Role::Tool, {res}});
+      const auto next_wire = parse(encoded_ok(openai, next).body);
+      const auto out = next_wire.root().get("input").at(2);
+      CHECK(out.get("type").as_string() == "apply_patch_call_output" &&
+            out.get("status").as_string() == (is_err ? "failed" : "completed") &&
+            out.get("output").as_string() == (is_err ? "patch failed" : "updated"));
+    }
+  }
+  // 3. ShellTool: container_auto, container_reference, mutual exclusion refusal, hosted Opaque vs local ToolCall.
+  {
+    responses::ShellTool auto_shell;
+    auto_shell.environment.skills = {responses::SkillReference{"skill_1", "2"}};
+    auto_shell.environment.inline_skills = {responses::InlineSkill{"inline_s", "helper", "UEs=", "application/zip"}};
+    auto_shell.environment.file_ids = {"file-1"};
+    auto_shell.environment.memory_limit = "4g";
+    auto_shell.environment.network_policy = responses::ContainerNetworkPolicy{
+        false, {"api.example.com"}, {{"api.example.com", "X-Api-Key", "secret-val"}}};
+    auto req = request();
+    req.tools.clear();
+    req.hosted_tools = {auto_shell};
+    const auto enc_auto = encoded_ok(openai, req);
+    const auto auto_doc = parse(enc_auto.body);
+    const auto auto_env = auto_doc.root().get("tools").at(0).get("environment");
+    CHECK(auto_env.get("type").as_string() == "container_auto" &&
+          auto_env.get("memory_limit").as_string() == "4g" &&
+          auto_env.get("file_ids").at(0).as_string() == "file-1" &&
+          auto_env.get("skills").at(0).get("version").as_string() == "2" &&
+          auto_env.get("skills").at(1).get("type").as_string() == "inline" &&
+          auto_env.get("network_policy").get("type").as_string() == "allowlist");
+
+    // Hosted shell_call stays Opaque.
+    const std::string hosted_sc = R"({"id":"sh_h","type":"shell_call","call_id":"call_sh_h","status":"completed","action":{"commands":["ls"]},"environment":{"type":"container_auto"}})";
+    Accumulator h_acc;
+    responses::Codec h_codec(openai, responses::Mode::Buffered, h_acc, enc_auto.context);
+    h_codec.buffered(body("[" + hosted_sc + "]"), {});
+    CHECK(h_acc.outcome() && std::holds_alternative<Opaque>(completed(*h_acc.outcome()).messages[0].parts[0]));
+
+    responses::ShellTool ref_shell;
+    ref_shell.container_reference = responses::ContainerReferenceEnvironment{"cntr_123"};
+    req.hosted_tools = {ref_shell};
+    CHECK(parse(encoded_ok(openai, req).body).root().get("tools").at(0).get("environment").get("type").as_string() == "container_reference");
+
+    // Mutual exclusion across container_auto / container_reference / local_environment.
+    responses::ShellTool bad_shell = auto_shell;
+    bad_shell.container_reference = responses::ContainerReferenceEnvironment{"cntr_123"};
+    req.hosted_tools = {bad_shell};
+    CHECK(refused(responses::encode(openai, req, false)) == ErrorKind::InvalidRequest);
+    responses::ShellTool bad_shell2 = ref_shell;
+    bad_shell2.local_environment = responses::LocalEnvironment{};
+    req.hosted_tools = {bad_shell2};
+    CHECK(refused(responses::encode(openai, req, false)) == ErrorKind::InvalidRequest);
+
+    // Local shell_call (explicit local env & omitted env) + shell_call_command.delta -> shell_call_output.
+    responses::ShellTool local_shell;
+    local_shell.local_environment = responses::LocalEnvironment{{{"local_s", "desc", "/tmp/skill"}}};
+    req.hosted_tools = {local_shell};
+    const auto enc_local = encoded_ok(openai, req);
+    CHECK(parse(enc_local.body).root().get("tools").at(0).get("environment").get("type").as_string() == "local");
+    for (const char* env_field : {R"(,"environment":{"type":"local"})", ""}) {
+      const std::string sc_add = std::string(R"({"id":"sh_l","type":"shell_call","call_id":"call_sh_l","status":"in_progress","action":{"commands":[]})") + env_field + "}";
+      const std::string sc_done = std::string(R"({"id":"sh_l","type":"shell_call","call_id":"call_sh_l","status":"completed","action":{"commands":["echo hi"]})") + env_field + "}";
+      Accumulator l_acc;
+      responses::Codec l_codec(openai, responses::Mode::Sse, l_acc, enc_local.context);
+      const std::vector<Frame> frames{
+          created(),
+          event("response.in_progress", ",\"response\":" + body("[]", "in_progress", "null")),
+          added(0, sc_add),
+          event("response.shell_call_command.delta", R"(,"item_id":"sh_l","output_index":0,"delta":"echo hi")"),
+          item_done(0, sc_done),
+          event("response.completed", ",\"response\":" + body("[" + sc_done + "]"))};
+      for (const auto& [name, data] : frames) CHECK(l_codec.frame(name, data));
+      l_codec.finish();
+      CHECK(l_acc.outcome());
+      const auto& ans = completed(*l_acc.outcome());
+      CHECK(ans.stop.kind == StopKind::ToolUse && std::get<ToolCall>(ans.messages[0].parts[0]).wire_type == "shell_call");
+
+      auto next = req;
+      next.messages.push_back(ans.messages[0]);
+      next.messages.push_back(Message{"", Role::Tool, {ToolResult{"call_sh_l", R"({"output":[{"stdout":"hi\n","stderr":"","outcome":{"type":"exit","exit_code":0}}],"max_output_length":4096})"}}});
+      const auto out_doc = parse(encoded_ok(openai, next).body);
+      const auto out = out_doc.root().get("input").at(2);
+      CHECK(out.get("type").as_string() == "shell_call_output" &&
+            out.get("max_output_length").as_uint() == 4096u &&
+            out.get("output").at(0).get("stdout").as_string() == "hi\n");
+    }
+  }
+  // 4. NamespaceTool + defer_loading + tool_search -> namespaced function_call & custom_tool_call replay.
+  {
+    responses::NamespaceTool ns;
+    ns.name = "math";
+    ns.description = "Math tools";
+    responses::ToolDefinition fn;
+    fn.name = "add";
+    fn.description = "Add numbers";
+    fn.parameters = owned(R"({"type":"object","properties":{"a":{"type":"number"}}})");
+    fn.defer_loading = true;
+    ns.functions = {fn};
+    responses::CustomTool ct;
+    ct.name = "calc";
+    ct.description = "Evaluate expression";
+    ct.defer_loading = true;
+    ns.custom_tools = {ct};
+    auto req = request();
+    req.tools.clear();
+    req.hosted_tools = {ns, responses::ToolSearchTool{}};
+    const auto enc = encoded_ok(openai, req);
+    const auto ns_doc = parse(enc.body);
+    const auto ns_wire = ns_doc.root().get("tools").at(0);
+    CHECK(ns_wire.get("type").as_string() == "namespace" && ns_wire.get("name").as_string() == "math" &&
+          ns_wire.get("tools").size() == 2);
+
+    const std::string fn_item = R"({"id":"fc_ns","type":"function_call","call_id":"call_fc_ns","namespace":"math","name":"add","arguments":"{\"a\":1}","status":"completed"})";
+    const std::string ct_item = R"({"id":"ct_ns","type":"custom_tool_call","call_id":"call_ct_ns","namespace":"math","name":"calc","input":"1+1","status":"completed"})";
+    Accumulator acc;
+    responses::Codec codec(openai, responses::Mode::Buffered, acc, enc.context);
+    codec.buffered(body("[" + fn_item + "," + ct_item + "]"), {});
+    CHECK(acc.outcome());
+    const auto& ans = completed(*acc.outcome());
+    CHECK(ans.messages[0].parts.size() == 2);
+
+    auto next = req;
+    next.messages.push_back(ans.messages[0]);
+    next.messages.push_back(Message{"", Role::Tool, {ToolResult{"call_fc_ns", "1"}, ToolResult{"call_ct_ns", "2"}}});
+    const auto input_doc = parse(encoded_ok(openai, next).body);
+    const auto input = input_doc.root().get("input");
+    CHECK(input.at(3).get("type").as_string() == "function_call_output" &&
+          input.at(4).get("type").as_string() == "custom_tool_call_output");
+  }
+  // 5. Client BYOT ToolSearchTool (no pre-declared deferred tools) -> tool_search_call -> tool_search_output.
+  {
+    responses::ToolSearchTool byot;
+    byot.execution = "client";
+    byot.description = "Find tools";
+    byot.parameters = owned(R"({"type":"object","properties":{"query":{"type":"string"}}})");
+    auto req = request();
+    req.tools.clear();
+    req.hosted_tools = {byot};
+    const auto enc = encoded_ok(openai, req);
+    const auto ts_doc = parse(enc.body);
+    const auto ts_wire = ts_doc.root().get("tools").at(0);
+    CHECK(ts_wire.get("type").as_string() == "tool_search" && ts_wire.get("execution").as_string() == "client");
+
+    const std::string ts_item = R"({"id":"ts_1","type":"tool_search_call","call_id":"call_ts_1","execution":"client","arguments":{"query":"weather"},"status":"completed"})";
+    Accumulator acc;
+    responses::Codec codec(openai, responses::Mode::Buffered, acc, enc.context);
+    codec.buffered(body("[" + ts_item + "]"), {});
+    CHECK(acc.outcome());
+    const auto& ans = completed(*acc.outcome());
+    CHECK(std::get<ToolCall>(ans.messages[0].parts[0]).wire_type == "tool_search_call");
+
+    auto next = req;
+    next.messages.push_back(ans.messages[0]);
+    next.messages.push_back(Message{"", Role::Tool, {
+        ToolResult{"call_ts_1", R"([{"type":"function","name":"get_weather","parameters":{"type":"object"}}])"}}});
+    const auto out_doc = parse(encoded_ok(openai, next).body);
+    const auto out = out_doc.root().get("input").at(2);
+    CHECK(out.get("type").as_string() == "tool_search_output" &&
+          out.get("execution").as_string() == "client" &&
+          out.get("status").as_string() == "completed" &&
+          out.get("tools").at(0).get("name").as_string() == "get_weather");
+  }
+  // 6. ProgrammaticToolCallingTool + allowed_callers + async/output_schema + program opaque + caller propagation.
+  {
+    auto req = request();
+    req.tools[0].allowed_callers = {"direct", "programmatic"};
+    req.tools[0].async = true;
+    req.tools[0].output_schema = owned(R"({"type":"object","properties":{"temp":{"type":"number"}}})");
+    req.hosted_tools = {responses::ProgrammaticToolCallingTool{}};
+    const auto enc = encoded_ok(openai, req);
+    const auto wire = parse(enc.body);
+    CHECK(wire.root().get("tools").at(0).get("allowed_callers").size() == 2 &&
+          wire.root().get("tools").at(0).get("async").as_bool() &&
+          wire.root().get("tools").at(0).get("output_schema").get("type").as_string() == "object");
+    CHECK(wire.root().get("tools").at(1).get("type").as_string() == "programmatic_tool_calling");
+
+    const std::string prog_item = R"({"id":"pg_1","type":"program","status":"completed"})";
+    const std::string fc_item = R"({"id":"fc_p","type":"function_call","call_id":"call_fc_p","name":"lookup","arguments":"{\"q\":\"x\"}","status":"completed","caller":{"type":"programmatic","id":"pg_1"}})";
+    Accumulator acc;
+    responses::Codec codec(openai, responses::Mode::Buffered, acc, enc.context);
+    codec.buffered(body("[" + prog_item + "," + fc_item + "]"), {});
+    CHECK(acc.outcome());
+    const auto& ans = completed(*acc.outcome());
+    CHECK(std::holds_alternative<Opaque>(ans.messages[0].parts[0]) &&
+          std::holds_alternative<ToolCall>(ans.messages[0].parts[1]));
+
+    auto next = req;
+    next.messages.push_back(ans.messages[0]);
+    next.messages.push_back(Message{"", Role::Tool, {ToolResult{"call_fc_p", "ok"}}});
+    const auto out_doc = parse(encoded_ok(openai, next).body);
+    const auto out = out_doc.root().get("input").at(3);
+    CHECK(out.get("type").as_string() == "function_call_output" &&
+          out.get("caller").get("type").as_string() == "programmatic" &&
+          out.get("caller").get("id").as_string() == "pg_1");
+  }
+  // 7. ImageGenerationTool (gif/svg/complexity), FileSearchTool (filters/ranking_options), WebSearchTool (content_types/image_settings).
+  {
+    responses::ImageGenerationTool gif_img;
+    gif_img.output_format = "gif";
+    gif_img.complexity = "high";
+    gif_img.frame_count = 8;
+    gif_img.frame_duration_ms = 125;
+    gif_img.quality = "xhigh";
+    responses::ImageGenerationTool svg_img;
+    svg_img.output_format = "svg";
+    svg_img.quality = "max";
+    svg_img.svg = responses::ImageGenerationSvg{"gpt-5.4", "medium"};
+    responses::FileSearchTool fs;
+    fs.vector_store_ids = {"vs_1"};
+    fs.filters = owned(R"({"type":"eq","key":"lang","value":"en"})");
+    fs.ranking_options = responses::FileSearchRankingOptions{"hybrid_search", 0.5, 0.7, 0.3};
+    responses::WebSearchTool ws;
+    ws.search_content_types = {"text", "image"};
+    ws.image_settings = responses::WebSearchImageSettings{true, 4};
+
+    auto req_gif = request();
+    req_gif.tools.clear();
+    req_gif.hosted_tools = {gif_img, fs, ws};
+    const auto gif_enc = encoded_ok(openai, req_gif);
+    const auto tools_doc = parse(gif_enc.body);
+    const auto tools_wire = tools_doc.root().get("tools");
+    CHECK(tools_wire.at(0).get("frame_count").as_uint() == 8u &&
+          tools_wire.at(0).get("frame_duration_ms").as_uint() == 125u &&
+          tools_wire.at(0).get("complexity").as_string() == "high");
+    CHECK(tools_wire.at(1).get("filters").get("key").as_string() == "lang" &&
+          tools_wire.at(1).get("ranking_options").get("ranker").as_string() == "hybrid_search");
+    CHECK(tools_wire.at(2).get("search_content_types").size() == 2 &&
+          tools_wire.at(2).get("image_settings").get("caption").as_bool() &&
+          tools_wire.at(2).get("image_settings").get("max_results").as_uint() == 4u);
+
+    auto req_svg = request();
+    req_svg.tools.clear();
+    req_svg.hosted_tools = {svg_img};
+    const auto svg_enc = encoded_ok(openai, req_svg);
+    CHECK(parse(svg_enc.body).root().get("tools").at(0).get("svg").get("model").as_string() == "gpt-5.4");
+
+    // Decoded image_generation_call MIME mapping for gif & svg.
+    for (const auto& [fmt, mime] : {std::pair{"gif", "image/gif"}, std::pair{"svg", "image/svg+xml"}}) {
+      const std::string ig = std::string(R"({"id":"ig_1","type":"image_generation_call","status":"completed","output_format":")") +
+                             fmt + R"(","result":"AAAA"})";
+      Accumulator acc;
+      responses::Codec codec(openai, responses::Mode::Buffered, acc, gif_enc.context);
+      codec.buffered(body("[" + ig + "]"), {});
+      CHECK(acc.outcome());
+      const auto& media = std::get<Media>(completed(*acc.outcome()).messages[0].parts[0]);
+      CHECK(media.mime == mime);
+    }
+
+    // Reject mismatched gif/svg options.
+    responses::ImageGenerationTool bad_gif = gif_img;
+    bad_gif.output_format = "png";
+    req_svg.hosted_tools = {bad_gif};
+    CHECK(refused(responses::encode(openai, req_svg, false)) == ErrorKind::InvalidRequest);
+    responses::ImageGenerationTool bad_svg = svg_img;
+    bad_svg.output_format = "png";
+    req_svg.hosted_tools = {bad_svg};
+    CHECK(refused(responses::encode(openai, req_svg, false)) == ErrorKind::InvalidRequest);
+  }
+  // 8. Adversarial review regression checks.
+  {
+    // 8a. decoding_only() preserves responses_local_shell_ for omitted-environment local shell_call.
+    responses::ShellTool local_shell;
+    local_shell.local_environment = responses::LocalEnvironment{};
+    auto ls_req = request();
+    ls_req.tools.clear();
+    ls_req.hosted_tools = {local_shell};
+    const auto ls_enc = encoded_ok(openai, ls_req);
+    const std::string omitted_sc = R"({"id":"sh_dec","type":"shell_call","call_id":"call_sh_dec","status":"completed","action":{"commands":["pwd"]}})";
+    {
+      Accumulator acc;
+      responses::Codec codec(openai, responses::Mode::Buffered, acc, ls_enc.context->decoding_only());
+      codec.buffered(body("[" + omitted_sc + "]"), {});
+      CHECK(acc.outcome() && std::holds_alternative<ToolCall>(completed(*acc.outcome()).messages[0].parts[0]));
+    }
+    // 8b. status:"incomplete" on custom_tool_call, apply_patch_call, local shell_call, client tool_search_call
+    //     seals as InvalidToolCall{Truncated}.
+    auto inc_req = request();
+    inc_req.tools.clear();
+    responses::CustomTool ct; ct.name = "sql_exec";
+    responses::ToolSearchTool ts; ts.execution = "client";
+    inc_req.hosted_tools = {ct, responses::ApplyPatchTool{}, local_shell, ts};
+    const auto inc_enc = encoded_ok(openai, inc_req);
+    const std::string inc_items =
+        R"([{"id":"ct_i","type":"custom_tool_call","call_id":"c_ct_i","name":"sql_exec","input":"SEL","status":"incomplete"},)"
+        R"({"id":"ap_i","type":"apply_patch_call","call_id":"c_ap_i","status":"incomplete","operation":{"type":"update_file","path":"a.txt","diff":"@@"}},)"
+        R"({"id":"sh_i","type":"shell_call","call_id":"c_sh_i","status":"incomplete","action":{"commands":["ls"]},"environment":{"type":"local"}},)"
+        R"({"id":"ts_i","type":"tool_search_call","call_id":"c_ts_i","execution":"client","status":"incomplete","arguments":{"q":"x"}}])";
+    {
+      Accumulator acc;
+      responses::Codec codec(openai, responses::Mode::Buffered, acc, inc_enc.context);
+      codec.buffered(body(inc_items, "incomplete", usage, R"({"reason":"max_output_tokens"})"), {});
+      CHECK(acc.outcome());
+      const auto& parts = completed(*acc.outcome()).messages[0].parts;
+      CHECK(parts.size() == 4);
+      for (const auto& p : parts) {
+        CHECK(std::holds_alternative<InvalidToolCall>(p) &&
+              std::get<InvalidToolCall>(p).reason == InvalidReason::Truncated);
+      }
+    }
+    // 8c. Mid-stream truncation of custom_tool_call surfaces InvalidToolCall{Truncated}.
+    {
+      const std::string ct_add = R"({"id":"ct_tr","type":"custom_tool_call","call_id":"c_ct_tr","name":"sql_exec","input":"","status":"in_progress"})";
+      Accumulator acc;
+      responses::Codec codec(openai, responses::Mode::Sse, acc, inc_enc.context);
+      const std::vector<Frame> frames{
+          created(),
+          event("response.in_progress", ",\"response\":" + body("[]", "in_progress", "null")),
+          added(0, ct_add),
+          event("response.custom_tool_call_input.delta", R"(,"item_id":"ct_tr","output_index":0,"delta":"SELECT ")")};
+      for (const auto& [name, data] : frames) if (!codec.frame(name, data)) break;
+      codec.finish();
+      CHECK(acc.outcome());
+      const auto& fail_val = failed(*acc.outcome(), ErrorKind::Truncated);
+      CHECK(!fail_val.partial.messages.empty());
+      const auto& parts = fail_val.partial.messages[0].parts;
+      CHECK(parts.size() == 1 && std::holds_alternative<InvalidToolCall>(parts[0]) &&
+            std::get<InvalidToolCall>(parts[0]).reason == InvalidReason::Truncated);
+    }
+    // 8d. Oversized serialized custom_tool_call fails ResourceLimit (responses.arguments.limit).
+    {
+      SemanticLimits lim;
+      lim.max_tool_bytes = 128;
+      std::string big(100, 'a');
+      const std::string big_ct = std::string(R"({"id":"ct_big","type":"custom_tool_call","call_id":"c_ct_big","name":"sql_exec","input":")") +
+                                 big + R"(","status":"completed"})";
+      Accumulator acc(lim);
+      responses::Codec codec(openai, responses::Mode::Buffered, acc, inc_enc.context, lim);
+      codec.buffered(body("[" + big_ct + "]"), {});
+      CHECK(acc.outcome() && failed(*acc.outcome(), ErrorKind::ResourceLimit).error.reason == "responses.arguments.limit");
+    }
+    // 8e. Malformed shell_call.environment, non-string command, progress prefix collision, environment flip.
+    for (const char* bad_sc : {
+             R"({"id":"sh_e1","type":"shell_call","call_id":"c_e1","status":"completed","action":{"commands":["ls"]},"environment":{}})",
+             R"({"id":"sh_e2","type":"shell_call","call_id":"c_e2","status":"completed","action":{"commands":["ls"]},"environment":{"type":123}})",
+             R"({"id":"sh_e3","type":"shell_call","call_id":"c_e3","status":"completed","action":{"commands":[42]},"environment":{"type":"local"}})"}) {
+      Accumulator acc;
+      responses::Codec codec(openai, responses::Mode::Buffered, acc, ls_enc.context);
+      codec.buffered(body(std::string("[") + bad_sc + "]"), {});
+      CHECK(acc.outcome() && failed(*acc.outcome(), ErrorKind::ProtocolCorrupt).error.reason == "responses.item.shell_call_invalid");
+    }
+    {
+      const std::string sc_add = R"({"id":"sh_p","type":"shell_call","call_id":"c_p","status":"in_progress","action":{"commands":[]},"environment":{"type":"local"}})";
+      Accumulator acc;
+      responses::Codec codec(openai, responses::Mode::Sse, acc, ls_enc.context);
+      const std::vector<Frame> frames{
+          created(),
+          event("response.in_progress", ",\"response\":" + body("[]", "in_progress", "null")),
+          added(0, sc_add),
+          event("response.shell_call_output_content.delta", R"(,"item_id":"sh_p","output_index":0,"delta":"x")")};
+      for (const auto& [name, data] : frames) if (!codec.frame(name, data)) break;
+      codec.finish();
+      CHECK(acc.outcome() && failed(*acc.outcome(), ErrorKind::ProtocolCorrupt).error.reason == "responses.server_event.item_mismatch");
+    }
+    {
+      const std::string sc_add = R"({"id":"sh_f","type":"shell_call","call_id":"c_f","status":"in_progress","action":{"commands":[]},"environment":{"type":"local"}})";
+      const std::string sc_done = R"({"id":"sh_f","type":"shell_call","call_id":"c_f","status":"completed","action":{"commands":["ls"]},"environment":null})";
+      Accumulator acc;
+      responses::Codec codec(openai, responses::Mode::Sse, acc, ls_enc.context);
+      const std::vector<Frame> frames{
+          created(),
+          event("response.in_progress", ",\"response\":" + body("[]", "in_progress", "null")),
+          added(0, sc_add),
+          item_done(0, sc_done)};
+      for (const auto& [name, data] : frames) if (!codec.frame(name, data)) break;
+      codec.finish();
+      CHECK(acc.outcome() && failed(*acc.outcome(), ErrorKind::ProtocolCorrupt).error.reason == "responses.item.metadata_changed");
+    }
+    // 8f. Namespaced function_call cannot fall back to top-level tool; wire_type mismatch rejected.
+    {
+      auto ns_req = request();
+      const auto ns_enc = encoded_ok(openai, ns_req);
+      const std::string spoof_fc = R"({"id":"fc_sp","type":"function_call","call_id":"c_sp","namespace":"other","name":"lookup","arguments":"{\"q\":\"x\"}","status":"completed"})";
+      Accumulator acc;
+      responses::Codec codec(openai, responses::Mode::Buffered, acc, ns_enc.context);
+      codec.buffered(body("[" + spoof_fc + "]"), {});
+      CHECK(acc.outcome());
+      auto replay = ns_req;
+      replay.messages.push_back(completed(*acc.outcome()).messages[0]);
+      replay.messages.push_back(Message{"", Role::Tool, {ToolResult{"c_sp", "ok"}}});
+      CHECK(refused(responses::encode(openai, replay, false)) == ErrorKind::InvalidRequest);
+
+      // Mismatching wire_type (custom_tool_call part against function_call wire item).
+      const std::string plain_fc = R"({"id":"fc_m","type":"function_call","call_id":"c_m","name":"lookup","arguments":"{\"q\":\"x\"}","status":"completed"})";
+      Accumulator acc2;
+      responses::Codec codec2(openai, responses::Mode::Buffered, acc2, ns_enc.context);
+      codec2.buffered(body("[" + plain_fc + "]"), {});
+      CHECK(acc2.outcome());
+      auto tampered = completed(*acc2.outcome()).messages[0];
+      std::get<ToolCall>(tampered.parts[0]).wire_type = "custom_tool_call";
+      auto replay2 = ns_req;
+      replay2.messages.push_back(tampered);
+      replay2.messages.push_back(Message{"", Role::Tool, {ToolResult{"c_m", "ok"}}});
+      CHECK(refused(responses::encode(openai, replay2, false)) == ErrorKind::ReplayIneligible);
+    }
+    // 8g. Validation strictness: base64 inline skill, empty option structs, -0.0, shell_call_output, tool_search_output & caller, ShellTool replay mobility.
+    {
+      responses::ShellTool bad_b64;
+      bad_b64.environment.inline_skills = {responses::InlineSkill{"s", "d", "not-base64!", "application/zip"}};
+      auto r = request(); r.tools.clear(); r.hosted_tools = {bad_b64};
+      CHECK(refused(responses::encode(openai, r, false)) == ErrorKind::InvalidRequest);
+
+      responses::ImageGenerationTool empty_svg; empty_svg.output_format = "svg"; empty_svg.svg = responses::ImageGenerationSvg{};
+      r.hosted_tools = {empty_svg}; CHECK(refused(responses::encode(openai, r, false)) == ErrorKind::InvalidRequest);
+
+      responses::FileSearchTool empty_ro; empty_ro.vector_store_ids = {"vs_1"}; empty_ro.ranking_options = responses::FileSearchRankingOptions{};
+      r.hosted_tools = {empty_ro}; CHECK(refused(responses::encode(openai, r, false)) == ErrorKind::InvalidRequest);
+
+      responses::FileSearchTool neg_zero = empty_ro; neg_zero.ranking_options->score_threshold = -0.0;
+      r.hosted_tools = {neg_zero}; CHECK(refused(responses::encode(openai, r, false)) == ErrorKind::InvalidRequest);
+
+      responses::WebSearchTool empty_img; empty_img.image_settings = responses::WebSearchImageSettings{};
+      r.hosted_tools = {empty_img}; CHECK(refused(responses::encode(openai, r, false)) == ErrorKind::InvalidRequest);
+
+      // shell_call_output strictness.
+      const std::string sc_item = R"({"id":"sh_s","type":"shell_call","call_id":"c_sh_s","status":"completed","action":{"commands":["ls"]},"environment":{"type":"local"}})";
+      Accumulator s_acc;
+      responses::Codec s_codec(openai, responses::Mode::Buffered, s_acc, ls_enc.context);
+      s_codec.buffered(body("[" + sc_item + "]"), {});
+      CHECK(s_acc.outcome());
+      for (const char* bad_out : {R"({"output":[],"max_output_length":0})", R"({"output":[],"extra":1})"}) {
+        auto next = ls_req;
+        next.messages.push_back(completed(*s_acc.outcome()).messages[0]);
+        next.messages.push_back(Message{"", Role::Tool, {ToolResult{"c_sh_s", bad_out}}});
+        CHECK(refused(responses::encode(openai, next, false)) == ErrorKind::InvalidRequest);
+      }
+
+      // tool_search_output extra key rejected & caller preserved.
+      auto ts_req = request(); ts_req.tools.clear(); ts_req.hosted_tools = {ts};
+      const auto ts_enc = encoded_ok(openai, ts_req);
+      const std::string ts_item = R"({"id":"ts_s","type":"tool_search_call","call_id":"c_ts_s","execution":"client","arguments":{"q":"x"},"status":"completed","caller":{"type":"programmatic","id":"pg_9"}})";
+      Accumulator t_acc;
+      responses::Codec t_codec(openai, responses::Mode::Buffered, t_acc, ts_enc.context);
+      t_codec.buffered(body("[" + ts_item + "]"), {});
+      CHECK(t_acc.outcome());
+      auto bad_ts_next = ts_req;
+      bad_ts_next.messages.push_back(completed(*t_acc.outcome()).messages[0]);
+      bad_ts_next.messages.push_back(Message{"", Role::Tool, {ToolResult{"c_ts_s", R"({"tools":[],"execution":"server"})"}}});
+      CHECK(refused(responses::encode(openai, bad_ts_next, false)) == ErrorKind::InvalidRequest);
+      auto ok_ts_next = ts_req;
+      ok_ts_next.messages.push_back(completed(*t_acc.outcome()).messages[0]);
+      ok_ts_next.messages.push_back(Message{"", Role::Tool, {ToolResult{"c_ts_s", R"({"tools":[]})"}}});
+      const auto ts_out_doc = parse(encoded_ok(openai, ok_ts_next).body);
+      const auto ts_out = ts_out_doc.root().get("input").at(2);
+      CHECK(ts_out.get("caller").get("type").as_string() == "programmatic" &&
+            ts_out.get("caller").get("id").as_string() == "pg_9");
+
+      // ShellTool container_auto -> container_reference keeps configuration_digest / replay eligibility; local_environment changes it.
+      responses::ShellTool auto_sh; auto_sh.environment.memory_limit = "4g";
+      auto sh_a = request(); sh_a.tools.clear(); sh_a.hosted_tools = {auto_sh};
+      responses::ShellTool ref_sh; ref_sh.container_reference = responses::ContainerReferenceEnvironment{"cntr_9"};
+      auto sh_b = request(); sh_b.tools.clear(); sh_b.hosted_tools = {ref_sh};
+      auto sh_c = request(); sh_c.tools.clear(); sh_c.hosted_tools = {local_shell};
+      const auto enc_a = encoded_ok(openai, sh_a);
+      const auto enc_b = encoded_ok(openai, sh_b);
+      const auto enc_c = encoded_ok(openai, sh_c);
+      Accumulator sh_acc;
+      responses::Codec sh_codec(openai, responses::Mode::Buffered, sh_acc, enc_a.context);
+      sh_codec.buffered(body("[" + message + "]"), {});
+      CHECK(sh_acc.outcome());
+      const auto& sh_msg = completed(*sh_acc.outcome()).messages[0];
+      auto replay_ref = sh_b; replay_ref.messages.push_back(sh_msg);
+      encoded_ok(openai, replay_ref);
+      auto replay_loc = sh_c; replay_loc.messages.push_back(sh_msg);
+      CHECK(refused(responses::encode(openai, replay_loc, false)) == ErrorKind::ReplayIneligible);
+    }
+  }
+}
 int main() {
   try { empty_text_delta_is_withheld(); long_streams_are_one_part_per_content_part(); failure_reasons(); provider_money_and_snapshot_aliases(); named_error_precedence(); named_error_raw_capacity(); completed_reasoning_ciphertext_authority(); reviewed_wire_boundaries(); typed_encode(); controls_and_cursor_boundaries(); openrouter_max_price(); strict_tool_schemas(); previous_response_ownership(); grouped_native_and_owned_outcomes(); normal_close_required(); cancellation_observation_boundary(); reasoning_stream_snapshots(); tools_interleaving_and_ownership(); incomplete_and_server_items(); incomplete_reasons_from_the_table(); embedded_rows_survive_a_custom_policy(); unknown_hosted_item_ownership(); unknown_wire_observation_boundary(); usage_boundaries(); uncached_input_rule(); corruption_and_bounds();
     named_includes(); hosted_tool_options(); openrouter_server_tools_and_images(); service_item_progress_events(); computer_calls_and_mcp_approvals(); plugins_and_citations();
-    typed_tool_choice(); persistent_and_lifecycle_contracts();
+    typed_tool_choice(); persistent_and_lifecycle_contracts(); responses_tools_parity();
     std::cout << "Responses semantic contracts passed\n"; return 0;
   } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

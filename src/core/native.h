@@ -38,6 +38,8 @@ class NativeContext final {
   std::uint8_t responses_lifecycle() const noexcept { return responses_lifecycle_; }
   // Whether the Responses request asked for background execution.
   bool responses_background() const noexcept { return responses_background_; }
+  // Whether the Responses request declared a local shell environment (`shell` with `environment.type: "local"`).
+  bool responses_local_shell() const noexcept { return responses_local_shell_; }
  private:
   enum class Family { Messages, Responses, Gemini, Interactions, Chat };
   static std::string_view family_name(Family);
@@ -69,6 +71,7 @@ class NativeContext final {
   std::uint8_t interaction_lifecycle_ = 0;
   std::uint8_t responses_lifecycle_ = 0;
   bool responses_background_ = false;
+  bool responses_local_shell_ = false;
   std::vector<std::pair<std::string, std::string>> pending_server_tools_;
   std::vector<std::string> client_tools_;
   friend messages::EncodeResult messages::encode(const descriptor::ValidatedDescriptor&, const messages::Request&, bool);

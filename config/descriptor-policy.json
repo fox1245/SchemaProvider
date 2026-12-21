@@ -414,7 +414,11 @@
         {"type": "computer", "name": "computer", "max_uses": false},
         {"type": "computer_use_preview", "name": "computer_use_preview", "max_uses": false},
         {"type": "clock", "name": "clock", "max_uses": false},
-        {"type": "video_read", "name": "video_read", "max_uses": false}
+        {"type": "video_read", "name": "video_read", "max_uses": false},
+        {"type": "custom", "name": "custom", "max_uses": false},
+        {"type": "apply_patch", "name": "apply_patch", "max_uses": false},
+        {"type": "namespace", "name": "namespace", "max_uses": false},
+        {"type": "programmatic_tool_calling", "name": "programmatic_tool_calling", "max_uses": false}
       ]
     },
     {
