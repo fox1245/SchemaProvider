@@ -1924,6 +1924,87 @@ inline constexpr Reason all[]{
     endpoint_not_admitted, path_missing, id_invalid,
 };
 }  // namespace generations_request
+namespace skills {
+inline constexpr Reason endpoint_not_admitted{"skills.endpoint.not_admitted", "skills endpoints are not admitted at this origin"};
+inline constexpr Reason response_json_invalid{"skills.response.json_invalid", "invalid skills response JSON"};
+inline constexpr Reason response_not_object{"skills.response.not_object", "skills response must be an object"};
+inline constexpr Reason skill_invalid{"skills.skill.invalid", "invalid skill object"};
+inline constexpr Reason version_invalid{"skills.version.invalid", "invalid skill version object"};
+inline constexpr Reason page_list_required{"skills.page.list_required", "skills page requires a data array"};
+inline constexpr Reason page_limit{"skills.page.limit", "skills page exceeds the part limit"};
+inline constexpr Reason page_cursor_invalid{"skills.page.cursor_invalid", "skills page cursor must be a string"};
+inline constexpr Reason page_cursor_missing{"skills.page.cursor_missing", "skills page reports more results without last_id"};
+inline constexpr Reason delete_unconfirmed{"skills.delete.unconfirmed", "skill deletion was not confirmed"};
+inline constexpr Reason all[]{
+    endpoint_not_admitted, response_json_invalid, response_not_object, skill_invalid, version_invalid,
+    page_list_required, page_limit, page_cursor_invalid, page_cursor_missing, delete_unconfirmed,
+};
+}  // namespace skills
+namespace skills_request {
+inline constexpr Reason endpoint_not_admitted{"request.skills.endpoint_not_admitted", "skills endpoints are not admitted at this origin"};
+inline constexpr Reason path_missing{"request.skills.path_missing", "the skills endpoint has no path for this operation"};
+inline constexpr Reason id_invalid{"request.skills.id_invalid", "invalid skill id"};
+inline constexpr Reason version_invalid{"request.skills.version_invalid", "invalid skill version"};
+inline constexpr Reason files_required{"request.skills.files_required", "skill upload requires at least one file"};
+inline constexpr Reason files_limit{"request.skills.files_limit", "skill upload exceeds the request part limit"};
+inline constexpr Reason filename_invalid{"request.skills.filename_invalid", "invalid skill upload filename"};
+inline constexpr Reason mime_invalid{"request.skills.mime_invalid", "invalid skill upload MIME type"};
+inline constexpr Reason source_invalid{"request.skills.source_invalid", "invalid skill upload source"};
+inline constexpr Reason size_limit{"request.skills.size_limit", "skill request exceeds the request size limit"};
+inline constexpr Reason boundary_unavailable{"request.skills.boundary_unavailable", "multipart boundary entropy unavailable"};
+inline constexpr Reason limit_invalid{"request.skills.limit_invalid", "skills list limit must be positive"};
+inline constexpr Reason cursor_invalid{"request.skills.cursor_invalid", "skills list cursor exceeds length limit"};
+inline constexpr Reason order_invalid{"request.skills.order_invalid", "skills list order must be asc or desc"};
+inline constexpr Reason download_limit_invalid{"request.skills.download_limit_invalid", "skill content download requires a positive byte limit"};
+inline constexpr Reason all[]{
+    endpoint_not_admitted, path_missing, id_invalid, version_invalid, files_required, files_limit,
+    filename_invalid, mime_invalid, source_invalid, size_limit, boundary_unavailable, limit_invalid,
+    cursor_invalid, order_invalid, download_limit_invalid,
+};
+}  // namespace skills_request
+namespace containers {
+inline constexpr Reason endpoint_not_admitted{"containers.endpoint.not_admitted", "containers endpoints are not admitted at this origin"};
+inline constexpr Reason response_json_invalid{"containers.response.json_invalid", "invalid containers response JSON"};
+inline constexpr Reason response_not_object{"containers.response.not_object", "containers response must be an object"};
+inline constexpr Reason container_invalid{"containers.container.invalid", "invalid container object"};
+inline constexpr Reason file_invalid{"containers.file.invalid", "invalid container file object"};
+inline constexpr Reason page_list_required{"containers.page.list_required", "containers page requires a data array"};
+inline constexpr Reason page_limit{"containers.page.limit", "containers page exceeds the part limit"};
+inline constexpr Reason page_cursor_invalid{"containers.page.cursor_invalid", "containers page cursor must be a string"};
+inline constexpr Reason page_cursor_missing{"containers.page.cursor_missing", "containers page reports more results without last_id"};
+inline constexpr Reason delete_unconfirmed{"containers.delete.unconfirmed", "container deletion was not confirmed"};
+inline constexpr Reason all[]{
+    endpoint_not_admitted, response_json_invalid, response_not_object, container_invalid, file_invalid,
+    page_list_required, page_limit, page_cursor_invalid, page_cursor_missing, delete_unconfirmed,
+};
+}  // namespace containers
+namespace containers_request {
+inline constexpr Reason endpoint_not_admitted{"request.containers.endpoint_not_admitted", "containers endpoints are not admitted at this origin"};
+inline constexpr Reason path_missing{"request.containers.path_missing", "the containers endpoint has no path for this operation"};
+inline constexpr Reason id_invalid{"request.containers.id_invalid", "invalid container id"};
+inline constexpr Reason file_id_invalid{"request.containers.file_id_invalid", "invalid container file id"};
+inline constexpr Reason name_invalid{"request.containers.name_invalid", "invalid container name"};
+inline constexpr Reason file_ids_invalid{"request.containers.file_ids_invalid", "container file_ids must be unique bounded tokens"};
+inline constexpr Reason expires_after_invalid{"request.containers.expires_after_invalid", "container expires_after requires anchor last_active_at and positive minutes"};
+inline constexpr Reason memory_limit_invalid{"request.containers.memory_limit_invalid", "invalid container memory_limit"};
+inline constexpr Reason network_policy_invalid{"request.containers.network_policy_invalid", "invalid container network_policy"};
+inline constexpr Reason skills_invalid{"request.containers.skills_invalid", "invalid container skills configuration"};
+inline constexpr Reason source_invalid{"request.containers.source_invalid", "invalid container file upload source"};
+inline constexpr Reason filename_invalid{"request.containers.filename_invalid", "invalid container file upload filename"};
+inline constexpr Reason mime_invalid{"request.containers.mime_invalid", "invalid container file upload MIME type"};
+inline constexpr Reason size_limit{"request.containers.size_limit", "container request exceeds the request size limit"};
+inline constexpr Reason boundary_unavailable{"request.containers.boundary_unavailable", "multipart boundary entropy unavailable"};
+inline constexpr Reason limit_invalid{"request.containers.limit_invalid", "containers list limit must be positive"};
+inline constexpr Reason cursor_invalid{"request.containers.cursor_invalid", "containers list cursor exceeds length limit"};
+inline constexpr Reason order_invalid{"request.containers.order_invalid", "containers list order must be asc or desc"};
+inline constexpr Reason download_limit_invalid{"request.containers.download_limit_invalid", "container file download requires a positive byte limit"};
+inline constexpr Reason all[]{
+    endpoint_not_admitted, path_missing, id_invalid, file_id_invalid, name_invalid, file_ids_invalid,
+    expires_after_invalid, memory_limit_invalid, network_policy_invalid, skills_invalid, source_invalid,
+    filename_invalid, mime_invalid, size_limit, boundary_unavailable, limit_invalid, cursor_invalid,
+    order_invalid, download_limit_invalid,
+};
+}  // namespace containers_request
 // The transport's texts for an abnormal close. The failure is the transport's, so it has no code.
 namespace transport {
 inline constexpr Reason response_close{"", "abnormal response close"};
@@ -1986,6 +2067,10 @@ inline constexpr Constants sources[]{
     {"request.tokens", tokens_request::all},
     {"webhooks", webhooks::all},
     {"generations", generations::all},
-    {"request.generations", generations_request::all}
+    {"request.generations", generations_request::all},
+    {"skills", skills::all},
+    {"request.skills", skills_request::all},
+    {"containers", containers::all},
+    {"request.containers", containers_request::all}
 };
 }  // namespace sp::reason

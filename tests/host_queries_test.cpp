@@ -1572,7 +1572,27 @@ constexpr BuiltinBilling builtin_billing[]{
     {"live_sessions", "openai", "accept", Billing::Unpriced},
     {"live_sessions", "openai", "reject", Billing::None},
     {"live_sessions", "openai", "hangup", Billing::None},
-    {"live_sessions", "openai", "refer", Billing::None}};
+    {"live_sessions", "openai", "refer", Billing::None},
+    {"skills", "openai", "create", Billing::None},
+    {"skills", "openai", "get", Billing::None},
+    {"skills", "openai", "list", Billing::None},
+    {"skills", "openai", "update", Billing::None},
+    {"skills", "openai", "delete", Billing::None},
+    {"skills", "openai", "content", Billing::None},
+    {"skills", "openai", "version_create", Billing::None},
+    {"skills", "openai", "version_get", Billing::None},
+    {"skills", "openai", "version_list", Billing::None},
+    {"skills", "openai", "version_delete", Billing::None},
+    {"skills", "openai", "version_content", Billing::None},
+    {"containers", "openai", "create", Billing::Unpriced},
+    {"containers", "openai", "get", Billing::None},
+    {"containers", "openai", "list", Billing::None},
+    {"containers", "openai", "delete", Billing::None},
+    {"containers", "openai", "file_create", Billing::None},
+    {"containers", "openai", "file_get", Billing::None},
+    {"containers", "openai", "file_list", Billing::None},
+    {"containers", "openai", "file_delete", Billing::None},
+    {"containers", "openai", "file_content", Billing::None}};
 
 void endpoint_billing_builtin() {
   const auto policy = descriptor::builtin_policy();

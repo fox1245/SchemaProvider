@@ -2146,6 +2146,80 @@ EndpointCall<live_sessions::SessionOutcome> Client::start(PreparedEndpoint<live_
 EndpointCall<live_sessions::ActionOutcome> Client::start(PreparedEndpoint<live_sessions::ActionOutcome> call, std::function<void(live_sessions::ActionOutcome)> on_outcome) {
   return start_endpoint(std::move(call), std::move(on_outcome));
 }
+// OpenAI Skills (`/v1/skills`).
+#define SP_SKILLS_CALL(Request, Outcome, codec)                                                                               \
+  PreparedEndpoint<skills::Outcome> Client::prepare(skills::Request request, RunOptions options) {                            \
+    auto client = state_;                                                                                                     \
+    return PreparedEndpoint<skills::Outcome>(prepare_endpoint<skills::Encoded>(std::move(options), codec,                     \
+        [&] { return skills::encode(client->descriptor, request); },                                                          \
+        [&] { return endpoints::call_facts(client->descriptor, "skills", skills::operation(request), {}); }));                \
+  }                                                                                                                           \
+  skills::Outcome Client::complete(skills::Request request, RunOptions options) { return complete(prepare(std::move(request), std::move(options))); }
+SP_SKILLS_CALL(Create, SkillOutcome, "skills")
+SP_SKILLS_CALL(Get, SkillOutcome, "skills")
+SP_SKILLS_CALL(List, PageOutcome, "skills.list")
+SP_SKILLS_CALL(Update, SkillOutcome, "skills")
+SP_SKILLS_CALL(Delete, DeleteOutcome, "skills.delete")
+SP_SKILLS_CALL(CreateVersion, VersionOutcome, "skills.version")
+SP_SKILLS_CALL(GetVersion, VersionOutcome, "skills.version")
+SP_SKILLS_CALL(ListVersions, PageOutcome, "skills.versions")
+SP_SKILLS_CALL(DeleteVersion, DeleteOutcome, "skills.delete")
+#undef SP_SKILLS_CALL
+PreparedEndpoint<jobs::DownloadOutcome> Client::prepare(skills::DownloadContent download, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<jobs::DownloadOutcome>(prepare_endpoint<skills::Encoded>(std::move(options), "content.document",
+      [&] { return skills::encode(client->descriptor, download); },
+      [&] { return endpoints::call_facts(client->descriptor, "skills", skills::operation(download), {}); }));
+}
+PreparedEndpoint<jobs::DownloadOutcome> Client::prepare(skills::DownloadVersionContent download, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<jobs::DownloadOutcome>(prepare_endpoint<skills::Encoded>(std::move(options), "content.document",
+      [&] { return skills::encode(client->descriptor, download); },
+      [&] { return endpoints::call_facts(client->descriptor, "skills", skills::operation(download), {}); }));
+}
+jobs::DownloadOutcome Client::complete(skills::DownloadContent download, RunOptions options) { return complete(prepare(std::move(download), std::move(options))); }
+jobs::DownloadOutcome Client::complete(skills::DownloadVersionContent download, RunOptions options) { return complete(prepare(std::move(download), std::move(options))); }
+skills::SkillOutcome Client::complete(PreparedEndpoint<skills::SkillOutcome> call) { return complete_endpoint(std::move(call)); }
+skills::VersionOutcome Client::complete(PreparedEndpoint<skills::VersionOutcome> call) { return complete_endpoint(std::move(call)); }
+skills::PageOutcome Client::complete(PreparedEndpoint<skills::PageOutcome> call) { return complete_endpoint(std::move(call)); }
+skills::DeleteOutcome Client::complete(PreparedEndpoint<skills::DeleteOutcome> call) { return complete_endpoint(std::move(call)); }
+EndpointCall<skills::SkillOutcome> Client::start(PreparedEndpoint<skills::SkillOutcome> call, std::function<void(skills::SkillOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+EndpointCall<skills::VersionOutcome> Client::start(PreparedEndpoint<skills::VersionOutcome> call, std::function<void(skills::VersionOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+EndpointCall<skills::PageOutcome> Client::start(PreparedEndpoint<skills::PageOutcome> call, std::function<void(skills::PageOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+EndpointCall<skills::DeleteOutcome> Client::start(PreparedEndpoint<skills::DeleteOutcome> call, std::function<void(skills::DeleteOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+// OpenAI Containers (`/v1/containers`).
+#define SP_CONTAINERS_CALL(Request, Outcome, codec)                                                                           \
+  PreparedEndpoint<containers::Outcome> Client::prepare(containers::Request request, RunOptions options) {                    \
+    auto client = state_;                                                                                                     \
+    return PreparedEndpoint<containers::Outcome>(prepare_endpoint<containers::Encoded>(std::move(options), codec,             \
+        [&] { return containers::encode(client->descriptor, request); },                                                      \
+        [&] { return endpoints::call_facts(client->descriptor, "containers", containers::operation(request), {}); }));        \
+  }                                                                                                                           \
+  containers::Outcome Client::complete(containers::Request request, RunOptions options) { return complete(prepare(std::move(request), std::move(options))); }
+SP_CONTAINERS_CALL(Create, ContainerOutcome, "containers")
+SP_CONTAINERS_CALL(Get, ContainerOutcome, "containers")
+SP_CONTAINERS_CALL(List, PageOutcome, "containers.list")
+SP_CONTAINERS_CALL(Delete, DeleteOutcome, "containers.delete")
+SP_CONTAINERS_CALL(CreateFile, FileOutcome, "containers.file")
+SP_CONTAINERS_CALL(GetFile, FileOutcome, "containers.file")
+SP_CONTAINERS_CALL(ListFiles, PageOutcome, "containers.files")
+SP_CONTAINERS_CALL(DeleteFile, DeleteOutcome, "containers.delete")
+#undef SP_CONTAINERS_CALL
+PreparedEndpoint<jobs::DownloadOutcome> Client::prepare(containers::DownloadFileContent download, RunOptions options) {
+  auto client = state_;
+  return PreparedEndpoint<jobs::DownloadOutcome>(prepare_endpoint<containers::Encoded>(std::move(options), "content.document",
+      [&] { return containers::encode(client->descriptor, download); },
+      [&] { return endpoints::call_facts(client->descriptor, "containers", containers::operation(download), {}); }));
+}
+jobs::DownloadOutcome Client::complete(containers::DownloadFileContent download, RunOptions options) { return complete(prepare(std::move(download), std::move(options))); }
+containers::ContainerOutcome Client::complete(PreparedEndpoint<containers::ContainerOutcome> call) { return complete_endpoint(std::move(call)); }
+containers::FileOutcome Client::complete(PreparedEndpoint<containers::FileOutcome> call) { return complete_endpoint(std::move(call)); }
+containers::PageOutcome Client::complete(PreparedEndpoint<containers::PageOutcome> call) { return complete_endpoint(std::move(call)); }
+containers::DeleteOutcome Client::complete(PreparedEndpoint<containers::DeleteOutcome> call) { return complete_endpoint(std::move(call)); }
+EndpointCall<containers::ContainerOutcome> Client::start(PreparedEndpoint<containers::ContainerOutcome> call, std::function<void(containers::ContainerOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+EndpointCall<containers::FileOutcome> Client::start(PreparedEndpoint<containers::FileOutcome> call, std::function<void(containers::FileOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+EndpointCall<containers::PageOutcome> Client::start(PreparedEndpoint<containers::PageOutcome> call, std::function<void(containers::PageOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
+EndpointCall<containers::DeleteOutcome> Client::start(PreparedEndpoint<containers::DeleteOutcome> call, std::function<void(containers::DeleteOutcome)> on_outcome) { return start_endpoint(std::move(call), std::move(on_outcome)); }
 Diagnostics Client::diagnostics() const noexcept {
   if (!state_) return {};
   return {state_->slow_callbacks.load(), state_->callback_exceptions.load()};

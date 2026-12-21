@@ -2,6 +2,8 @@
 #include "codecs/auth_tokens.h"
 #include "codecs/batches.h"
 #include "codecs/live_sessions.h"
+#include "codecs/skills.h"
+#include "codecs/containers.h"
 #include "codecs/decisions.h"
 #include "codecs/embeddings.h"
 #include "codecs/files.h"
@@ -117,6 +119,16 @@ std::unique_ptr<Codec> make_codec(std::string_view name, const descriptor::Valid
                                          std::pair{"stores.list", Kind::Stores}, std::pair{"stores.files", Kind::Files}, std::pair{"stores.search", Kind::Search},
                                          std::pair{"stores.content", Kind::Content}, std::pair{"stores.delete", Kind::Deleted}})
     if (name == store_name) return std::make_unique<stores::Codec>(descriptor, accumulator, kind, std::move(requested), limits);
+  using SkillKind = skills::Codec::Kind;
+  for (const auto& [skill_name, kind] : {std::pair{"skills", SkillKind::Skill}, std::pair{"skills.version", SkillKind::Version},
+                                         std::pair{"skills.list", SkillKind::Skills}, std::pair{"skills.versions", SkillKind::Versions},
+                                         std::pair{"skills.delete", SkillKind::Deleted}})
+    if (name == skill_name) return std::make_unique<skills::Codec>(descriptor, accumulator, kind, std::move(requested), limits);
+  using ContainerKind = containers::Codec::Kind;
+  for (const auto& [container_name, kind] : {std::pair{"containers", ContainerKind::Container}, std::pair{"containers.file", ContainerKind::File},
+                                             std::pair{"containers.list", ContainerKind::Containers}, std::pair{"containers.files", ContainerKind::Files},
+                                             std::pair{"containers.delete", ContainerKind::Deleted}})
+    if (name == container_name) return std::make_unique<containers::Codec>(descriptor, accumulator, kind, std::move(requested), limits);
   return nullptr;
 }
 EndpointFacts call_facts(const descriptor::ValidatedDescriptor& descriptor, std::string_view fact, std::string_view operation, std::string_view model) {

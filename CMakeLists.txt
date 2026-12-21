@@ -424,6 +424,8 @@ add_library(sp_codecs src/codecs/accumulator.cpp src/codecs/request_routing.cpp 
             src/codecs/generations.cpp src/codecs/generations_request.cpp
             src/codecs/auth_tokens.cpp src/codecs/auth_tokens_request.cpp
             src/codecs/live_sessions.cpp src/codecs/live_sessions_request.cpp
+            src/codecs/skills.cpp src/codecs/skills_request.cpp
+            src/codecs/containers.cpp src/codecs/containers_request.cpp
             src/codecs/endpoint.cpp)
 target_compile_options(sp_codecs PRIVATE ${SP_WARNING_OPTIONS})
 target_link_libraries(sp_codecs PUBLIC sp_core sp_json sp_descriptor)
@@ -742,6 +744,12 @@ if(SP_BUILD_TESTS)
   target_compile_options(sp_provider_limits_tests PRIVATE ${SP_WARNING_OPTIONS})
   add_executable(sp_stores_tests tests/stores_test.cpp)
   target_link_libraries(sp_stores_tests PRIVATE sp_runtime sp_transport sp_codecs sp_core sp_descriptor sp_json)
+  add_executable(sp_skills_tests tests/skills_test.cpp)
+  target_link_libraries(sp_skills_tests PRIVATE sp_runtime sp_transport sp_codecs sp_core sp_descriptor sp_json)
+  target_compile_options(sp_skills_tests PRIVATE ${SP_WARNING_OPTIONS})
+  add_executable(sp_containers_tests tests/containers_test.cpp)
+  target_link_libraries(sp_containers_tests PRIVATE sp_runtime sp_transport sp_codecs sp_core sp_descriptor sp_json)
+  target_compile_options(sp_containers_tests PRIVATE ${SP_WARNING_OPTIONS})
   add_executable(sp_batches_tests tests/batches_test.cpp)
   target_link_libraries(sp_batches_tests PRIVATE sp_codecs sp_descriptor sp_json)
   add_executable(sp_tokens_tests tests/tokens_test.cpp)
@@ -880,6 +888,8 @@ if(SP_BUILD_TESTS)
   add_test(NAME jobs_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_jobs_tests>)
   add_test(NAME files_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_files_tests>)
   add_test(NAME stores_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_stores_tests>)
+  add_test(NAME skills_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_skills_tests>)
+  add_test(NAME containers_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_containers_tests>)
   add_test(NAME tokens_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_tokens_tests>)
   add_test(NAME webhooks_properties COMMAND ${sp_test_runner} $<TARGET_FILE:sp_webhooks_tests>)
   add_test(NAME provider_limits COMMAND ${sp_test_runner} $<TARGET_FILE:sp_provider_limits_tests>)

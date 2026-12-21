@@ -23,6 +23,8 @@
 #include "codecs/generations.h"
 #include "codecs/auth_tokens.h"
 #include "codecs/live_sessions.h"
+#include "codecs/skills.h"
+#include "codecs/containers.h"
 #include "descriptor/presets.h"
 #include "runtime/host.h"
 #include "runtime/policy.h"
@@ -267,6 +269,14 @@ inline auth_tokens::Outcome typed_outcome(const sp::Outcome& outcome, const auth
 inline auth_tokens::DeleteOutcome typed_outcome(const sp::Outcome& outcome, const auth_tokens::DeleteOutcome*) { return auth_tokens::typed_deleted(outcome); }
 inline live_sessions::SessionOutcome typed_outcome(const sp::Outcome& outcome, const live_sessions::SessionOutcome*) { return live_sessions::typed_session(outcome); }
 inline live_sessions::ActionOutcome typed_outcome(const sp::Outcome& outcome, const live_sessions::ActionOutcome*) { return live_sessions::typed_action(outcome); }
+inline skills::SkillOutcome typed_outcome(const sp::Outcome& outcome, const skills::SkillOutcome*) { return skills::typed_skill(outcome); }
+inline skills::VersionOutcome typed_outcome(const sp::Outcome& outcome, const skills::VersionOutcome*) { return skills::typed_version(outcome); }
+inline skills::PageOutcome typed_outcome(const sp::Outcome& outcome, const skills::PageOutcome*) { return skills::typed_page(outcome); }
+inline skills::DeleteOutcome typed_outcome(const sp::Outcome& outcome, const skills::DeleteOutcome*) { return skills::typed_deleted(outcome); }
+inline containers::ContainerOutcome typed_outcome(const sp::Outcome& outcome, const containers::ContainerOutcome*) { return containers::typed_container(outcome); }
+inline containers::FileOutcome typed_outcome(const sp::Outcome& outcome, const containers::FileOutcome*) { return containers::typed_file(outcome); }
+inline containers::PageOutcome typed_outcome(const sp::Outcome& outcome, const containers::PageOutcome*) { return containers::typed_page(outcome); }
+inline containers::DeleteOutcome typed_outcome(const sp::Outcome& outcome, const containers::DeleteOutcome*) { return containers::typed_deleted(outcome); }
 }  // namespace detail
 // A started non-chat endpoint call. Like an Operation, destruction requests cancellation and detach relinquishes it;
 // join waits for the typed outcome, the one the callback received; like Operation::join it is refused at once, as a
@@ -503,6 +513,64 @@ class Client {
   live_sessions::ActionOutcome complete(PreparedEndpoint<live_sessions::ActionOutcome>);
   EndpointCall<live_sessions::SessionOutcome> start(PreparedEndpoint<live_sessions::SessionOutcome>, std::function<void(live_sessions::SessionOutcome)> on_outcome = {});
   EndpointCall<live_sessions::ActionOutcome> start(PreparedEndpoint<live_sessions::ActionOutcome>, std::function<void(live_sessions::ActionOutcome)> on_outcome = {});
+  // OpenAI Skills (`/v1/skills`, versions, and binary bundle content).
+  PreparedEndpoint<skills::SkillOutcome> prepare(skills::Create, RunOptions = {});
+  PreparedEndpoint<skills::SkillOutcome> prepare(skills::Get, RunOptions = {});
+  PreparedEndpoint<skills::PageOutcome> prepare(skills::List, RunOptions = {});
+  PreparedEndpoint<skills::SkillOutcome> prepare(skills::Update, RunOptions = {});
+  PreparedEndpoint<skills::DeleteOutcome> prepare(skills::Delete, RunOptions = {});
+  PreparedEndpoint<jobs::DownloadOutcome> prepare(skills::DownloadContent, RunOptions = {});
+  PreparedEndpoint<skills::VersionOutcome> prepare(skills::CreateVersion, RunOptions = {});
+  PreparedEndpoint<skills::VersionOutcome> prepare(skills::GetVersion, RunOptions = {});
+  PreparedEndpoint<skills::PageOutcome> prepare(skills::ListVersions, RunOptions = {});
+  PreparedEndpoint<skills::DeleteOutcome> prepare(skills::DeleteVersion, RunOptions = {});
+  PreparedEndpoint<jobs::DownloadOutcome> prepare(skills::DownloadVersionContent, RunOptions = {});
+  skills::SkillOutcome complete(skills::Create, RunOptions = {});
+  skills::SkillOutcome complete(skills::Get, RunOptions = {});
+  skills::PageOutcome complete(skills::List, RunOptions = {});
+  skills::SkillOutcome complete(skills::Update, RunOptions = {});
+  skills::DeleteOutcome complete(skills::Delete, RunOptions = {});
+  jobs::DownloadOutcome complete(skills::DownloadContent, RunOptions = {});
+  skills::VersionOutcome complete(skills::CreateVersion, RunOptions = {});
+  skills::VersionOutcome complete(skills::GetVersion, RunOptions = {});
+  skills::PageOutcome complete(skills::ListVersions, RunOptions = {});
+  skills::DeleteOutcome complete(skills::DeleteVersion, RunOptions = {});
+  jobs::DownloadOutcome complete(skills::DownloadVersionContent, RunOptions = {});
+  skills::SkillOutcome complete(PreparedEndpoint<skills::SkillOutcome>);
+  skills::VersionOutcome complete(PreparedEndpoint<skills::VersionOutcome>);
+  skills::PageOutcome complete(PreparedEndpoint<skills::PageOutcome>);
+  skills::DeleteOutcome complete(PreparedEndpoint<skills::DeleteOutcome>);
+  EndpointCall<skills::SkillOutcome> start(PreparedEndpoint<skills::SkillOutcome>, std::function<void(skills::SkillOutcome)> on_outcome = {});
+  EndpointCall<skills::VersionOutcome> start(PreparedEndpoint<skills::VersionOutcome>, std::function<void(skills::VersionOutcome)> on_outcome = {});
+  EndpointCall<skills::PageOutcome> start(PreparedEndpoint<skills::PageOutcome>, std::function<void(skills::PageOutcome)> on_outcome = {});
+  EndpointCall<skills::DeleteOutcome> start(PreparedEndpoint<skills::DeleteOutcome>, std::function<void(skills::DeleteOutcome)> on_outcome = {});
+  // OpenAI Containers (`/v1/containers`, container files, and binary file content).
+  PreparedEndpoint<containers::ContainerOutcome> prepare(containers::Create, RunOptions = {});
+  PreparedEndpoint<containers::ContainerOutcome> prepare(containers::Get, RunOptions = {});
+  PreparedEndpoint<containers::PageOutcome> prepare(containers::List, RunOptions = {});
+  PreparedEndpoint<containers::DeleteOutcome> prepare(containers::Delete, RunOptions = {});
+  PreparedEndpoint<containers::FileOutcome> prepare(containers::CreateFile, RunOptions = {});
+  PreparedEndpoint<containers::FileOutcome> prepare(containers::GetFile, RunOptions = {});
+  PreparedEndpoint<containers::PageOutcome> prepare(containers::ListFiles, RunOptions = {});
+  PreparedEndpoint<containers::DeleteOutcome> prepare(containers::DeleteFile, RunOptions = {});
+  PreparedEndpoint<jobs::DownloadOutcome> prepare(containers::DownloadFileContent, RunOptions = {});
+  containers::ContainerOutcome complete(containers::Create, RunOptions = {});
+  containers::ContainerOutcome complete(containers::Get, RunOptions = {});
+  containers::PageOutcome complete(containers::List, RunOptions = {});
+  containers::DeleteOutcome complete(containers::Delete, RunOptions = {});
+  containers::FileOutcome complete(containers::CreateFile, RunOptions = {});
+  containers::FileOutcome complete(containers::GetFile, RunOptions = {});
+  containers::PageOutcome complete(containers::ListFiles, RunOptions = {});
+  containers::DeleteOutcome complete(containers::DeleteFile, RunOptions = {});
+  jobs::DownloadOutcome complete(containers::DownloadFileContent, RunOptions = {});
+  containers::ContainerOutcome complete(PreparedEndpoint<containers::ContainerOutcome>);
+  containers::FileOutcome complete(PreparedEndpoint<containers::FileOutcome>);
+  containers::PageOutcome complete(PreparedEndpoint<containers::PageOutcome>);
+  containers::DeleteOutcome complete(PreparedEndpoint<containers::DeleteOutcome>);
+  EndpointCall<containers::ContainerOutcome> start(PreparedEndpoint<containers::ContainerOutcome>, std::function<void(containers::ContainerOutcome)> on_outcome = {});
+  EndpointCall<containers::FileOutcome> start(PreparedEndpoint<containers::FileOutcome>, std::function<void(containers::FileOutcome)> on_outcome = {});
+  EndpointCall<containers::PageOutcome> start(PreparedEndpoint<containers::PageOutcome>, std::function<void(containers::PageOutcome)> on_outcome = {});
+  EndpointCall<containers::DeleteOutcome> start(PreparedEndpoint<containers::DeleteOutcome>, std::function<void(containers::DeleteOutcome)> on_outcome = {});
   Diagnostics diagnostics() const noexcept;
  private:
   explicit Client(std::shared_ptr<detail::ClientState>);

@@ -828,6 +828,11 @@ class PolicyLoader {
                     "file_delete", "file_content", "batch_create", "batch_get", "batch_cancel", "batch_files"};
           if (endpoint == "stores" && shape == "google")
             return {"create", "get", "list", "delete", "import", "document_get", "document_list", "document_delete", "operation_get"};
+          if (endpoint == "skills" && shape == "openai")
+            return {"create", "get", "list", "update", "delete", "content", "version_create", "version_get", "version_list",
+                    "version_delete", "version_content"};
+          if (endpoint == "containers" && shape == "openai")
+            return {"create", "get", "list", "delete", "file_create", "file_get", "file_list", "file_delete", "file_content"};
           return {};
         };
         // What an operation's billing may be: `none` for any; `model` where the call's request names the model it bills
@@ -849,6 +854,7 @@ class PolicyLoader {
           if (value == EndpointBilling::Carried) return endpoint == "batches" && operation == "submit";
           if (value == EndpointBilling::Unpriced)
             return endpoint == "stores" ||
+                   (endpoint == "containers" && operation == "create") ||
                    (endpoint == "live_sessions" &&
                     (operation == "fork_ws" || operation == "create" || operation == "fork" || operation == "accept"));
           return value == EndpointBilling::None;

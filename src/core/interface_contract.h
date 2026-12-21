@@ -143,13 +143,15 @@ inline constexpr std::uint64_t OpenAILiveSessions = 1ULL << 33;
 // ShellTool local/container_reference/inline skills, BYOT client ToolSearchTool, allowed_callers/async/output_schema,
 // image_generation gif/svg/complexity, file_search filters/ranking_options, and web_search content/image settings.
 inline constexpr std::uint64_t ResponsesToolsParity = 1ULL << 34;
+// OpenAI Skills (/v1/skills, versions, binary content) and Containers (/v1/containers, files, binary content).
+inline constexpr std::uint64_t OpenAISkillsAndContainers = 1ULL << 35;
 inline constexpr std::uint64_t RequiredProvider = TypedRuntime | PreparedAdmission |
     NullableUsage | All5Native | TrustedArchive | OrderedWireEvents | NativeSocketRuntime |
     RetainedJsonSize | CompleteAttemptEvidence | OpenRouterRoutingMaxPrice | ErrorReason | PolicyAdmittedExtensions |
     CompletionSecret | PartCacheMarks | ServedByUpstream | TransportConnectionCache | ModelControlFacts | TypedToolChoice |
     RealtimeRuntimeDefaults | ChatVoiceId | PricedExtensions | EndpointTierAndPin | RealtimeResponseBound | CachedAudioPrice | DecisionAssets | ProviderFileShape |
     GatewayEndpointRows | ResponseTrailers | ResponsesPersistentAndLifecycle | LiveInteractionsDuplex | OpenAILiveSessions |
-    ResponsesToolsParity;
+    ResponsesToolsParity | OpenAISkillsAndContainers;
 }
 InterfaceContract core_interface_contract() noexcept;
 std::uint32_t codec_interface_revision() noexcept;

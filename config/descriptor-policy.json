@@ -654,6 +654,22 @@
      "charge_on_accept":true,
      "audio":{"input":[{"mime":"audio/pcm;rate=24000","rate":24000,"sample_bytes":2},{"mime":"audio/pcm;rate=16000","rate":16000,"sample_bytes":2},{"mime":"audio/pcmu","rate":8000,"sample_bytes":1},{"mime":"audio/pcma","rate":8000,"sample_bytes":1}],
               "output":[{"mime":"audio/pcm;rate=24000","rate":24000,"sample_bytes":2},{"mime":"audio/pcm;rate=16000","rate":16000,"sample_bytes":2},{"mime":"audio/pcmu","rate":8000,"sample_bytes":1},{"mime":"audio/pcma","rate":8000,"sample_bytes":1}]},
-     "close_codes":[{"code":3000,"status":401}]}
+     "close_codes":[{"code":3000,"status":401}]},
+    {"endpoint":"skills","shape":"openai","origins":["https://api.openai.com"],
+     "paths":{"create":"/v1/skills","get":"/v1/skills/{id}","list":"/v1/skills","update":"/v1/skills/{id}",
+              "delete":"/v1/skills/{id}","content":"/v1/skills/{id}/content",
+              "version_create":"/v1/skills/{id}/versions","version_get":"/v1/skills/{id}/versions/{version}",
+              "version_list":"/v1/skills/{id}/versions","version_delete":"/v1/skills/{id}/versions/{version}",
+              "version_content":"/v1/skills/{id}/versions/{version}/content"},
+     "billing":{"create":"none","get":"none","list":"none","update":"none","delete":"none","content":"none",
+                "version_create":"none","version_get":"none","version_list":"none","version_delete":"none","version_content":"none"}},
+    {"endpoint":"containers","shape":"openai","origins":["https://api.openai.com"],
+     "paths":{"create":"/v1/containers","get":"/v1/containers/{id}","list":"/v1/containers","delete":"/v1/containers/{id}",
+              "file_create":"/v1/containers/{id}/files","file_get":"/v1/containers/{id}/files/{file_id}",
+              "file_list":"/v1/containers/{id}/files","file_delete":"/v1/containers/{id}/files/{file_id}",
+              "file_content":"/v1/containers/{id}/files/{file_id}/content"},
+     "billing":{"create":"unpriced","get":"none","list":"none","delete":"none",
+                "file_create":"none","file_get":"none","file_list":"none","file_delete":"none","file_content":"none"},
+     "charge_on_accept":true}
   ]
 }
