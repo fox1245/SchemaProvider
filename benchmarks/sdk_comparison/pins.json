@@ -64,6 +64,11 @@
       "sha": "12e0ce9e0500bf0f247dbd1ae894272656456079",
       "note": "standalone Asio headers for SchemaProvider's transport"
     },
+    "neojson": {
+      "repo": "https://github.com/fox1245/neojson",
+      "tag": "v0.2.1",
+      "sha": "c9075921b76decb7ca83147ce89c8611f3775d22"
+    },
     "yyjson": {
       "repo": "https://github.com/ibireme/yyjson",
       "tag": "0.12.0",

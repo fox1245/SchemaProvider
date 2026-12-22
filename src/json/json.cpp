@@ -1,7 +1,11 @@
 #include "json/json.h"
 #include "crypto/crypto.h"
 
+#if defined(SP_USE_NEOJSON)
+#include <neojson/raw_view.hpp>
+#else
 #include <yyjson.h>
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -17,6 +21,9 @@
 
 namespace sp::json {
 namespace {
+#if defined(SP_USE_NEOJSON)
+neojson::raw_view rv(void* pointer) noexcept { return neojson::raw_view::from_raw_ptr(pointer); }
+#else
 yyjson_val* val(void* pointer) { return static_cast<yyjson_val*>(pointer); }
 // Store allocation extents in the same malloc/realloc block: no second
 // allocation, global ledger, DOM traversal or Document ABI/layout change.
@@ -45,6 +52,7 @@ std::size_t allocation_extent(void* pointer) noexcept {
     return pointer ? (static_cast<AllocationExtent*>(pointer) - 1)->bytes : 0;
 }
 const yyjson_alc document_allocator{document_malloc, document_realloc, document_free, nullptr};
+#endif
 std::string pointer_segment(std::string_view key) {
     std::string result;
     for (char c : key) {
@@ -54,6 +62,7 @@ std::string pointer_segment(std::string_view key) {
     }
     return result;
 }
+#if !defined(SP_USE_NEOJSON)
 std::string serialize(yyjson_val* value) {
     if (!value) return {};
     std::size_t length = 0;
@@ -101,6 +110,7 @@ bool has_duplicate_fast(yyjson_val* root) {
     }
     return false;
 }
+#endif
 bool exceeds_depth_scan(std::string_view input, std::size_t max_depth) noexcept {
     std::size_t depth = 0;
     bool string = false, escaped = false;
@@ -117,6 +127,7 @@ bool exceeds_depth_scan(std::string_view input, std::size_t max_depth) noexcept 
     }
     return false;
 }
+#if !defined(SP_USE_NEOJSON)
 bool tree_exceeds_depth(yyjson_val* root, std::size_t max_depth) {
     if (!root || !yyjson_is_ctn(root)) return false;
     if (max_depth == 0) return true;
@@ -147,6 +158,7 @@ bool tree_exceeds_depth(yyjson_val* root, std::size_t max_depth) {
     }
     return false;
 }
+#endif
 // Explicit work stack avoids recursion even when callers increase max_depth.
 std::optional<ParseError> duplicates(Value root) {
     if (!root.is_object() && !root.is_array()) return std::nullopt;
@@ -178,6 +190,109 @@ std::optional<ParseError> duplicates(Value root) {
 }
 }
 
+#if defined(SP_USE_NEOJSON)
+bool Value::valid() const { return value_ != nullptr; }
+bool Value::is_null() const { return rv(value_).is_null(); }
+bool Value::is_bool() const { return rv(value_).is_bool(); }
+bool Value::is_string() const { return rv(value_).is_string(); }
+bool Value::is_number() const { return rv(value_).is_number(); }
+bool Value::is_int() const { return rv(value_).is_int(); }
+bool Value::is_uint() const { return rv(value_).is_uint(); }
+bool Value::is_array() const { return rv(value_).is_array(); }
+bool Value::is_object() const { return rv(value_).is_object(); }
+std::string_view Value::as_string() const { return rv(value_).as_string(); }
+bool Value::as_bool() const { return rv(value_).as_bool(); }
+std::int64_t Value::as_int() const { return rv(value_).as_int(); }
+std::uint64_t Value::as_uint() const { return rv(value_).as_uint(); }
+double Value::as_double() const { return rv(value_).as_double(); }
+Value Value::get(std::string_view key) const { return Value(const_cast<void*>(rv(value_).get(key).raw_ptr())); }
+Value Value::at(std::size_t index) const { return Value(const_cast<void*>(rv(value_).at(index).raw_ptr())); }
+std::size_t Value::size() const { return rv(value_).size(); }
+Members Value::members() const { return Members(*this); }
+Elements Value::elements() const { return Elements(*this); }
+std::string Value::dump() const { return rv(value_).dump(); }
+Members::Iterator Members::begin() const {
+    const auto it = rv(value_.value_).members();
+    return it.has_next() ? Iterator(const_cast<void*>(it.raw_cursor()), it.remaining()) : Iterator{};
+}
+Member Members::Iterator::operator*() const {
+    const auto m = neojson::raw_view::obj_iter::from_raw(current_, remaining_).peek();
+    return {m.key, Value(const_cast<void*>(m.value.raw_ptr()))};
+}
+Members::Iterator& Members::Iterator::operator++() {
+    if (remaining_) {
+        auto it = neojson::raw_view::obj_iter::from_raw(current_, remaining_);
+        it.advance();
+        current_ = const_cast<void*>(it.raw_cursor());
+        remaining_ = it.remaining();
+    }
+    return *this;
+}
+Elements::Iterator Elements::begin() const {
+    const auto it = rv(value_.value_).elements();
+    return it.has_next() ? Iterator(const_cast<void*>(it.raw_cursor()), it.remaining()) : Iterator{};
+}
+Value Elements::Iterator::operator*() const { return Value(current_); }
+Elements::Iterator& Elements::Iterator::operator++() {
+    if (remaining_) {
+        auto it = neojson::raw_view::arr_iter::from_raw(current_, remaining_);
+        it.advance();
+        current_ = const_cast<void*>(it.raw_cursor());
+        remaining_ = it.remaining();
+    }
+    return *this;
+}
+Document::~Document() { neojson::raw_doc::destroy_handle(document_); }
+Document::Document(Document&& other) noexcept : document_(std::exchange(other.document_, nullptr)) {}
+Document& Document::operator=(Document&& other) noexcept {
+    if (this != &other) {
+        neojson::raw_doc::destroy_handle(document_);
+        document_ = std::exchange(other.document_, nullptr);
+    }
+    return *this;
+}
+Value Document::root() const { return Value(const_cast<void*>(neojson::raw_doc::fast_root_from_handle(document_).raw_ptr())); }
+std::size_t Document::retained_bytes() const noexcept {
+    return neojson::raw_doc::retained_bytes_from_handle(document_);
+}
+std::size_t retained_size_bound(std::size_t source_bytes) noexcept {
+    return neojson::raw_doc::retained_size_bound(source_bytes);
+}
+std::uint32_t retained_size_contract() noexcept { return 1; }
+ParseResult parse(std::string_view input, Limits limits) {
+    if (input.size() > limits.max_bytes)
+        return ParseError{ParseCode::SizeExceeded, {}, "JSON byte limit exceeded"};
+    if (input.size() > 4096 && exceeds_depth_scan(input, limits.max_depth))
+        return ParseError{ParseCode::DepthExceeded, {}, "JSON nesting limit exceeded"};
+    neojson::raw_parse_options opts{};
+    opts.max_depth = limits.max_depth;
+    opts.reject_bom = true;
+    opts.strict_memory_bound = true;
+    auto parsed = neojson::raw_doc::parse(input, opts);
+    if (!parsed) {
+        if (parsed.code == neojson::raw_parse_code::memory_allocation) throw std::bad_alloc();
+        if (parsed.code == neojson::raw_parse_code::depth_exceeded || exceeds_depth_scan(input, limits.max_depth))
+            return ParseError{ParseCode::DepthExceeded, {}, "JSON nesting limit exceeded"};
+        return ParseError{ParseCode::Syntax, {}, "invalid JSON document"};
+    }
+    const bool has_dup = parsed.doc.has_duplicate_keys();
+    Document document(parsed.doc.release_handle());
+    if (has_dup) {
+        if (auto error_value = duplicates(document.root())) {
+            error_value->context = std::move(document);
+            return std::move(*error_value);
+        }
+    }
+    return document;
+}
+bool equal(Value lhs, Value rhs) {
+    return neojson::raw_equal(rv(lhs.value_), rv(rhs.value_));
+}
+std::string quote(std::string_view input) {
+    std::string out;
+    return neojson::raw_quote(input, out) ? out : std::string{};
+}
+#else
 bool Value::valid() const { return value_ != nullptr; }
 bool Value::is_null() const { return yyjson_is_null(val(value_)); }
 bool Value::is_bool() const { return yyjson_is_bool(val(value_)); }
@@ -320,6 +435,7 @@ std::string quote(std::string_view input) {
     yyjson_set_strn(&value, input.empty() ? "" : input.data(), input.size());
     return serialize(&value);
 }
+#endif
 
 namespace {
 

@@ -26,6 +26,13 @@ if(@SP_BUILD_GRPC_NGHTTP2_VAL@ AND (NOT SchemaProvider_FIND_COMPONENTS OR "trans
   endif()
   find_dependency(OpenSSL COMPONENTS SSL Crypto)
 endif()
+if(@SP_EXTERNAL_NEOJSON@ AND NOT TARGET neojson::neojson)
+  if(NEOJSON_ROOT OR DEFINED ENV{NEOJSON_ROOT})
+    find_dependency(neojson 0.2.1 CONFIG HINTS "${NEOJSON_ROOT}" "$ENV{NEOJSON_ROOT}" NO_CMAKE_FIND_ROOT_PATH)
+  else()
+    find_dependency(neojson 0.2.1 CONFIG)
+  endif()
+endif()
 if(@SP_EXTERNAL_YYJSON@ AND NOT TARGET yyjson::yyjson)
   # Restore module lookup even when find_dependency returns from its caller.
   function(_SchemaProvider_find_yyjson)

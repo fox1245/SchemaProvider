@@ -306,13 +306,13 @@ def install_sp(install: Path, jobs: int, prefix: Path | None = None) -> None:
     """SchemaProvider as it is in this checkout (the harness lives in the same repository), against the system libcurl or
     against the libcurl in `prefix`."""
     source = HARNESS.parent.parent
-    asio, yyjson = native_dep(install, "asio") / "asio", native_dep(install, "yyjson")  # asio's repository keeps the headers in asio/include
+    asio, neojson = native_dep(install, "asio") / "asio", native_dep(install, "neojson")  # asio's repository keeps the headers in asio/include
     tag = "" if prefix is None else "-curl823"
     build = install / "build" / f"sp{tag}"
     curl_defines = [] if prefix is None else [f"-DCMAKE_PREFIX_PATH={prefix}", f"-DCURL_DIR={prefix}/lib/cmake/CURL", f"-DCURL_INCLUDE_DIR={prefix}/include",
                                               f"-DCURL_LIBRARY={prefix}/lib/libcurl.so", f"-DCMAKE_BUILD_RPATH={prefix}/lib"]
     cmake_build(install, source, build, ["sdkb_sp_client"],
-                [f"-DASIO_ROOT={asio}", f"-DYYJSON_ROOT={yyjson}", "-DSP_BUILD_TESTS=OFF", "-DSP_BUILD_CANARY=OFF",
+                [f"-DASIO_ROOT={asio}", f"-DNEOJSON_ROOT={neojson}", "-DSP_JSON_BACKEND=NEOJSON", "-DSP_BUILD_TESTS=OFF", "-DSP_BUILD_CANARY=OFF",
                  "-DSP_BUILD_SDK_COMPARISON=ON", "-DBUILD_SHARED_LIBS=OFF", f"-DSDKB_SP_REVISION={revision()['commit'][:12]}"] + curl_defines, jobs)
     out = install / "bin" / f"sp_client{tag.replace('-', '_')}"
     out.parent.mkdir(exist_ok=True)
@@ -324,7 +324,7 @@ def install_sp(install: Path, jobs: int, prefix: Path | None = None) -> None:
     installed_record(install, "sp" + tag, {
         "id": "sp", "libcurl_build": libcurl_facts(prefix), "kind": "built from the harness's own checkout", "source_commit": rev["commit"], "source_dirty": rev["dirty"],
         "version": project_version(build), "build_type": "Release", "compile_flags": flags, "compiler": compiler_info(),
-        "asio": PINS["native"]["asio"]["tag"], "yyjson": PINS["native"]["yyjson"]["tag"], "binary_sha256": sha256_file(out),
+        "asio": PINS["native"]["asio"]["tag"], "neojson": PINS["native"]["neojson"]["tag"], "binary_sha256": sha256_file(out),
         "installed_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     })
 
