@@ -401,6 +401,7 @@ bool Accumulator::apply(const RawWire& e) {
       add_size(e.type.capacity(), sizeof(std::shared_ptr<const json::Document>) + 1));
   if (bytes > raw_bytes_limit_ - raw_bytes_)
     return reject(ErrorKind::ResourceLimit, reason::accumulator::raw_retention_limit);
+  if (raw_events_.size() == 1) raw_events_.reserve(64);
   raw_events_.push_back(e);
   raw_bytes_ += bytes;
   return true;

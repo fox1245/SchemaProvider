@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <limits>
@@ -64,6 +65,87 @@ std::string serialize(yyjson_val* value) {
         return {};
     }
     return {text.get(), length};
+}
+bool check_object_unique_fast(yyjson_val* obj) {
+    const std::size_t len = unsafe_yyjson_get_len(obj);
+    if (len <= 1) return true;
+    yyjson_obj_iter iter = yyjson_obj_iter_with(obj);
+    if (len <= 16) {
+        std::string_view seen[16];
+        std::size_t count = 0;
+        while (yyjson_val* key = yyjson_obj_iter_next(&iter)) {
+            const char* kptr = unsafe_yyjson_get_str(key);
+            const std::size_t klen = unsafe_yyjson_get_len(key);
+            for (std::size_t i = 0; i < count; ++i) {
+                if (seen[i].size() == klen && (klen == 0 || std::memcmp(seen[i].data(), kptr, klen) == 0))
+                    return false;
+            }
+            seen[count++] = {kptr, klen};
+        }
+        return true;
+    }
+    std::unordered_set<std::string_view> keys;
+    keys.reserve(len);
+    while (yyjson_val* key = yyjson_obj_iter_next(&iter)) {
+        if (!keys.emplace(unsafe_yyjson_get_str(key), unsafe_yyjson_get_len(key)).second)
+            return false;
+    }
+    return true;
+}
+bool has_duplicate_fast(yyjson_val* root) {
+    if (!root || !yyjson_is_ctn(root)) return false;
+    yyjson_val* const end = unsafe_yyjson_get_next(root);
+    for (yyjson_val* cur = root; cur < end; ++cur) {
+        if (unsafe_yyjson_is_obj(cur) && !check_object_unique_fast(cur))
+            return true;
+    }
+    return false;
+}
+bool exceeds_depth_scan(std::string_view input, std::size_t max_depth) noexcept {
+    std::size_t depth = 0;
+    bool string = false, escaped = false;
+    for (char c : input) {
+        if (string) {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') string = false;
+        } else if (c == '"') string = true;
+        else if (c == '{' || c == '[') {
+            if (depth == max_depth) return true;
+            ++depth;
+        } else if ((c == '}' || c == ']') && depth) --depth;
+    }
+    return false;
+}
+bool tree_exceeds_depth(yyjson_val* root, std::size_t max_depth) {
+    if (!root || !yyjson_is_ctn(root)) return false;
+    if (max_depth == 0) return true;
+    struct Frame { yyjson_val* node; std::size_t depth; };
+    std::vector<Frame> stack;
+    stack.push_back({root, 1});
+    while (!stack.empty()) {
+        const Frame cur = stack.back();
+        stack.pop_back();
+        if (yyjson_is_obj(cur.node)) {
+            yyjson_obj_iter iter = yyjson_obj_iter_with(cur.node);
+            while (yyjson_val* key = yyjson_obj_iter_next(&iter)) {
+                yyjson_val* child = yyjson_obj_iter_get_val(key);
+                if (yyjson_is_ctn(child)) {
+                    if (cur.depth == max_depth) return true;
+                    stack.push_back({child, cur.depth + 1});
+                }
+            }
+        } else {
+            yyjson_arr_iter iter = yyjson_arr_iter_with(cur.node);
+            while (yyjson_val* child = yyjson_arr_iter_next(&iter)) {
+                if (yyjson_is_ctn(child)) {
+                    if (cur.depth == max_depth) return true;
+                    stack.push_back({child, cur.depth + 1});
+                }
+            }
+        }
+    }
+    return false;
 }
 // Explicit work stack avoids recursion even when callers increase max_depth.
 std::optional<ParseError> duplicates(Value root) {
@@ -182,31 +264,29 @@ std::uint32_t retained_size_contract() noexcept { return 1; }
 ParseResult parse(std::string_view input, Limits limits) {
     if (input.size() > limits.max_bytes)
         return ParseError{ParseCode::SizeExceeded, {}, "JSON byte limit exceeded"};
-    // This scan only bounds containers; yyjson remains the sole grammar parser.
-    std::size_t depth = 0;
-    bool string = false, escaped = false;
-    for (char c : input) {
-        if (string) {
-            if (escaped) escaped = false;
-            else if (c == '\\') escaped = true;
-            else if (c == '"') string = false;
-        } else if (c == '"') string = true;
-        else if (c == '{' || c == '[') {
-            if (depth == limits.max_depth)
-                return ParseError{ParseCode::DepthExceeded, {}, "JSON nesting limit exceeded"};
-            ++depth;
-        } else if ((c == '}' || c == ']') && depth) --depth;
-    }
+    if (input.size() > 4096 && exceeds_depth_scan(input, limits.max_depth))
+        return ParseError{ParseCode::DepthExceeded, {}, "JSON nesting limit exceeded"};
     yyjson_read_err error{};
     auto* raw = yyjson_read_opts(const_cast<char*>(input.data()), input.size(), 0, &document_allocator, &error);
     if (!raw) {
         if (error.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION) throw std::bad_alloc();
+        if (exceeds_depth_scan(input, limits.max_depth))
+            return ParseError{ParseCode::DepthExceeded, {}, "JSON nesting limit exceeded"};
         return ParseError{ParseCode::Syntax, {}, "invalid JSON document"};
     }
     Document document(raw);
-    if (auto error_value = duplicates(document.root())) {
-        error_value->context = std::move(document);
-        return std::move(*error_value);
+    yyjson_val* root = yyjson_doc_get_root(raw);
+    if (limits.max_depth == 0) {
+        if (yyjson_is_ctn(root))
+            return ParseError{ParseCode::DepthExceeded, {}, "JSON nesting limit exceeded"};
+    } else if (yyjson_doc_get_val_count(raw) > limits.max_depth && tree_exceeds_depth(root, limits.max_depth)) {
+        return ParseError{ParseCode::DepthExceeded, {}, "JSON nesting limit exceeded"};
+    }
+    if (has_duplicate_fast(root)) {
+        if (auto error_value = duplicates(document.root())) {
+            error_value->context = std::move(document);
+            return std::move(*error_value);
+        }
     }
     return document;
 }
@@ -318,9 +398,18 @@ BoundedWriter& BoundedWriter::quoted(std::string_view text) {
             while (length && (static_cast<unsigned char>(text[length]) & 0xc0) == 0x80) --length;
             if (!length) { ok_ = false; return *this; }
         }
-        if (sink_) {
-            const auto sub = text.substr(0, length);
-            if (!valid_utf8(sub)) { ok_ = false; return *this; }
+        const auto sub = text.substr(0, length);
+        bool any_high = false;
+        bool need_escape = false;
+        for (const char ch : sub) {
+            const auto c = static_cast<unsigned char>(ch);
+            if (c >= 0x80) any_high = true;
+            else if (c < 0x20 || c == '"' || c == '\\') need_escape = true;
+        }
+        if (any_high && !valid_utf8(sub)) { ok_ = false; return *this; }
+        if (!need_escape) {
+            emit(sub);
+        } else {
             std::size_t start = 0;
             for (std::size_t i = 0; i < sub.size(); ++i) {
                 const auto c = static_cast<unsigned char>(sub[i]);
@@ -349,10 +438,6 @@ BoundedWriter& BoundedWriter::quoted(std::string_view text) {
                 start = i + 1;
             }
             emit(sub.substr(start));
-        } else {
-            auto chunk = quote(text.substr(0, length));
-            if (chunk.empty()) { ok_ = false; return *this; }
-            emit(std::string_view(chunk.data() + 1, chunk.size() - 2));
         }
         text.remove_prefix(length);
     }

@@ -1,4 +1,5 @@
 #include "transport/sse_framer.h"
+#include <algorithm>
 
 namespace sp::transport {
 
@@ -30,14 +31,56 @@ bool SseFramer::feed(std::string_view bytes, const Sink& sink) {
     ~FeedingGuard() { flag = false; }
   } guard{feeding_};
 
-  for (unsigned char byte : bytes) {
+  const std::size_t n = bytes.size();
+  for (std::size_t i = 0; i < n;) {
+    if (remaining_ == 0 && !at_start_ && !after_cr_) {
+      const std::size_t total_room = limits_.max_total_bytes - total_bytes_;
+      if (total_room == 0) return fail(SseError::ResourceLimit);
+      if (bytes[i] == '\n') {
+        ++total_bytes_;
+        ++i;
+        const bool accepted = process_line(sink);
+        line_.clear();
+        if (!accepted) return false;
+        continue;
+      }
+      const std::size_t scan_end = i + std::min(n - i, total_room);
+      std::size_t j = i;
+      while (j < scan_end) {
+        const unsigned char c = static_cast<unsigned char>(bytes[j]);
+        if (c >= 0x80 || c == '\r' || c == '\n') break;
+        ++j;
+      }
+      if (j > i) {
+        const std::size_t run = j - i;
+        const std::size_t line_room = limits_.max_line_bytes - line_.size();
+        if (run > line_room) {
+          total_bytes_ += line_room + 1;
+          return fail(SseError::ResourceLimit);
+        }
+        total_bytes_ += run;
+        line_.append(bytes.data() + i, run);
+        i = j;
+        if (i < n && bytes[i] == '\n') {
+          if (total_bytes_ == limits_.max_total_bytes) {
+            return fail(SseError::ResourceLimit);
+          }
+          ++total_bytes_;
+          ++i;
+          const bool accepted = process_line(sink);
+          line_.clear();
+          if (!accepted) return false;
+        }
+        continue;
+      }
+    }
     // Check incrementally, not per feed: callbacks before the limit are
     // identical whether an oversized suffix arrives in this or another feed.
     if (total_bytes_ == limits_.max_total_bytes) {
       return fail(SseError::ResourceLimit);
     }
     ++total_bytes_;
-    if (!consume_byte(byte, sink)) return false;
+    if (!consume_byte(static_cast<unsigned char>(bytes[i++]), sink)) return false;
   }
   return true;
 }

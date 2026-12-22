@@ -118,7 +118,27 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
   } else wire = std::make_shared<const json::Document>(std::move(std::get<json::Document>(parsed)));
   const auto root = wire->root();
   if (!root.is_object()) return fail(named_error ? ErrorKind::RemoteFailure : ErrorKind::ProtocolCorrupt, named_error ? reason::messages::remote_error_event : reason::messages::response_object_required);
-  const auto payload_type = root.get("type");
+  json::Value payload_type, root_error, root_delta, root_usage, root_id, root_model, root_role, root_index, root_content_block, root_message;
+  json::Value root_context_mgmt, root_container, root_diagnostics, root_input_tx;
+  std::size_t root_count = 0;
+  for (auto m : root.members()) {
+    ++root_count;
+    const auto k = m.key;
+    if (k == "type") payload_type = m.value;
+    else if (k == "error") root_error = m.value;
+    else if (k == "delta") root_delta = m.value;
+    else if (k == "usage") root_usage = m.value;
+    else if (k == "id") root_id = m.value;
+    else if (k == "model") root_model = m.value;
+    else if (k == "role") root_role = m.value;
+    else if (k == "index") root_index = m.value;
+    else if (k == "content_block") root_content_block = m.value;
+    else if (k == "message") root_message = m.value;
+    else if (k == "context_management") root_context_mgmt = m.value;
+    else if (k == "container") root_container = m.value;
+    else if (k == "diagnostics") root_diagnostics = m.value;
+    else if (k == "input_transformations") root_input_tx = m.value;
+  }
   std::string wire_type = named_error ? std::string(event)
       : nonempty(payload_type) ? std::string(payload_type.as_string())
       : !streaming ? "messages.buffered" : std::string(event);
@@ -128,7 +148,7 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
     if (!accumulator_.accept(RawWire{std::move(wire_type), wire}, &remote)) return false;
     return fail(remote.kind, reason::messages::remote_error_event);
   }
-  if (root.get("error").valid() || (payload_type.is_string() && payload_type.as_string() == "error")) {
+  if (root_error.valid() || (payload_type.is_string() && payload_type.as_string() == "error")) {
     // The classification takes precedence over a failure to retain the document, and carries no code there.
     const Error remote{ErrorKind::RemoteFailure, std::string(reason::messages::remote_error_response.message)};
     if (!accumulator_.accept(RawWire{std::move(wire_type), wire},
@@ -136,44 +156,74 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
     return fail(remote.kind, reason::messages::remote_error_response);
   }
   if (!emit(RawWire{std::move(wire_type), wire})) return false;
-  if (!root.get("type").is_string()) return fail(ErrorKind::ProtocolCorrupt, reason::messages::response_type_required);
-  const auto type = root.get("type").as_string();
+  if (!payload_type.is_string()) return fail(ErrorKind::ProtocolCorrupt, reason::messages::response_type_required);
+  const auto type = payload_type.as_string();
   if (!streaming) return message(root, false);
   if (event != type) return fail(ErrorKind::ProtocolCorrupt, reason::messages::event_type_mismatch);
-  if (type == "ping") { unknown(root, {"type"}); return true; }
+  if (type == "ping") { diagnostics_.unknown_properties += root_count - 1; return true; }
   if (done_) return fail(ErrorKind::ProtocolCorrupt, reason::messages::stream_event_after_stop);
   if (type == "message_start") {
-    unknown(root, {"type", "message"});
+    diagnostics_.unknown_properties += root_count - (payload_type.valid() ? 1 : 0) - (root_message.valid() ? 1 : 0);
     if (begun_) return fail(ErrorKind::ProtocolCorrupt, reason::messages::message_start_duplicate);
-    return message(root.get("message"), true);
+    return message(root_message, true);
   }
   if (type != "content_block_start" && type != "content_block_delta" && type != "content_block_stop" && type != "message_delta" && type != "message_stop") return fail(ErrorKind::Unsupported, reason::messages::event_unknown);
   if (!begun_) return fail(ErrorKind::ProtocolCorrupt, reason::messages::stream_event_before_start);
-  if (!identity(root, false)) return false;
+  const bool is_openrouter = descriptor::openrouter_gateway(descriptor_);
+  if (root_id.valid() || root_model.valid() || root_role.valid() || is_openrouter) {
+    if ((root_id.valid() && !nonempty(root_id)) || (root_model.valid() && !nonempty(root_model)) ||
+        (root_role.valid() && (!root_role.is_string() || root_role.as_string() != "assistant")))
+      return fail(ErrorKind::ProtocolCorrupt, reason::messages::identity_invalid);
+    if (begun_ && ((root_id.valid() && root_id.as_string() != generation_) || (root_model.valid() && root_model.as_string() != model_)))
+      return fail(ErrorKind::ProtocolCorrupt, reason::messages::identity_changed);
+    if (is_openrouter) {
+      switch (served::observe_upstream(descriptor_, root, upstream_, accumulator_)) {
+        case served::UpstreamSeen::Conflict: return fail(ErrorKind::ProtocolCorrupt, reason::messages::identity_changed);
+        case served::UpstreamSeen::Unusable: ++diagnostics_.unknown_properties; break;
+        case served::UpstreamSeen::Fine: break;
+      }
+    }
+  }
+  const auto upstream_key = served::upstream_key(descriptor_);
   if (type == "message_delta") {
     // Threshold compaction reports `context_management` beside the delta, not in it.
-    unknown(root, {"type", "delta", "usage", "id", "model", "context_management", descriptor_.usage_path().front(), served::upstream_key(descriptor_)});
+    unknown(root, {"type", "delta", "usage", "id", "model", "context_management", descriptor_.usage_path().front(), upstream_key});
     if (!all_blocks_closed()) return false;
     message_delta_ = true;
-    auto d = root.get("delta");
+    auto d = root_delta;
     if (!d.is_object()) return fail(ErrorKind::ProtocolCorrupt, reason::messages::message_delta_required);
-    unknown(d, {"stop_reason", "stop_sequence", "stop_details", "container", "id", "model", "role", "input_transformations", "context_management", served::upstream_key(descriptor_)});
-    if (!identity(d, false) || !metadata(d) || !metadata(root) || !usage(usage_at(root), false)) return false;
+    unknown(d, {"stop_reason", "stop_sequence", "stop_details", "container", "id", "model", "role", "input_transformations", "context_management", upstream_key});
+    if (!identity(d, false) || !metadata(d) || ((root_context_mgmt.valid() || root_container.valid() || root_diagnostics.valid() || root_input_tx.valid()) && !metadata(root)) ||
+        !usage(descriptor_.usage_path().size() == 1 && descriptor_.usage_path()[0] == "usage" ? root_usage : usage_at(root), false)) return false;
     return terminal(d);
   }
   if (type == "message_stop") {
-    unknown(root, {"type", "id", "model", served::upstream_key(descriptor_)});
+    std::size_t known_count = 1 + (root_id.valid() ? 1 : 0) + (root_model.valid() ? 1 : 0);
+    if (!upstream_key.empty() && upstream_key != "type" && upstream_key != "id" && upstream_key != "model" && root.get(upstream_key).valid()) ++known_count;
+    diagnostics_.unknown_properties += root_count - known_count;
     if (!all_blocks_closed()) return false;
     done_ = true; return true;
   }
   if (message_delta_ || stopped_) return fail(ErrorKind::ProtocolCorrupt, reason::messages::stream_content_after_delta);
-  auto index = root.get("index");
-  if (!count_value(index)) return fail(ErrorKind::ProtocolCorrupt, reason::messages::block_index_required);
-  const auto position = number(index);
+  if (!count_value(root_index)) return fail(ErrorKind::ProtocolCorrupt, reason::messages::block_index_required);
+  const auto position = number(root_index);
   if (position >= limits_.max_parts || position >= std::numeric_limits<uint32_t>::max()) return fail(ErrorKind::ResourceLimit, reason::messages::block_index_limit);
-  if (type == "content_block_start") { unknown(root, {"type", "index", "content_block", "id", "model", served::upstream_key(descriptor_)}); return block(root.get("content_block"), position, true); }
-  if (type == "content_block_delta") { unknown(root, {"type", "index", "delta", "id", "model", served::upstream_key(descriptor_)}); return delta(root.get("delta"), position); }
-  unknown(root, {"type", "index", "id", "model", served::upstream_key(descriptor_)}); return end_block(position);
+  if (type == "content_block_start") {
+    std::size_t known_count = 2 + (root_content_block.valid() ? 1 : 0) + (root_id.valid() ? 1 : 0) + (root_model.valid() ? 1 : 0);
+    if (!upstream_key.empty() && root.get(upstream_key).valid()) ++known_count;
+    diagnostics_.unknown_properties += root_count - known_count;
+    return block(root_content_block, position, true);
+  }
+  if (type == "content_block_delta") {
+    std::size_t known_count = 2 + (root_delta.valid() ? 1 : 0) + (root_id.valid() ? 1 : 0) + (root_model.valid() ? 1 : 0);
+    if (!upstream_key.empty() && root.get(upstream_key).valid()) ++known_count;
+    diagnostics_.unknown_properties += root_count - known_count;
+    return delta(root_delta, position);
+  }
+  std::size_t known_count = 2 + (root_id.valid() ? 1 : 0) + (root_model.valid() ? 1 : 0);
+  if (!upstream_key.empty() && root.get(upstream_key).valid()) ++known_count;
+  diagnostics_.unknown_properties += root_count - known_count;
+  return end_block(position);
 }
 bool Codec::identity(json::Value v, bool required) {
   auto id = v.get("id"), model = v.get("model"), role = v.get("role");
@@ -383,9 +433,22 @@ bool Codec::block(json::Value v, uint64_t index, bool streaming) {
 bool Codec::delta(json::Value v, uint64_t index) {
   auto found = blocks_.find(index);
   if (found == blocks_.end() || found->second.closed) return fail(ErrorKind::ProtocolCorrupt, reason::messages::delta_block_closed);
-  if (!v.is_object() || !nonempty(v.get("type"))) return fail(ErrorKind::ProtocolCorrupt, reason::messages::delta_type_required);
+  if (!v.is_object()) return fail(ErrorKind::ProtocolCorrupt, reason::messages::delta_type_required);
+  json::Value delta_type, delta_text, delta_thinking, delta_signature, delta_partial_json, delta_citation;
+  std::size_t delta_count = 0;
+  for (auto m : v.members()) {
+    ++delta_count;
+    const auto k = m.key;
+    if (k == "type") delta_type = m.value;
+    else if (k == "text") delta_text = m.value;
+    else if (k == "thinking") delta_thinking = m.value;
+    else if (k == "signature") delta_signature = m.value;
+    else if (k == "partial_json") delta_partial_json = m.value;
+    else if (k == "citation") delta_citation = m.value;
+  }
+  if (!nonempty(delta_type)) return fail(ErrorKind::ProtocolCorrupt, reason::messages::delta_type_required);
   auto& b = found->second;
-  auto type = v.get("type").as_string();
+  auto type = delta_type.as_string();
   if (b.kind == PartKind::Opaque && !b.kept_type.empty() && type == b.kept_type + "_delta") {
     // A kept block streams as its start, then `<type>_delta` events whose members it takes: a string member is
     // appended to the text so far (a threshold `compaction` block starts with `content: null`), any other value
@@ -408,17 +471,17 @@ bool Codec::delta(json::Value v, uint64_t index) {
     b.kept_changed = true;
     return true;
   }
-  std::string_view field;
+  json::Value text;
   DeltaChannel channel = DeltaChannel::Content;
-  if (type == "text_delta" && b.kind == PartKind::Text) field = "text";
+  if (type == "text_delta" && b.kind == PartKind::Text) text = delta_text;
   else if (type == "thinking_delta" && b.kind == PartKind::Thinking) {
     if (b.signature_started) return fail(ErrorKind::ProtocolCorrupt, reason::messages::delta_thinking_after_signature);
-    field = "thinking";
-  } else if (type == "signature_delta" && b.kind == PartKind::Thinking) { field = "signature"; channel = DeltaChannel::Signature; b.signature_started = true; }
-  else if (type == "input_json_delta" && b.kind == PartKind::ToolCall) field = "partial_json";
+    text = delta_thinking;
+  } else if (type == "signature_delta" && b.kind == PartKind::Thinking) { text = delta_signature; channel = DeltaChannel::Signature; b.signature_started = true; }
+  else if (type == "input_json_delta" && b.kind == PartKind::ToolCall) text = delta_partial_json;
   else if (type == "citations_delta" && b.kind == PartKind::Text) {
-    unknown(v, {"type", "citation"});
-    const auto citation = v.get("citation");
+    diagnostics_.unknown_properties += delta_count - 1 - (delta_citation.valid() ? 1 : 0);
+    const auto citation = delta_citation;
     if (!citation.is_object() || !nonempty(citation.get("type"))) return fail(ErrorKind::ProtocolCorrupt, reason::messages::block_citation_invalid);
     if (b.citations.size() >= limits_.max_parts) return fail(ErrorKind::ResourceLimit, reason::messages::block_citation_limit);
     b.citations.push_back(citation_of(citation));
@@ -427,8 +490,7 @@ bool Codec::delta(json::Value v, uint64_t index) {
   else if (type == "citations_delta" || type == "refusal_delta") return fail(ErrorKind::Unsupported, reason::messages::delta_unsupported);
   else if (type == "text_delta" || type == "thinking_delta" || type == "signature_delta" || type == "input_json_delta") return fail(ErrorKind::ProtocolCorrupt, reason::messages::delta_kind_mismatch);
   else return fail(ErrorKind::Unsupported, reason::messages::delta_unknown);
-  unknown(v, {"type", field});
-  auto text = v.get(field);
+  diagnostics_.unknown_properties += delta_count - 1 - (text.valid() ? 1 : 0);
   if (!text.is_string()) return fail(ErrorKind::ProtocolCorrupt, reason::messages::delta_string_required);
   if (b.kind == PartKind::ToolCall && !text.as_string().empty()) {
     if (b.initial_input) return fail(ErrorKind::ProtocolCorrupt, reason::messages::delta_tool_snapshot_mixed);

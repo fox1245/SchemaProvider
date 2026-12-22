@@ -28,6 +28,12 @@
 #include "transport/ws_transport.h"
 #include "crypto/crypto.h"
 
+#if defined(__linux__)
+#include <cerrno>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+#else
 #include <asio/bind_executor.hpp>
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
@@ -38,7 +44,7 @@
 #include <asio/posix/stream_descriptor.hpp>
 #endif
 #include <asio/steady_timer.hpp>
-#include <asio/strand.hpp>
+#endif
 
 #include <curl/curl.h>
 
@@ -144,11 +150,226 @@ std::chrono::milliseconds effective_bound(std::optional<std::chrono::millisecond
 }  // namespace
 
 struct TransportCore;
+struct TransportShard;
 
 namespace {
 
-// Splits a URL into host and port through libcurl's URL API (the same parser that will connect).
+using TimerId = std::uint64_t;
+constexpr std::size_t kMaxEasyPool = 256;
+constexpr std::size_t kMaxLiteralResolveCache = 64;
+constexpr std::size_t kInvalidActiveIdx = std::numeric_limits<std::size_t>::max();
+#if defined(__linux__)
+constexpr int kFlatFdLimit = 65536;
+#endif
+
+struct PooledEasy {
+  CURL* handle = nullptr;
+  std::string url;
+  std::string ca_file;
+  long resolved_http_version = 0;
+  bool fast_post_ready = false;
+};
+
+#if defined(__linux__)
+enum class TimerKind : std::uint8_t { Deadline, Connect, FirstByte, Idle, WsClose };
+
+// Indexed binary min-heap for per-shard timers; zero steady-state allocations.
+struct TimerHeap {
+  using Clock = std::chrono::steady_clock;
+  using TimePoint = Clock::time_point;
+
+  struct Slot {
+    TimePoint at{};
+    std::uint32_t gen = 1;
+    std::size_t pos = kInvalidPos;
+    bool active = false;
+    TimerKind kind = TimerKind::Deadline;
+    std::shared_ptr<OperationState> op;
+  };
+  static constexpr std::size_t kInvalidPos = std::numeric_limits<std::size_t>::max();
+
+  std::vector<Slot> slots;
+  std::vector<std::size_t> heap;
+  std::vector<std::size_t> free_slots;
+
+  static TimerId make_id(std::size_t idx, std::uint32_t gen) noexcept {
+    return (static_cast<TimerId>(gen) << 32) | static_cast<TimerId>(idx + 1);
+  }
+
+  bool less(std::size_t a, std::size_t b) const noexcept { return slots[a].at < slots[b].at; }
+  void swap_pos(std::size_t pa, std::size_t pb) noexcept {
+    std::swap(heap[pa], heap[pb]);
+    slots[heap[pa]].pos = pa;
+    slots[heap[pb]].pos = pb;
+  }
+  void sift_up(std::size_t p) noexcept {
+    while (p > 0) {
+      const std::size_t parent = (p - 1) / 2;
+      if (!less(heap[p], heap[parent])) break;
+      swap_pos(p, parent);
+      p = parent;
+    }
+  }
+  void sift_down(std::size_t p) noexcept {
+    const std::size_t n = heap.size();
+    for (;;) {
+      std::size_t best = p;
+      const std::size_t l = 2 * p + 1;
+      const std::size_t r = l + 1;
+      if (l < n && less(heap[l], heap[best])) best = l;
+      if (r < n && less(heap[r], heap[best])) best = r;
+      if (best == p) break;
+      swap_pos(p, best);
+      p = best;
+    }
+  }
+
+  TimerId schedule(TimePoint at, TimerKind kind, std::shared_ptr<OperationState> op) {
+    std::size_t idx = 0;
+    if (!free_slots.empty()) {
+      idx = free_slots.back();
+      free_slots.pop_back();
+    } else {
+      idx = slots.size();
+      slots.emplace_back();
+    }
+    Slot& s = slots[idx];
+    s.at = at;
+    s.kind = kind;
+    s.op = std::move(op);
+    s.active = true;
+    s.pos = heap.size();
+    heap.push_back(idx);
+    sift_up(s.pos);
+    return make_id(idx, s.gen);
+  }
+
+  std::shared_ptr<OperationState> cancel(TimerId id) noexcept {
+    std::shared_ptr<OperationState> released;
+    if (!id) return released;
+    const std::size_t idx = static_cast<std::size_t>(id & 0xFFFFFFFFULL) - 1;
+    const std::uint32_t gen = static_cast<std::uint32_t>(id >> 32);
+    if (idx >= slots.size()) return released;
+    Slot& s = slots[idx];
+    if (!s.active || s.gen != gen) return released;
+    const std::size_t p = s.pos;
+    const std::size_t last = heap.size() - 1;
+    if (p != last) swap_pos(p, last);
+    heap.pop_back();
+    if (p < heap.size()) {
+      if (p > 0 && less(heap[p], heap[(p - 1) / 2])) sift_up(p);
+      else sift_down(p);
+    }
+    s.active = false;
+    s.pos = kInvalidPos;
+    s.gen = (s.gen + 1) ? (s.gen + 1) : 1;
+    released = std::move(s.op);
+    s.op.reset();
+    free_slots.push_back(idx);
+    return released;
+  }
+
+  bool empty() const noexcept { return heap.empty(); }
+  TimePoint next_time() const noexcept { return heap.empty() ? TimePoint::max() : slots[heap.front()].at; }
+
+  bool pop_due(TimePoint now, TimerKind& out_kind, std::shared_ptr<OperationState>& out_op) noexcept {
+    if (heap.empty() || slots[heap.front()].at > now) return false;
+    const std::size_t idx = heap.front();
+    Slot& s = slots[idx];
+    const std::size_t last = heap.size() - 1;
+    if (last != 0) swap_pos(0, last);
+    heap.pop_back();
+    if (!heap.empty()) sift_down(0);
+    s.active = false;
+    s.pos = kInvalidPos;
+    s.gen = (s.gen + 1) ? (s.gen + 1) : 1;
+    out_kind = s.kind;
+    out_op = std::move(s.op);
+    s.op.reset();
+    free_slots.push_back(idx);
+    return true;
+  }
+
+  void clear() noexcept {
+    for (auto& s : slots) {
+      s.active = false;
+      s.pos = kInvalidPos;
+      s.op.reset();
+    }
+    heap.clear();
+    free_slots.clear();
+  }
+};
+#endif
+
+// Fast zero-alloc ASCII path for standard http(s)://host[:port]/... URLs; falls back to
+// libcurl's URL API for IPv6, userinfo, non-canonical ports, IDN, or malformed inputs.
 bool parse_host_port(const std::string& url, std::string& host, std::string& port, bool& https) {
+  std::string_view sv(url);
+  bool is_https = false;
+  if (sv.size() > 8 && iequals(sv.substr(0, 8), "https://")) {
+    is_https = true;
+    sv.remove_prefix(8);
+  } else if (sv.size() > 7 && iequals(sv.substr(0, 7), "http://")) {
+    sv.remove_prefix(7);
+  } else {
+    sv = {};
+  }
+  if (!sv.empty()) {
+    const auto auth_end = sv.find_first_of("/?#");
+    const std::string_view auth = sv.substr(0, auth_end);
+    bool fast_ok = !auth.empty();
+    if (fast_ok) {
+      for (unsigned char c : sv) {
+        if (c <= 0x20 || c >= 0x7f || c == '"' || c == '<' || c == '>' || c == '\\') {
+          fast_ok = false;
+          break;
+        }
+      }
+    }
+    if (fast_ok) {
+      const auto colon = auth.find(':');
+      const std::string_view h_check = colon == std::string_view::npos ? auth : auth.substr(0, colon);
+      if (h_check.empty()) fast_ok = false;
+      for (unsigned char c : h_check) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-')) {
+          fast_ok = false;
+          break;
+        }
+      }
+    }
+    if (fast_ok) {
+      const auto colon = auth.find(':');
+      if (colon == std::string_view::npos) {
+        host.assign(auth);
+        port = is_https ? "443" : "80";
+        https = is_https;
+        return true;
+      }
+      if (auth.find(':', colon + 1) == std::string_view::npos) {
+        const std::string_view h = auth.substr(0, colon);
+        const std::string_view p = auth.substr(colon + 1);
+        bool p_ok = !h.empty() && !p.empty() && p.size() <= 5 && p.front() != '0';
+        unsigned long pval = 0;
+        if (p_ok) {
+          for (char c : p) {
+            if (c < '0' || c > '9') {
+              p_ok = false;
+              break;
+            }
+            pval = pval * 10 + static_cast<unsigned long>(c - '0');
+          }
+          if (pval == 0 || pval > 65535) p_ok = false;
+        }
+        if (p_ok) {
+          host.assign(h);
+          port.assign(p);
+          https = is_https;
+          return true;
+        }
+      }
+    }
+  }
   CURLU* u = curl_url();
   if (!u) return false;
   bool ok = false;
@@ -169,6 +390,21 @@ bool parse_host_port(const std::string& url, std::string& host, std::string& por
   curl_free(scheme);
   curl_url_cleanup(u);
   return ok;
+}
+
+std::uint64_t hash_origin(const std::string& url) {
+  std::string host, port;
+  bool https = false;
+  if (!parse_host_port(url, host, port, https)) return 0;
+  std::uint64_t h = 14695981039346656037ULL;
+  auto mix = [&](unsigned char c) {
+    h ^= static_cast<std::uint64_t>(std::tolower(c));
+    h *= 1099511628211ULL;
+  };
+  for (unsigned char c : host) mix(c);
+  mix(':');
+  for (unsigned char c : port) mix(c);
+  return h;
 }
 
 bool is_ip_literal(const std::string& host) {
@@ -321,7 +557,11 @@ struct WsState {
   std::string close_reason;
   int http_status = 0;
   std::optional<Ending> ending;
+#if defined(__linux__)
+  TimerId close_timer = 0;
+#else
   std::optional<asio::steady_timer> close_timer;
+#endif
 
   std::array<unsigned char, 4> mask() {
     const std::uint32_t r = entropy();
@@ -349,23 +589,29 @@ struct OperationState {
   ~OperationState() {
     if (easy) curl_easy_cleanup(easy);  // before freeing lists libcurl may still reference
     if (hdrs) curl_slist_free_all(hdrs);
-    if (resolve_list) curl_slist_free_all(resolve_list);
+    if (owns_resolve_list && resolve_list) curl_slist_free_all(resolve_list);
     if (upload_file) std::fclose(upload_file);
   }
 
-  // immutable after construction
+  // immutable after construction / assignment before start
   std::weak_ptr<TransportCore> owner;
   HttpRequest req;
   Callbacks cb;
   const std::size_t max_head_bytes;
   const std::size_t max_trailer_bytes;
   const std::chrono::steady_clock::time_point started;
-  // Set by Transport::start; used only on the strand while the operation is active.
-  TransportCore* core = nullptr;
+  // Set by Transport::start / open_websocket; alive while owner locks.
+  TransportShard* shard = nullptr;
+  bool counted_in_flight = false;
+  std::size_t active_idx = kInvalidActiveIdx;
+  bool in_active = false;
 
-  // libcurl objects: built off-strand by setup(), strand-confined afterwards
+  // libcurl objects: built and confined on the assigned shard thread
   CURL* easy = nullptr;
   curl_slist* hdrs = nullptr;
+  bool used_fast_post = false;
+  long used_http_version = 0;
+  bool literal_resolve_applied = false;
   std::string setup_error;
   FailureKind setup_failure = FailureKind::Other;
   // A file request body (HttpRequest::file_body): the open file, the body bytes handed to libcurl, the slice's
@@ -376,14 +622,22 @@ struct OperationState {
   std::string upload_digest;
   bool upload_failed = false;
   CURLcode setup_code = CURLE_OK;
+#if defined(__linux__)
+  TimerId deadline_timer = 0;
+  const std::chrono::milliseconds connect_bound;
+  const std::chrono::milliseconds first_byte_bound;
+  const std::chrono::milliseconds idle_bound;
+  TimerId connect_timer = 0, first_byte_timer = 0, idle_timer = 0;
+#else
   std::optional<asio::steady_timer> deadline_timer;
   // Optional stall bounds (zero = disabled, or unable to expire before the deadline). Timers and
-  // flags are strand-confined once the operation is active; the *_armed flags (not the timer
+  // flags are shard-confined once the operation is active; the *_armed flags (not the timer
   // objects) tell a handler that already ran its wait whether the bound was satisfied meanwhile.
   const std::chrono::milliseconds connect_bound;
   const std::chrono::milliseconds first_byte_bound;
   const std::chrono::milliseconds idle_bound;
   std::optional<asio::steady_timer> connect_timer, first_byte_timer, idle_timer;
+#endif
   bool connect_armed = false;
   bool first_byte_armed = false;
   std::chrono::steady_clock::time_point last_activity;  // read only when idle_bound > 0
@@ -393,10 +647,10 @@ struct OperationState {
   bool finished = false;
   // A monotonic cross-thread no-op fence, not outcome/join publication. Publish
   // at finish admission so callback-driven handle teardown cannot queue another
-  // cancel after the strand already chose the sole outcome.
+  // cancel after the shard already chose the sole outcome.
   std::atomic<bool> finishing{false};
 
-  // response parsing (strand-confined; invoked from inside libcurl calls)
+  // response parsing (shard-confined; invoked from inside libcurl calls)
   ResponseHead head;
   bool head_started = false;   // inside a header block (reset after a 1xx block)
   bool response_seen = false;  // monotonic: some response status line arrived
@@ -410,7 +664,7 @@ struct OperationState {
   bool resend_refused = false;
   bool first_write_reused = false;
   bool callback_threw = false;
-  // Socket bookkeeping for pause handling (see TransportCore::read_suppressed).
+  // Socket bookkeeping for pause handling (see TransportShard::read_suppressed).
   curl_socket_t sock = CURL_SOCKET_BAD;
   bool counted_pause = false;
 
@@ -421,6 +675,7 @@ struct OperationState {
   std::string host;
   std::string port;
   bool needs_resolve = false;
+  bool owns_resolve_list = true;
   curl_slist* resolve_list = nullptr;
 
   // outcome, shared with join()
@@ -429,27 +684,14 @@ struct OperationState {
   bool done = false;
   Result result;
 
-  void setup();
+  void setup(PooledEasy pooled);
 
-  // Stall-bound bookkeeping, called from libcurl callbacks on the strand. None of them completes
-  // the operation: that is left to the timers' handlers.
+  // Stall-bound bookkeeping, called from libcurl callbacks on the shard thread.
   void note_activity() noexcept {
     if (idle_bound.count() > 0) last_activity = std::chrono::steady_clock::now();
   }
-  void note_connected() {  // the connection (TCP and TLS) is established, or was reused
-    connect_armed = false;
-    if (connect_timer) {
-      connect_timer->cancel();
-      connect_timer.reset();
-    }
-  }
-  void note_response_started() {  // the first response header line arrived
-    first_byte_armed = false;
-    if (first_byte_timer) {
-      first_byte_timer->cancel();
-      first_byte_timer.reset();
-    }
-  }
+  void note_connected();
+  void note_response_started();
 
   bool open_upload();
   bool rewind_upload();
@@ -465,21 +707,46 @@ struct OperationState {
 };
 
 // ---------------------------------------------------------------------------------------------
-// Core: owns the io_context, the strand, the CURLM and the I/O threads
+// Shards: each shard owns one thread, one CURLM, one event loop, an easy handle pool, and a
+// literal CURLOPT_RESOLVE cache. TransportCore coordinates shards and shared DNS state.
 // ---------------------------------------------------------------------------------------------
 #ifdef _WIN32
 constexpr std::chrono::milliseconds kWritePollInitial{2};
 constexpr std::chrono::milliseconds kWritePollMax{16};
 #endif
 
-struct TransportCore : std::enable_shared_from_this<TransportCore> {
-  using Strand = asio::strand<asio::io_context::executor_type>;
+thread_local TransportShard* t_current_shard = nullptr;
 
+struct TransportShard {
+#if defined(__linux__)
+  struct SockSlot {
+    curl_socket_t fd = CURL_SOCKET_BAD;
+    std::uint32_t registered = 0;
+    bool active = false;
+    bool in_epoll = false;
+    bool want_read = false;
+    bool want_write = false;
+    bool removed = false;
+    OperationState* ws_owner = nullptr;
+    OperationState* owner = nullptr;
+    void release_quiet(int epoll_fd) noexcept {
+      if (in_epoll && epoll_fd >= 0) {
+        (void)::epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
+        in_epoll = false;
+        registered = 0;
+      }
+    }
+  };
+  struct ShardCmd {
+    enum class Kind : std::uint8_t { Begin, Cancel, Resume, Fn };
+    Kind kind = Kind::Fn;
+    std::shared_ptr<OperationState> op;
+    std::function<void()> fn;
+  };
+#else
   struct SockWatch {
-#ifdef _WIN32
+#if defined(_WIN32)
     SockWatch(asio::io_context& ctx, curl_socket_t s) : event(ctx), write_poll(ctx), fd(s) {
-      // A private manual-reset event is interoperable with WSAEventSelect. Asio owns only
-      // this HANDLE, so cancellation/destruction cannot close libcurl's SOCKET.
       HANDLE native = CreateEventW(nullptr, TRUE, FALSE, nullptr);
       if (!native)
         throw asio::system_error(asio::error_code(GetLastError(), asio::error::get_system_category()),
@@ -494,8 +761,6 @@ struct TransportCore : std::enable_shared_from_this<TransportCore> {
     ~SockWatch() { release_quiet(); }
     void release_quiet() noexcept {
       if (selected_events != 0) {
-        // REMOVE may arrive after libcurl closed the socket. Ignore that error, and never
-        // repeat this socket operation from a delayed handler or destructor after reuse.
         WSAEventSelect(fd, nullptr, 0);
         selected_events = 0;
       }
@@ -504,10 +769,9 @@ struct TransportCore : std::enable_shared_from_this<TransportCore> {
       } catch (...) {
       }
       asio::error_code ignored;
-      event.close(ignored);  // unregisters the native wait and closes only the event HANDLE
+      event.close(ignored);
     }
     asio::windows::object_handle event;
-    // Bounded fallback while a write wait is pending; see TransportCore::poll_write_readiness.
     asio::steady_timer write_poll;
     std::chrono::milliseconds write_poll_delay{0};
     long selected_events = 0;
@@ -519,7 +783,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore> {
     ~SockWatch() { release_quiet(); }
     void release_quiet() noexcept {
       try {
-        if (desc.is_open()) (void)desc.release();  // never close: libcurl owns the descriptor
+        if (desc.is_open()) (void)desc.release();
       } catch (...) {
       }
     }
@@ -531,66 +795,86 @@ struct TransportCore : std::enable_shared_from_this<TransportCore> {
     bool want_read = false;
     bool want_write = false;
     bool removed = false;
-    // The WebSocket session that drives this socket after its connect-only transfer; libcurl's
-    // own interest in it is then ignored.
     OperationState* ws_owner = nullptr;
   };
-
-  explicit TransportCore(TransportOptions options)
-      : opts(std::move(options)),
-        strand(asio::make_strand(ctx)),
-        guard(asio::make_work_guard(ctx)),
-        timer(ctx) {}
-
-#ifdef _WIN32
-  // Declared before ctx so cleanup occurs after every Asio service and borrowed socket watch.
-  std::shared_ptr<WinsockRuntime> winsock_runtime = std::make_shared<WinsockRuntime>();
 #endif
-  TransportOptions opts;
-  asio::io_context ctx;
-  Strand strand;
-  asio::executor_work_guard<asio::io_context::executor_type> guard;
-  std::vector<std::thread> threads;
 
-  // strand-confined
-  CURLM* multi = nullptr;
-  bool ipv6_resolve_hosts = false;  // CURLOPT_RESOLVE accepts an IPv6 HOST starting in curl 8.13.
+  explicit TransportShard(TransportCore* owner)
+      : core(owner)
+#if !defined(__linux__)
+        , ctx(1), guard(asio::make_work_guard(ctx)), timer(ctx)
+#endif
+  {}
+
+  TransportCore* core = nullptr;
+  std::atomic<std::size_t> in_flight{0};
+  std::thread thread;
+
+#if defined(__linux__)
+  int epoll_fd = -1;
+  int wake_fd = -1;
+  std::mutex post_mu;
+  std::vector<ShardCmd> post_q;
+  std::vector<ShardCmd> drain_q;
+  bool wake_pending = false;
+  bool accepting_posts = true;
+  bool in_drain_batch = false;
+  TimerHeap timers;
+  std::chrono::steady_clock::time_point curl_timeout_at = std::chrono::steady_clock::time_point::max();
+  std::vector<SockSlot> sock_slots;
+  std::unordered_map<curl_socket_t, SockSlot> sock_overflow;
+#else
+  asio::io_context ctx;
+  asio::executor_work_guard<asio::io_context::executor_type> guard;
   asio::steady_timer timer;
-  enum class TimerMode { Inactive, Immediate, Delayed };
-  TimerMode timer_mode = TimerMode::Inactive;
   std::uint64_t timer_generation = 0;
   bool timeout_posted = false;
+  std::unordered_map<curl_socket_t, std::shared_ptr<SockWatch>> socks;
+  std::unordered_map<curl_socket_t, OperationState*> sock_owner;
+#endif
+
+  // shard-thread confined
+  CURLM* multi = nullptr;
+  bool ipv6_resolve_hosts = false;
+  enum class TimerMode { Inactive, Immediate, Delayed };
+  TimerMode timer_mode = TimerMode::Inactive;
   bool defer_start_kick = false;
   bool stopped = false;
-  std::unordered_map<curl_socket_t, std::shared_ptr<SockWatch>> socks;
-  std::unordered_map<OperationState*, std::shared_ptr<OperationState>> active;
-  // libcurl 8.5 keeps asking for read readiness on a connected socket even when its transfer is
-  // paused, and it reads and buffers (up to DYN_PAUSE_BUFFER) whenever the application reports
-  // readability on it. TCP backpressure therefore needs the application to stop reporting
-  // readability for the socket of a paused transfer. That is only safe when the socket carries
-  // exactly one transfer, i.e. HTTP/1.x. HTTP/2 and HTTP/3 paused streams share their
-  // connection with live siblings, so their read readiness must remain enabled.
-  // libcurl's stream flow-control windows bound retained data (curl_easy_pause).
+  std::vector<std::shared_ptr<OperationState>> active_list;
   std::unordered_set<curl_socket_t> paused_h1_socks;
-  // Name resolution: single-flight per host, TTL cache, bounded resolver threads.
-  struct DnsEntry {
-    std::vector<std::string> addrs;
-    std::chrono::steady_clock::time_point expires;
-  };
-  std::shared_ptr<ResolverPool> resolver;
-  std::unordered_map<std::string, DnsEntry> dns_cache;
-  struct PendingLookup {
-    bool in_flight = false;  // a resolver job for this host is running
-    std::vector<std::shared_ptr<OperationState>> waiters;
-  };
-  std::unordered_map<std::string, PendingLookup> dns_pending;
-  // The operation whose socket callback last named a descriptor; cleared on REMOVE and in finish().
-  std::unordered_map<curl_socket_t, OperationState*> sock_owner;
+  std::vector<PooledEasy> easy_pool;
+  std::unordered_map<std::string, curl_slist*> literal_resolve_cache;
+  std::unordered_set<std::string> seeded_literals;
+  std::string last_seeded_host;
+  std::string last_seeded_port;
 
-  void init();
+  void add_active(const std::shared_ptr<OperationState>& op);
+  void erase_active(OperationState* op) noexcept;
+  bool is_literal_seeded(const std::string& host, const std::string& port) const noexcept;
+  void note_literal_seeded(const std::string& host, const std::string& port);
+
+  void init(long max_host_connections, std::size_t max_connects);
+  void post(std::function<void()> fn);
+#if defined(__linux__)
+  void post_cmd(ShardCmd cmd);
+  void drain_posted();
+  void run_loop();
+  void arm_timer(TimerId& id, std::chrono::steady_clock::time_point at, TimerKind kind,
+                 const std::shared_ptr<OperationState>& op);
+  void cancel_timer(TimerId& id) noexcept;
+  void dispatch_timer(TimerKind kind, const std::shared_ptr<OperationState>& op);
+  SockSlot* find_sock(curl_socket_t s) noexcept;
+  const SockSlot* find_sock(curl_socket_t s) const noexcept;
+  SockSlot& get_or_create_sock(curl_socket_t s);
+  void erase_sock(curl_socket_t s) noexcept;
+  void arm_fd(curl_socket_t s);
+  void on_socket_event_fd(curl_socket_t s, int flags);
+#else
+  void arm(const std::shared_ptr<SockWatch>& w);
+  void on_socket_event(const std::shared_ptr<SockWatch>& w, int flags);
+#endif
   void add_to_multi(const std::shared_ptr<OperationState>& op);
-  void lookup(const std::shared_ptr<OperationState>& op);
-  void on_resolved(const std::string& host, std::vector<std::string> addrs);
+  void apply_literal_and_add(const std::shared_ptr<OperationState>& op);
   void apply_addrs_and_add(const std::shared_ptr<OperationState>& op, std::span<const std::string> addrs);
   void begin(const std::shared_ptr<OperationState>& op);
   void finish(std::shared_ptr<OperationState> op, Status status, FailureKind failure, CURLcode code,
@@ -603,8 +887,6 @@ struct TransportCore : std::enable_shared_from_this<TransportCore> {
   void on_idle_expired(const std::shared_ptr<OperationState>& op);
   void set_timer(long ms);
   void on_socket(CURL* easy, curl_socket_t s, int what);
-  void arm(const std::shared_ptr<SockWatch>& w);
-  void on_socket_event(const std::shared_ptr<SockWatch>& w, int flags);
 #ifdef _WIN32
   bool watch_failure_pending = false;
   void fail_watches_later();
@@ -616,9 +898,13 @@ struct TransportCore : std::enable_shared_from_this<TransportCore> {
   void rearm_socket(curl_socket_t s);
   void shutdown();
 
-  // WebSocket sessions (ws_transport.h), all on the strand.
+  // WebSocket sessions (ws_transport.h), confined to the shard thread.
   void ws_connected(const std::shared_ptr<OperationState>& op);
+#if defined(__linux__)
+  void ws_ready(curl_socket_t s, int flags);
+#else
   void ws_ready(const std::shared_ptr<SockWatch>& w, int flags);
+#endif
   void ws_interest(const std::shared_ptr<OperationState>& op);
   void ws_flush(const std::shared_ptr<OperationState>& op);
   void ws_read(const std::shared_ptr<OperationState>& op);
@@ -632,30 +918,98 @@ struct TransportCore : std::enable_shared_from_this<TransportCore> {
 
   static int socket_cb(CURL* easy, curl_socket_t s, int what, void* userp, void*) {
 #ifdef _WIN32
-    auto* self = static_cast<TransportCore*>(userp);
+    auto* self = static_cast<TransportShard*>(userp);
     try {
       self->on_socket(easy, s, what);
     } catch (...) {
-      // Native event allocation/registration failures must not escape a C callback or
-      // leave an unmonitored transfer waiting for peer progress.
       self->fail_watches_later();
     }
 #else
-    static_cast<TransportCore*>(userp)->on_socket(easy, s, what);
+    static_cast<TransportShard*>(userp)->on_socket(easy, s, what);
 #endif
     return 0;
   }
   static int timer_cb(CURLM*, long ms, void* userp) {
-    static_cast<TransportCore*>(userp)->set_timer(ms);
+    static_cast<TransportShard*>(userp)->set_timer(ms);
     return 0;
   }
 };
 
+struct TransportCore : std::enable_shared_from_this<TransportCore> {
+  explicit TransportCore(TransportOptions options) : opts(std::move(options)) {}
+
+#ifdef _WIN32
+  std::shared_ptr<WinsockRuntime> winsock_runtime = std::make_shared<WinsockRuntime>();
+#endif
+  TransportOptions opts;
+  std::shared_ptr<ResolverPool> resolver;
+  std::vector<std::shared_ptr<TransportShard>> shards;
+  unsigned http1_shards = 1;
+  std::mutex pick_mu;
+
+  // Shared DNS single-flight & TTL cache (untouched by IP literals).
+  struct DnsEntry {
+    std::vector<std::string> addrs;
+    std::chrono::steady_clock::time_point expires;
+  };
+  struct PendingLookup {
+    bool in_flight = false;
+    std::vector<std::shared_ptr<OperationState>> waiters;
+  };
+  std::mutex dns_mu;
+  std::unordered_map<std::string, DnsEntry> dns_cache;
+  std::unordered_map<std::string, PendingLookup> dns_pending;
+
+  void init();
+  TransportShard* pick_shard(const std::string& url, HttpVersion version, bool is_ws);
+  void lookup(const std::shared_ptr<OperationState>& op);
+  void on_resolved(const std::string& host, std::vector<std::string> addrs);
+  void erase_dns_waiter(const std::shared_ptr<OperationState>& op);
+  void shutdown();
+};
+
+void OperationState::note_connected() {
+  connect_armed = false;
+#if defined(__linux__)
+  if (shard && connect_timer) shard->cancel_timer(connect_timer);
+#else
+  if (connect_timer) {
+    connect_timer->cancel();
+    connect_timer.reset();
+  }
+#endif
+}
+
+void OperationState::note_response_started() {
+  first_byte_armed = false;
+#if defined(__linux__)
+  if (shard && first_byte_timer) shard->cancel_timer(first_byte_timer);
+#else
+  if (first_byte_timer) {
+    first_byte_timer->cancel();
+    first_byte_timer.reset();
+  }
+#endif
+}
+
 // ---------------------------------------------------------------------------------------------
 // OperationState: libcurl setup and callbacks
 // ---------------------------------------------------------------------------------------------
-void OperationState::setup() {
-  easy = curl_easy_init();
+void OperationState::setup(PooledEasy pooled) {
+  if (!setup_error.empty()) return;
+  used_fast_post = false;
+  used_http_version = 0;
+  literal_resolve_applied = false;
+  const bool qualifies_fast_post = !ws && !req.file_body && idle_bound.count() == 0 &&
+      req.http_version != HttpVersion::Http3Only && iequals(req.method, "POST");
+  bool reuse_fast = pooled.handle && pooled.fast_post_ready && qualifies_fast_post &&
+      (pooled.ca_file.empty() == req.ca_file.empty());
+  if (pooled.handle) {
+    easy = pooled.handle;
+    if (!reuse_fast && pooled.fast_post_ready) curl_easy_reset(easy);
+  } else {
+    easy = curl_easy_init();
+  }
   if (!easy) {
     setup_error = "curl_easy_init failed";
     return;
@@ -666,12 +1020,74 @@ void OperationState::setup() {
     if (rc != CURLE_OK) setup_error = std::string("curl_easy_setopt failed: ") + curl_easy_strerror(rc);
   };
 
-  set(CURLOPT_URL, req.url.c_str());
   bool https = false;
-  if (setup_error.empty()) {
-    if (!parse_host_port(req.url, host, port, https)) setup_error = "invalid URL";
-    else needs_resolve = !is_ip_literal(host);
+  if (!parse_host_port(req.url, host, port, https)) {
+    setup_error = "invalid URL";
+    return;
   }
+  needs_resolve = !is_ip_literal(host);
+
+  if (reuse_fast) {
+    const auto features = curl_version_info(CURLVERSION_NOW)->features;
+    const long normal_http = (features & CURL_VERSION_HTTP2) ? CURL_HTTP_VERSION_2TLS : CURL_HTTP_VERSION_1_1;
+    long target_http = normal_http;
+    switch (req.http_version) {
+      case HttpVersion::Auto: target_http = normal_http; break;
+      case HttpVersion::Http1_1: target_http = static_cast<long>(CURL_HTTP_VERSION_1_1); break;
+      case HttpVersion::Http2PriorKnowledge:
+        target_http = static_cast<long>(CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE);
+        break;
+      case HttpVersion::Http3Preferred:
+        target_http = https && (features & CURL_VERSION_HTTP3) ? static_cast<long>(CURL_HTTP_VERSION_3) : normal_http;
+        break;
+      case HttpVersion::Http3Only: break;
+    }
+    if (req.url != pooled.url) set(CURLOPT_URL, req.url.c_str());
+    if (req.ca_file != pooled.ca_file) set(CURLOPT_CAINFO, req.ca_file.c_str());
+    if (target_http != pooled.resolved_http_version) set(CURLOPT_HTTP_VERSION, target_http);
+    set(CURLOPT_PRIVATE, static_cast<void*>(this));
+    set(CURLOPT_HEADERDATA, static_cast<void*>(this));
+    set(CURLOPT_WRITEDATA, static_cast<void*>(this));
+    set(CURLOPT_PREREQDATA, static_cast<void*>(this));
+    set(CURLOPT_POSTFIELDS, req.body.data());
+    set(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(req.body.size()));
+    std::string line;
+    line.reserve(128);
+    unsigned seen = 0;
+    for (const Header& h : req.headers) {
+      if (iequals(h.name, "Accept")) seen |= 1u;
+      else if (iequals(h.name, "User-Agent")) seen |= 2u;
+      else if (iequals(h.name, "Expect")) seen |= 4u;
+      else if (iequals(h.name, "Content-Type")) seen |= 8u;
+      line.clear();
+      line.append(h.name);
+      if (h.value.empty()) {
+        line.push_back(';');
+      } else {
+        line.append(": ");
+        line.append(h.value);
+      }
+      curl_slist* next = curl_slist_append(hdrs, line.c_str());
+      if (!next) { setup_error = "curl_slist_append failed"; return; }
+      hdrs = next;
+    }
+    static constexpr std::pair<const char*, unsigned> kSuppressed[] = {
+        {"Accept:", 1u}, {"User-Agent:", 2u}, {"Expect:", 4u}, {"Content-Type:", 8u}};
+    for (const auto& [suppressed, bit] : kSuppressed) {
+      if (seen & bit) continue;
+      curl_slist* next = curl_slist_append(hdrs, suppressed);
+      if (!next) { setup_error = "curl_slist_append failed"; return; }
+      hdrs = next;
+    }
+    set(CURLOPT_HTTPHEADER, hdrs);
+    if (setup_error.empty()) {
+      used_fast_post = true;
+      used_http_version = target_http;
+    }
+    return;
+  }
+
+  set(CURLOPT_URL, req.url.c_str());
   set(CURLOPT_PROTOCOLS_STR, "http,https");
   // Never negotiate anything older than TLS 1.2, whatever the libcurl build or TLS backend
   // (OpenSSL, Schannel, Secure Transport) would allow by default.
@@ -710,17 +1126,24 @@ void OperationState::setup() {
 
   const auto features = curl_version_info(CURLVERSION_NOW)->features;
   const long normal_http = (features & CURL_VERSION_HTTP2) ? CURL_HTTP_VERSION_2TLS : CURL_HTTP_VERSION_1_1;
+  long resolved_http = normal_http;
   switch (req.http_version) {
     case HttpVersion::Auto:
-      set(CURLOPT_HTTP_VERSION, normal_http);
+      resolved_http = normal_http;
+      set(CURLOPT_HTTP_VERSION, resolved_http);
       break;
-    case HttpVersion::Http1_1: set(CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1)); break;
+    case HttpVersion::Http1_1:
+      resolved_http = static_cast<long>(CURL_HTTP_VERSION_1_1);
+      set(CURLOPT_HTTP_VERSION, resolved_http);
+      break;
     case HttpVersion::Http2PriorKnowledge:
-      set(CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE));
+      resolved_http = static_cast<long>(CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE);
+      set(CURLOPT_HTTP_VERSION, resolved_http);
       break;
     case HttpVersion::Http3Preferred:
-      set(CURLOPT_HTTP_VERSION, https && (features & CURL_VERSION_HTTP3)
-                                   ? static_cast<long>(CURL_HTTP_VERSION_3) : normal_http);
+      resolved_http = https && (features & CURL_VERSION_HTTP3)
+                          ? static_cast<long>(CURL_HTTP_VERSION_3) : normal_http;
+      set(CURLOPT_HTTP_VERSION, resolved_http);
       break;
     case HttpVersion::Http3Only:
       if (!https || !(features & CURL_VERSION_HTTP3)) {
@@ -776,13 +1199,23 @@ void OperationState::setup() {
 
   // Caller headers verbatim; suppress libcurl's own defaults unless the caller set them, so the
   // wire request is exactly what the layer above asked for.
-  auto has_header = [&](std::string_view name) {
-    return std::any_of(req.headers.begin(), req.headers.end(),
-                       [&](const Header& h) { return iequals(h.name, name); });
-  };
+  std::string line;
+  line.reserve(128);
+  unsigned seen = 0;  // 1:Accept, 2:User-Agent, 4:Expect, 8:Content-Type
   for (const Header& h : req.headers) {
+    if (iequals(h.name, "Accept")) seen |= 1u;
+    else if (iequals(h.name, "User-Agent")) seen |= 2u;
+    else if (iequals(h.name, "Expect")) seen |= 4u;
+    else if (iequals(h.name, "Content-Type")) seen |= 8u;
     // A colon with no value suppresses a header in libcurl; a semicolon sends it empty.
-    const std::string line = h.value.empty() ? h.name + ";" : h.name + ": " + h.value;
+    line.clear();
+    line.append(h.name);
+    if (h.value.empty()) {
+      line.push_back(';');
+    } else {
+      line.append(": ");
+      line.append(h.value);
+    }
     curl_slist* next = curl_slist_append(hdrs, line.c_str());
     if (!next) {
       setup_error = "curl_slist_append failed";
@@ -790,11 +1223,12 @@ void OperationState::setup() {
     }
     hdrs = next;
   }
-  for (const char* suppressed : {"Accept", "User-Agent", "Expect", "Content-Type"}) {
-    if (has_header(suppressed)) continue;
-    if (iequals(suppressed, "Content-Type") && !sends_body_fields) continue;
-    const std::string line = std::string(suppressed) + ":";
-    curl_slist* next = curl_slist_append(hdrs, line.c_str());
+  static constexpr std::pair<const char*, unsigned> kSuppressed[] = {
+      {"Accept:", 1u}, {"User-Agent:", 2u}, {"Expect:", 4u}, {"Content-Type:", 8u}};
+  for (const auto& [suppressed, bit] : kSuppressed) {
+    if (seen & bit) continue;
+    if (bit == 8u && !sends_body_fields) continue;
+    curl_slist* next = curl_slist_append(hdrs, suppressed);
     if (!next) {
       setup_error = "curl_slist_append failed";
       return;
@@ -802,6 +1236,10 @@ void OperationState::setup() {
     hdrs = next;
   }
   set(CURLOPT_HTTPHEADER, hdrs);
+  if (setup_error.empty() && qualifies_fast_post) {
+    used_fast_post = true;
+    used_http_version = resolved_http;
+  }
 }
 
 namespace {
@@ -815,16 +1253,21 @@ BodyFraming derive_framing(const ResponseHead& head, bool head_request) {
     return BodyFraming::Stream;
   if (head_request || head.status == 204 || head.status == 304) return BodyFraming::None;
 
-  bool te_present = false;
-  std::string te;  // every Transfer-Encoding value in order, comma separated
+  std::size_t te_count = 0;
+  std::string_view te_first;
+  std::string te;  // populated only if multiple Transfer-Encoding headers appear
   bool cl_seen = false;
   bool cl_valid = true;
-  std::string cl_first;
+  std::string_view cl_first;
   for (const Header& h : head.headers) {
     if (h.name == "transfer-encoding") {
-      te_present = true;
-      if (!te.empty()) te += ',';
-      te += lower(h.value);
+      ++te_count;
+      if (te_count == 1) te_first = h.value;
+      else {
+        if (te_count == 2) { te = lower(te_first); }
+        te += ',';
+        te += lower(h.value);
+      }
     } else if (h.name == "content-length") {
       cl_seen = true;
       std::size_t pos = 0;
@@ -835,14 +1278,19 @@ BodyFraming derive_framing(const ResponseHead& head, bool head_request) {
         const bool digits = !item.empty() && item.size() <= 18 &&
                             std::all_of(item.begin(), item.end(), [](char c) { return c >= '0' && c <= '9'; });
         if (!digits) cl_valid = false;
-        else if (cl_first.empty()) cl_first = std::string(item);
+        else if (cl_first.empty()) cl_first = item;
         else if (cl_first != item) cl_valid = false;
         if (comma == std::string::npos) break;
         pos = comma + 1;
       }
     }
   }
-  if (te_present) {
+  if (te_count == 1) {
+    const std::size_t comma = te_first.rfind(',');
+    const std::string_view last = trim(te_first.substr(comma == std::string::npos ? 0 : comma + 1));
+    return iequals(last, "chunked") ? BodyFraming::Chunked : BodyFraming::CloseDelimited;
+  }
+  if (te_count > 1) {
     const std::size_t comma = te.rfind(',');
     const std::string_view last = trim(std::string_view(te).substr(comma == std::string::npos ? 0 : comma + 1));
     return last == "chunked" ? BodyFraming::Chunked : BodyFraming::CloseDelimited;
@@ -966,6 +1414,7 @@ std::size_t OperationState::header_cb(char* buf, std::size_t size, std::size_t n
 
   if (!continuation && line.substr(0, 5) == "HTTP/") {
     op->head = ResponseHead{};
+    op->head.headers.reserve(8);
     op->head_started = true;
     op->response_seen = true;
     const auto space = line.find(' ');
@@ -1030,7 +1479,7 @@ std::size_t OperationState::write_cb(char* ptr, std::size_t size, std::size_t n,
     return CURL_WRITEFUNC_ERROR;
   }
   op->paused = true;  // not consumed: libcurl keeps the bytes and stops reading this transfer
-  if (op->core) op->core->note_pause(*op);
+  if (op->shard) op->shard->note_pause(*op);
   return CURL_WRITEFUNC_PAUSE;
 }
 
@@ -1062,72 +1511,433 @@ int OperationState::prereq_cb(void* ud, char*, char*, int, int) {
   long connects = 1;
   curl_easy_getinfo(op->easy, CURLINFO_NUM_CONNECTS, &connects);  // 0: the connection already existed
   op->first_write_reused = (connects == 0);
+  if (op->literal_resolve_applied && op->shard)
+    op->shard->note_literal_seeded(op->host, op->port);
   return CURL_PREREQFUNC_OK;
 }
 
 // ---------------------------------------------------------------------------------------------
-// Core
+// Core & Shards
 // ---------------------------------------------------------------------------------------------
+void TransportShard::init(long max_host_connections, std::size_t max_connects) {
+  const curl_version_info_data* info = curl_version_info(CURLVERSION_NOW);
+  ipv6_resolve_hosts = info->version_num >= 0x080D00;
+  multi = curl_multi_init();
+  if (!multi) throw std::runtime_error("curl_multi_init failed");
+  curl_multi_setopt(multi, CURLMOPT_SOCKETFUNCTION, &TransportShard::socket_cb);
+  curl_multi_setopt(multi, CURLMOPT_SOCKETDATA, this);
+  curl_multi_setopt(multi, CURLMOPT_TIMERFUNCTION, &TransportShard::timer_cb);
+  curl_multi_setopt(multi, CURLMOPT_TIMERDATA, this);
+  curl_multi_setopt(multi, CURLMOPT_PIPELINING, static_cast<long>(CURLPIPE_MULTIPLEX));
+  if (max_host_connections > 0)
+    curl_multi_setopt(multi, CURLMOPT_MAX_HOST_CONNECTIONS, max_host_connections);
+  constexpr std::size_t largest = std::min<unsigned long long>(std::numeric_limits<long>::max(),
+                                                             std::numeric_limits<unsigned>::max());
+  curl_multi_setopt(multi, CURLMOPT_MAXCONNECTS, static_cast<long>(std::min<std::size_t>(max_connects, largest)));
+#if defined(__linux__)
+  epoll_fd = ::epoll_create1(EPOLL_CLOEXEC);
+  if (epoll_fd < 0) {
+    curl_multi_cleanup(multi);
+    multi = nullptr;
+    throw std::runtime_error("epoll_create1 failed");
+  }
+  wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (wake_fd < 0) {
+    ::close(epoll_fd);
+    epoll_fd = -1;
+    curl_multi_cleanup(multi);
+    multi = nullptr;
+    throw std::runtime_error("eventfd failed");
+  }
+  epoll_event ev{};
+  ev.events = EPOLLIN;
+  ev.data.fd = wake_fd;
+  if (::epoll_ctl(epoll_fd, EPOLL_CTL_ADD, wake_fd, &ev) != 0) {
+    ::close(wake_fd);
+    wake_fd = -1;
+    ::close(epoll_fd);
+    epoll_fd = -1;
+    curl_multi_cleanup(multi);
+    multi = nullptr;
+    throw std::runtime_error("epoll_ctl(wake_fd) failed");
+  }
+  try {
+    thread = std::thread([this] {
+      detail::mark_io_thread();
+      t_current_shard = this;
+      run_loop();
+      t_current_shard = nullptr;
+    });
+  } catch (...) {
+    ::close(wake_fd);
+    wake_fd = -1;
+    ::close(epoll_fd);
+    epoll_fd = -1;
+    curl_multi_cleanup(multi);
+    multi = nullptr;
+    throw;
+  }
+#else
+  try {
+    thread = std::thread([this] {
+      detail::mark_io_thread();
+      t_current_shard = this;
+      ctx.run();
+      t_current_shard = nullptr;
+    });
+  } catch (...) {
+    stopped = true;
+    guard.reset();
+    ctx.stop();
+    curl_multi_cleanup(multi);
+    multi = nullptr;
+    throw;
+  }
+#endif
+}
+
+void TransportShard::add_active(const std::shared_ptr<OperationState>& op) {
+  if (op->in_active) return;
+  op->active_idx = active_list.size();
+  op->in_active = true;
+  active_list.push_back(op);
+}
+
+void TransportShard::erase_active(OperationState* op) noexcept {
+  if (!op->in_active) return;
+  const std::size_t idx = op->active_idx;
+  const std::size_t last = active_list.size() - 1;
+  if (idx != last) {
+    active_list[idx] = std::move(active_list[last]);
+    active_list[idx]->active_idx = idx;
+  }
+  active_list.pop_back();
+  op->in_active = false;
+  op->active_idx = kInvalidActiveIdx;
+}
+
+bool TransportShard::is_literal_seeded(const std::string& host, const std::string& port) const noexcept {
+  if (host == last_seeded_host && port == last_seeded_port) return true;
+  if (seeded_literals.empty()) return false;
+  std::string key;
+  key.reserve(host.size() + port.size() + 1);
+  key.append(host);
+  key.push_back(':');
+  key.append(port);
+  return seeded_literals.find(key) != seeded_literals.end();
+}
+
+void TransportShard::note_literal_seeded(const std::string& host, const std::string& port) {
+  if (host == last_seeded_host && port == last_seeded_port) return;
+  last_seeded_host = host;
+  last_seeded_port = port;
+  std::string key;
+  key.reserve(host.size() + port.size() + 1);
+  key.append(host);
+  key.push_back(':');
+  key.append(port);
+  if (seeded_literals.size() < kMaxLiteralResolveCache) seeded_literals.insert(std::move(key));
+}
+
+void TransportShard::post(std::function<void()> fn) {
+#if defined(__linux__)
+  post_cmd(ShardCmd{ShardCmd::Kind::Fn, {}, std::move(fn)});
+#else
+  asio::post(ctx, std::move(fn));
+#endif
+}
+
+#if defined(__linux__)
+void TransportShard::post_cmd(ShardCmd cmd) {
+  std::lock_guard lock(post_mu);
+  if (!accepting_posts) return;
+  post_q.push_back(std::move(cmd));
+  if (!wake_pending && t_current_shard != this && wake_fd >= 0) {
+    wake_pending = true;
+    const std::uint64_t one = 1;
+    ssize_t n;
+    do {
+      n = ::write(wake_fd, &one, sizeof(one));
+    } while (n < 0 && errno == EINTR);
+  }
+}
+
+void TransportShard::drain_posted() {
+  {
+    std::lock_guard lock(post_mu);
+    wake_pending = false;
+    drain_q.swap(post_q);
+  }
+  in_drain_batch = true;
+  struct ResetBatch {
+    bool& flag;
+    ~ResetBatch() { flag = false; }
+  } reset{in_drain_batch};
+  for (auto& cmd : drain_q) {
+    switch (cmd.kind) {
+      case ShardCmd::Kind::Begin:
+        begin(cmd.op);
+        break;
+      case ShardCmd::Kind::Cancel:
+        finish(std::move(cmd.op), Status::Cancelled, FailureKind::None, CURLE_OK, "cancelled");
+        break;
+      case ShardCmd::Kind::Resume:
+        resume(cmd.op);
+        break;
+      case ShardCmd::Kind::Fn:
+        if (cmd.fn) cmd.fn();
+        break;
+    }
+    cmd.op.reset();
+    cmd.fn = nullptr;
+  }
+  drain_q.clear();
+}
+
+void TransportShard::arm_timer(TimerId& id, std::chrono::steady_clock::time_point at, TimerKind kind,
+                               const std::shared_ptr<OperationState>& op) {
+  cancel_timer(id);
+  id = timers.schedule(at, kind, op);
+}
+
+void TransportShard::cancel_timer(TimerId& id) noexcept {
+  if (!id) return;
+  auto released = timers.cancel(id);
+  id = 0;
+  (void)released;
+}
+
+void TransportShard::dispatch_timer(TimerKind kind, const std::shared_ptr<OperationState>& op) {
+  if (!op || op->finished) return;
+  switch (kind) {
+    case TimerKind::Deadline:
+      finish(op, Status::DeadlineExceeded, FailureKind::None, CURLE_OK, "deadline exceeded");
+      break;
+    case TimerKind::Connect:
+      if (op->connect_armed)
+        finish(op, Status::Failed, FailureKind::ConnectTimeout, CURLE_OPERATION_TIMEDOUT, "connect timeout");
+      break;
+    case TimerKind::FirstByte:
+      if (op->first_byte_armed)
+        finish(op, Status::Failed, FailureKind::FirstByteTimeout, CURLE_OPERATION_TIMEDOUT, "first byte timeout");
+      break;
+    case TimerKind::Idle:
+      on_idle_expired(op);
+      break;
+    case TimerKind::WsClose:
+      if (op->ws) {
+        const auto& state = *op->ws;
+        if (state.received_close || state.ending) ws_end(op);
+        else
+          finish(op, Status::Failed, FailureKind::Receive, CURLE_OPERATION_TIMEDOUT,
+                 "the server did not answer the Close frame");
+      }
+      break;
+  }
+}
+
+TransportShard::SockSlot* TransportShard::find_sock(curl_socket_t s) noexcept {
+  if (s >= 0 && s < kFlatFdLimit) {
+    if (static_cast<std::size_t>(s) < sock_slots.size() && sock_slots[s].active) return &sock_slots[s];
+    return nullptr;
+  }
+  auto it = sock_overflow.find(s);
+  return it != sock_overflow.end() ? &it->second : nullptr;
+}
+
+const TransportShard::SockSlot* TransportShard::find_sock(curl_socket_t s) const noexcept {
+  if (s >= 0 && s < kFlatFdLimit) {
+    if (static_cast<std::size_t>(s) < sock_slots.size() && sock_slots[s].active) return &sock_slots[s];
+    return nullptr;
+  }
+  auto it = sock_overflow.find(s);
+  return it != sock_overflow.end() ? &it->second : nullptr;
+}
+
+TransportShard::SockSlot& TransportShard::get_or_create_sock(curl_socket_t s) {
+  if (s >= 0 && s < kFlatFdLimit) {
+    if (static_cast<std::size_t>(s) >= sock_slots.size()) {
+      sock_slots.resize(static_cast<std::size_t>(s) + 64);
+    }
+    SockSlot& slot = sock_slots[s];
+    if (!slot.active) {
+      slot = SockSlot{};
+      slot.fd = s;
+      slot.active = true;
+    }
+    return slot;
+  }
+  SockSlot& slot = sock_overflow[s];
+  if (!slot.active) {
+    slot = SockSlot{};
+    slot.fd = s;
+    slot.active = true;
+  }
+  return slot;
+}
+
+void TransportShard::erase_sock(curl_socket_t s) noexcept {
+  if (s >= 0 && s < kFlatFdLimit) {
+    if (static_cast<std::size_t>(s) < sock_slots.size()) sock_slots[s] = SockSlot{};
+    return;
+  }
+  sock_overflow.erase(s);
+}
+
+void TransportShard::run_loop() {
+  constexpr int kMaxEvents = 64;
+  epoll_event events[kMaxEvents];
+  while (!stopped) {
+    drain_posted();
+    if (stopped) break;
+    // Fire due deadlines and stall timers before kicking libcurl, so an expired
+    // operation queued behind a slow setup() is never dispatched onto the wire.
+    if (!timers.empty() || timer_mode == TimerMode::Delayed) {
+      const auto now = std::chrono::steady_clock::now();
+      TimerKind kind = TimerKind::Deadline;
+      std::shared_ptr<OperationState> task_op;
+      while (!stopped && timers.pop_due(now, kind, task_op)) {
+        dispatch_timer(kind, task_op);
+        task_op.reset();
+      }
+      if (!stopped && timer_mode == TimerMode::Delayed && curl_timeout_at <= now) {
+        timer_mode = TimerMode::Inactive;
+        curl_timeout_at = std::chrono::steady_clock::time_point::max();
+        on_timeout();
+      }
+    }
+    if (!stopped && timer_mode == TimerMode::Immediate) {
+      timer_mode = TimerMode::Inactive;
+      curl_timeout_at = std::chrono::steady_clock::time_point::max();
+      on_timeout();
+    }
+    if (stopped) break;
+    bool more = (timer_mode == TimerMode::Immediate);
+    if (!more) {
+      std::lock_guard lock(post_mu);
+      more = !post_q.empty();
+    }
+    if (more) continue;
+
+    int timeout_ms = -1;
+    auto next = timers.next_time();
+    if (timer_mode == TimerMode::Delayed && curl_timeout_at < next) next = curl_timeout_at;
+    if (next != std::chrono::steady_clock::time_point::max()) {
+      const auto now = std::chrono::steady_clock::now();
+      if (next <= now) {
+        timeout_ms = 0;
+      } else {
+        const auto wait = std::chrono::ceil<std::chrono::milliseconds>(next - now).count();
+        timeout_ms = static_cast<int>(std::min<long long>(
+            std::max<long long>(1, wait), std::numeric_limits<int>::max()));
+      }
+    }
+    int n = 0;
+    do {
+      n = ::epoll_wait(epoll_fd, events, kMaxEvents, timeout_ms);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) continue;
+    bool got_wake = false;
+    for (int i = 0; i < n && !stopped; ++i) {
+      const int fd = events[i].data.fd;
+      if (fd == wake_fd) {
+        std::uint64_t val = 0;
+        while (::read(wake_fd, &val, sizeof(val)) > 0) {}
+        got_wake = true;
+        continue;
+      }
+      SockSlot* slot = find_sock(fd);
+      if (!slot) continue;
+      const std::uint32_t ev = events[i].events;
+      int flags = 0;
+      if ((ev & EPOLLIN) && slot->want_read && !read_suppressed(fd)) flags |= CURL_CSELECT_IN;
+      if ((ev & EPOLLOUT) && slot->want_write) flags |= CURL_CSELECT_OUT;
+      if (ev & (EPOLLERR | EPOLLHUP)) flags |= CURL_CSELECT_ERR;
+      if (flags != 0) on_socket_event_fd(fd, flags);
+    }
+    if (got_wake && !stopped) drain_posted();
+  }
+}
+#endif
+
 void TransportCore::init() {
   ensure_curl_global_init();
+  const curl_version_info_data* info = curl_version_info(CURLVERSION_NOW);
+  if (info->version_num < 0x075800) {  // 7.88.0: PREREQFUNCTION, PROTOCOLS_STR, *_TIME_T infos
+    throw std::runtime_error("libcurl 7.88.0 or newer is required");
+  }
   resolver = std::make_shared<ResolverPool>(std::max(1u, opts.resolver_threads),
                                             opts.resolve ? opts.resolve : ResolveFn(default_resolve));
 #ifdef _WIN32
   resolver->winsock_runtime = winsock_runtime;
 #endif
-  const curl_version_info_data* info = curl_version_info(CURLVERSION_NOW);
-  if (info->version_num < 0x075800) {  // 7.88.0: PREREQFUNCTION, PROTOCOLS_STR, *_TIME_T infos
-    throw std::runtime_error("libcurl 7.88.0 or newer is required");
-  }
-  ipv6_resolve_hosts = info->version_num >= 0x080D00;
-  multi = curl_multi_init();
-  if (!multi) throw std::runtime_error("curl_multi_init failed");
-  curl_multi_setopt(multi, CURLMOPT_SOCKETFUNCTION, &TransportCore::socket_cb);
-  curl_multi_setopt(multi, CURLMOPT_SOCKETDATA, this);
-  curl_multi_setopt(multi, CURLMOPT_TIMERFUNCTION, &TransportCore::timer_cb);
-  curl_multi_setopt(multi, CURLMOPT_TIMERDATA, this);
-  curl_multi_setopt(multi, CURLMOPT_PIPELINING, static_cast<long>(CURLPIPE_MULTIPLEX));
+  const unsigned n = std::max(1u, opts.io_threads);
+  http1_shards = n;
   if (opts.max_host_connections > 0)
-    curl_multi_setopt(multi, CURLMOPT_MAX_HOST_CONNECTIONS, opts.max_host_connections);
-  // Without this libcurl 8.5 to 8.21 sizes its cache at four connections per transfer running when a
-  // connection is returned, and closes idle ones beyond that one by one as a burst drains (8.22 and later
-  // guess two per attached transfer and close only a connection idle for a second). Size it for the most
-  // transfers the caller runs at once so that a burst of that size finds every connection again.
-  // This is the only multi handle, and WebSocket (CONNECT_ONLY) connections are never pooled.
-  const std::size_t cached = opts.connection_cache_size != 0
+    http1_shards = static_cast<unsigned>(std::min<std::size_t>(http1_shards, static_cast<std::size_t>(opts.max_host_connections)));
+  if (opts.connection_cache_size > 0)
+    http1_shards = static_cast<unsigned>(std::min<std::size_t>(http1_shards, opts.connection_cache_size));
+  http1_shards = std::max(1u, http1_shards);
+
+  const std::size_t total_cached = opts.connection_cache_size != 0
       ? opts.connection_cache_size
       : std::max<std::size_t>(config_defaults::defaults_max_operations,
                               opts.max_host_connections > 0 ? static_cast<std::size_t>(opts.max_host_connections) : 0);
-  // libcurl 8.5 ignores a value above UINT_MAX (and keeps its default), so the largest it takes is the limit.
-  constexpr std::size_t largest = std::min<unsigned long long>(std::numeric_limits<long>::max(),
-                                                             std::numeric_limits<unsigned>::max());
-  curl_multi_setopt(multi, CURLMOPT_MAXCONNECTS, static_cast<long>(std::min<std::size_t>(cached, largest)));
 
-  const unsigned n = std::max(1u, opts.io_threads);
+  shards.reserve(n);
   try {
-    threads.reserve(n);  // never allocate a vector entry after starting a joinable worker
     for (unsigned i = 0; i < n; ++i) {
-      threads.emplace_back([this] {
-        detail::mark_io_thread();
-        ctx.run();
-      });
+      auto shard = std::make_shared<TransportShard>(this);
+      long shard_host_limit = 0;
+      if (opts.max_host_connections > 0) {
+        if (i < http1_shards) {
+          const long base = opts.max_host_connections / static_cast<long>(http1_shards);
+          const long rem = opts.max_host_connections % static_cast<long>(http1_shards);
+          shard_host_limit = base + (static_cast<long>(i) < rem ? 1 : 0);
+        } else {
+          shard_host_limit = 1;
+        }
+      }
+      std::size_t shard_cache = 1;
+      if (i < http1_shards) {
+        const std::size_t base = total_cached / http1_shards;
+        const std::size_t rem = total_cached % http1_shards;
+        shard_cache = std::max<std::size_t>(1, base + (i < rem ? 1 : 0));
+      }
+      shard->init(shard_host_limit, shard_cache);
+      shards.push_back(std::move(shard));
     }
   } catch (...) {
-    // Transport construction has not published this core or queued any operation. Stop
-    // directly instead of posting normal shutdown to a pool that may be incomplete.
-    stopped = true;
-    guard.reset();
-    ctx.stop();
-    for (auto& worker : threads)
-      if (worker.joinable()) worker.join();
-    threads.clear();
-    curl_multi_cleanup(multi);
-    multi = nullptr;
+    if (resolver) resolver->stop();
+    for (auto& shard : shards) shard->shutdown();
+    shards.clear();
     throw;
   }
 }
 
-void TransportCore::begin(const std::shared_ptr<OperationState>& op) {
+TransportShard* TransportCore::pick_shard(const std::string& url, HttpVersion version, bool is_ws) {
+  unsigned idx = 0;
+  if (http1_shards > 1) {
+    if (!is_ws && version == HttpVersion::Http1_1) {
+      std::lock_guard lock(pick_mu);
+      std::size_t best_load = shards[0]->in_flight.load(std::memory_order_relaxed);
+      for (unsigned i = 1; i < http1_shards; ++i) {
+        const std::size_t load = shards[i]->in_flight.load(std::memory_order_relaxed);
+        if (load < best_load) {
+          best_load = load;
+          idx = i;
+        }
+      }
+      shards[idx]->in_flight.fetch_add(1, std::memory_order_relaxed);
+      return shards[idx].get();
+    }
+    idx = static_cast<unsigned>(hash_origin(url) % http1_shards);
+  }
+  shards[idx]->in_flight.fetch_add(1, std::memory_order_relaxed);
+  return shards[idx].get();
+}
+
+void TransportShard::begin(const std::shared_ptr<OperationState>& op) {
   if (op->finished) return;
   if (stopped || !multi) {
     finish(op, Status::Cancelled, FailureKind::None, CURLE_OK, "transport stopped");
@@ -1141,41 +1951,50 @@ void TransportCore::begin(const std::shared_ptr<OperationState>& op) {
     finish(op, Status::DeadlineExceeded, FailureKind::None, CURLE_OK, "deadline exceeded before start");
     return;
   }
-  active.emplace(op.get(), op);
+  PooledEasy pooled{};
+  if (!op->ws && !easy_pool.empty()) {
+    pooled = std::move(easy_pool.back());
+    easy_pool.pop_back();
+  }
+  op->setup(std::move(pooled));
+  if (!op->setup_error.empty()) {
+    finish(op, Status::Failed, op->setup_failure, op->setup_code, op->setup_error.c_str());
+    return;
+  }
+  add_active(op);
 
   if (op->req.deadline != std::chrono::steady_clock::time_point::max()) {
+#if defined(__linux__)
+    arm_timer(op->deadline_timer, op->req.deadline, TimerKind::Deadline, op);
+#else
     op->deadline_timer.emplace(ctx);
     op->deadline_timer->expires_at(op->req.deadline);
-    op->deadline_timer->async_wait(asio::bind_executor(
-        strand, [self = shared_from_this(), op](const asio::error_code& ec) {
-          if (!ec) self->finish(op, Status::DeadlineExceeded, FailureKind::None, CURLE_OK, "deadline exceeded");
-        }));
+    op->deadline_timer->async_wait([this, op](const asio::error_code& ec) {
+      if (!ec) finish(op, Status::DeadlineExceeded, FailureKind::None, CURLE_OK, "deadline exceeded");
+    });
+#endif
   }
 
   arm_stall_timers(op);
 
   if (op->needs_resolve) {
-    lookup(op);
+    core->lookup(op);
   } else if (op->host.front() != '[' || ipv6_resolve_hosts) {
-    // A literal is already an exact resolved address. Install it just like an SDK resolver
-    // answer: Darwin libcurl otherwise sends even numeric hosts to its own growing DNS pool.
-    // Exact host+port entries also keep concurrent literal origins isolated.
-    apply_addrs_and_add(op, std::span<const std::string>(&op->host, 1));
+    apply_literal_and_add(op);
   } else {
-    // Older curl cannot parse IPv6 HOST rules. Preserve working IPv6 connections on those
-    // libraries; their native numeric resolver cannot be bypassed with this cache API.
     add_to_multi(op);
   }
 }
 
-void TransportCore::add_to_multi(const std::shared_ptr<OperationState>& op) {
-  if (op->finished || stopped || !multi) return;  // shutdown finishes every active operation
+void TransportShard::add_to_multi(const std::shared_ptr<OperationState>& op) {
+  if (op->finished || stopped || !multi) return;
   CURLMcode added;
   {
-    // With no other active operation to batch, a zero-time kick can run after
-    // add_handle returns instead of taking another turn through the strand.
-    // Never call socket_action inside libcurl's timer callback itself.
-    defer_start_kick = active.size() == 1 && !timeout_posted;
+    defer_start_kick = active_list.size() == 1
+#if !defined(__linux__)
+        && !timeout_posted
+#endif
+        ;
     struct ResetKick {
       bool& flag;
       ~ResetKick() { flag = false; }
@@ -1185,9 +2004,17 @@ void TransportCore::add_to_multi(const std::shared_ptr<OperationState>& op) {
   if (added != CURLM_OK)
     finish(op, Status::Failed, FailureKind::Other, CURLE_OK, "curl_multi_add_handle failed");
   else
-    op->in_multi = true;  // publish before a kick can complete/remove this handle
-  // DNS completion or handle setup may have consumed the remaining slack.
-  // An eager kick must not overtake an already-due operation deadline.
+    op->in_multi = true;
+#if defined(__linux__)
+  if (timer_mode == TimerMode::Immediate && !op->finished &&
+      op->req.deadline <= std::chrono::steady_clock::now())
+    finish(op, Status::DeadlineExceeded, FailureKind::None, CURLE_OK, "deadline exceeded before dispatch");
+  if (!in_drain_batch && timer_mode == TimerMode::Immediate) {
+    timer_mode = TimerMode::Inactive;
+    curl_timeout_at = std::chrono::steady_clock::time_point::max();
+    on_timeout();
+  }
+#else
   if (timer_mode == TimerMode::Immediate && !timeout_posted && !op->finished &&
       op->req.deadline <= std::chrono::steady_clock::now())
     finish(op, Status::DeadlineExceeded, FailureKind::None, CURLE_OK, "deadline exceeded before dispatch");
@@ -1195,28 +2022,41 @@ void TransportCore::add_to_multi(const std::shared_ptr<OperationState>& op) {
     timer_mode = TimerMode::Inactive;
     on_timeout();
   }
+#endif
 }
 
 void TransportCore::lookup(const std::shared_ptr<OperationState>& op) {
   std::string key;
   bool owns_submission = false;
   ResolverPool::SubmitStatus status = ResolverPool::SubmitStatus::ResourceFailure;
+  std::vector<std::string> cached_addrs;
+  bool cache_hit = false;
   try {
     key = lower(op->host);
-    const auto cached = dns_cache.find(key);
-    if (cached != dns_cache.end()) {
-      if (cached->second.expires > std::chrono::steady_clock::now()) {
-        apply_addrs_and_add(op, cached->second.addrs);
-        return;
+    {
+      std::lock_guard lock(dns_mu);
+      const auto cached = dns_cache.find(key);
+      if (cached != dns_cache.end()) {
+        if (cached->second.expires > std::chrono::steady_clock::now()) {
+          cached_addrs = cached->second.addrs;
+          cache_hit = true;
+        } else {
+          dns_cache.erase(cached);
+        }
       }
-      dns_cache.erase(cached);
+      if (!cache_hit) {
+        auto& pending = dns_pending[key];
+        pending.waiters.push_back(op);
+        if (pending.in_flight) return;
+        owns_submission = true;
+        pending.in_flight = true;
+      }
     }
-    auto& pending = dns_pending[key];
-    pending.waiters.push_back(op);
-    if (pending.in_flight) return;  // single-flight: a resolver job for this host is running
-    owns_submission = true;
-    pending.in_flight = true;
-    std::weak_ptr<TransportCore> weak = shared_from_this();
+    if (cache_hit) {
+      op->shard->apply_addrs_and_add(op, cached_addrs);
+      return;
+    }
+    std::weak_ptr<TransportCore> weak = weak_from_this();
     auto pool = resolver;
     status = pool->submit([weak, pool, key] {
       std::vector<std::string> addrs;
@@ -1224,44 +2064,111 @@ void TransportCore::lookup(const std::shared_ptr<OperationState>& op) {
         addrs = pool->resolve(key);
       } catch (...) {
       }
-      if (auto core = weak.lock()) {
-        asio::post(core->strand, [weak, key, addrs = std::move(addrs)]() mutable {
-          if (auto self = weak.lock()) self->on_resolved(key, std::move(addrs));
-        });
-      }
+      if (auto core = weak.lock()) core->on_resolved(key, std::move(addrs));
     });
     if (status == ResolverPool::SubmitStatus::Queued) return;
   } catch (...) {
-    // Covers pending-waiter/callable allocation as well as submit's locking failures.
-    // An existing in-flight lookup still belongs to its other waiters.
   }
-  const auto pending = dns_pending.find(key);
-  if (pending != dns_pending.end() &&
-      (owns_submission || (!pending->second.in_flight && pending->second.waiters.empty())))
-    dns_pending.erase(pending);
+  {
+    std::lock_guard lock(dns_mu);
+    const auto pending = dns_pending.find(key);
+    if (pending != dns_pending.end()) {
+      auto& waiters = pending->second.waiters;
+      waiters.erase(std::remove(waiters.begin(), waiters.end(), op), waiters.end());
+      if (owns_submission || (!pending->second.in_flight && waiters.empty()))
+        dns_pending.erase(pending);
+    }
+  }
   if (status == ResolverPool::SubmitStatus::Stopped)
-    finish(op, Status::Cancelled, FailureKind::None, CURLE_OK, "transport shutdown");
+    op->shard->finish(op, Status::Cancelled, FailureKind::None, CURLE_OK, "transport shutdown");
   else
-    finish(op, Status::Failed, FailureKind::Other, CURLE_FAILED_INIT, "resolver scheduling failed");
+    op->shard->finish(op, Status::Failed, FailureKind::Other, CURLE_FAILED_INIT, "resolver scheduling failed");
 }
 
 void TransportCore::on_resolved(const std::string& host, std::vector<std::string> addrs) {
-  const auto it = dns_pending.find(host);
-  if (it == dns_pending.end()) return;
-  std::vector<std::shared_ptr<OperationState>> waiters = std::move(it->second.waiters);
-  dns_pending.erase(it);
-  if (!addrs.empty()) {
-    dns_cache[host] = DnsEntry{addrs, std::chrono::steady_clock::now() + opts.dns_ttl};
+  std::vector<std::shared_ptr<OperationState>> waiters;
+  {
+    std::lock_guard lock(dns_mu);
+    const auto it = dns_pending.find(host);
+    if (it == dns_pending.end()) return;
+    waiters = std::move(it->second.waiters);
+    dns_pending.erase(it);
+    if (!addrs.empty()) {
+      dns_cache[host] = DnsEntry{addrs, std::chrono::steady_clock::now() + opts.dns_ttl};
+    }
   }
+  std::shared_ptr<std::vector<std::string>> shared_addrs;
+  if (!addrs.empty()) shared_addrs = std::make_shared<std::vector<std::string>>(std::move(addrs));
+  auto core = shared_from_this();
   for (auto& op : waiters) {
-    if (op->finished) continue;  // cancelled or past its deadline while the lookup ran
-    if (addrs.empty()) finish(op, Status::Failed, FailureKind::Resolve, CURLE_COULDNT_RESOLVE_HOST, "name resolution failed");
-    else apply_addrs_and_add(op, addrs);
+    TransportShard* shard = op->shard;
+    if (!shard) continue;
+    shard->post([core, shard, op, shared_addrs] {
+      if (op->finished) return;
+      if (!shared_addrs || shared_addrs->empty())
+        shard->finish(op, Status::Failed, FailureKind::Resolve, CURLE_COULDNT_RESOLVE_HOST, "name resolution failed");
+      else
+        shard->apply_addrs_and_add(op, *shared_addrs);
+    });
   }
 }
 
-void TransportCore::apply_addrs_and_add(const std::shared_ptr<OperationState>& op,
-                                        std::span<const std::string> addrs) {
+void TransportCore::erase_dns_waiter(const std::shared_ptr<OperationState>& op) {
+  std::lock_guard lock(dns_mu);
+  const auto pending = dns_pending.find(lower(op->host));
+  if (pending != dns_pending.end()) {
+    auto& w = pending->second.waiters;
+    w.erase(std::remove(w.begin(), w.end(), op), w.end());
+  }
+}
+
+void TransportShard::apply_literal_and_add(const std::shared_ptr<OperationState>& op) {
+  if (is_literal_seeded(op->host, op->port)) {
+    op->literal_resolve_applied = false;
+    add_to_multi(op);
+    return;
+  }
+  std::string entry;
+  entry.reserve(op->host.size() * 2 + op->port.size() + 2);
+  entry.append(op->host);
+  entry.push_back(':');
+  entry.append(op->port);
+  entry.push_back(':');
+  entry.append(op->host);
+  curl_slist* list = nullptr;
+  auto it = literal_resolve_cache.find(entry);
+  if (it != literal_resolve_cache.end()) {
+    list = it->second;
+    op->owns_resolve_list = false;
+  } else {
+    list = curl_slist_append(nullptr, entry.c_str());
+    if (!list) {
+      finish(op, Status::Failed, FailureKind::Other, CURLE_OK, "could not install resolved addresses");
+      return;
+    }
+    if (literal_resolve_cache.size() < kMaxLiteralResolveCache) {
+      try {
+        literal_resolve_cache.emplace(std::move(entry), list);
+        op->owns_resolve_list = false;
+      } catch (...) {
+        op->owns_resolve_list = true;
+      }
+    } else {
+      op->owns_resolve_list = true;
+    }
+  }
+  if (curl_easy_setopt(op->easy, CURLOPT_RESOLVE, list) != CURLE_OK) {
+    if (op->owns_resolve_list) curl_slist_free_all(list);
+    finish(op, Status::Failed, FailureKind::Other, CURLE_OK, "could not install resolved addresses");
+    return;
+  }
+  op->resolve_list = list;
+  op->literal_resolve_applied = true;
+  add_to_multi(op);
+}
+
+void TransportShard::apply_addrs_and_add(const std::shared_ptr<OperationState>& op,
+                                         std::span<const std::string> addrs) {
   std::string joined;
   for (const std::string& a : addrs) {
     if (!joined.empty()) joined += ',';
@@ -1274,30 +2181,35 @@ void TransportCore::apply_addrs_and_add(const std::shared_ptr<OperationState>& o
     finish(op, Status::Failed, FailureKind::Other, CURLE_OK, "could not install resolved addresses");
     return;
   }
+  op->owns_resolve_list = true;
   op->resolve_list = list;
   add_to_multi(op);
 }
 
-void TransportCore::finish(std::shared_ptr<OperationState> op, Status status, FailureKind failure,
-                           CURLcode code, const char* detail) {
-  if (op->finished) return;  // exactly one outcome: cancel, deadline and completion race here
+void TransportShard::finish(std::shared_ptr<OperationState> op, Status status, FailureKind failure,
+                            CURLcode code, const char* detail) {
+  if (op->finished) return;
   op->finished = true;
   op->finishing.store(true, std::memory_order_relaxed);
+#if defined(__linux__)
+  cancel_timer(op->deadline_timer);
+  op->connect_armed = op->first_byte_armed = false;
+  cancel_timer(op->connect_timer);
+  cancel_timer(op->first_byte_timer);
+  cancel_timer(op->idle_timer);
+#else
   if (op->deadline_timer) {
-    // The timer references the io_context's services, which die with the transport while an
-    // Operation handle may outlive it: destroy it here, on the strand, never in ~OperationState.
     op->deadline_timer->cancel();
     op->deadline_timer.reset();
   }
-  // Same rule for the stall timers: destroyed here, on the strand. Clearing the armed flags makes
-  // a handler whose wait already completed (and is queued) a no-op.
   op->connect_armed = op->first_byte_armed = false;
-  for (auto* timer : {&op->connect_timer, &op->first_byte_timer, &op->idle_timer}) {
-    if (*timer) {
-      (*timer)->cancel();
-      timer->reset();
+  for (auto* t : {&op->connect_timer, &op->first_byte_timer, &op->idle_timer}) {
+    if (*t) {
+      (*t)->cancel();
+      t->reset();
     }
   }
+#endif
 
   Result r;
   r.status = status;
@@ -1314,20 +2226,21 @@ void TransportCore::finish(std::shared_ptr<OperationState> op, Status status, Fa
     long http_status = 0;
     curl_easy_getinfo(op->easy, CURLINFO_RESPONSE_CODE, &http_status);
     r.http_status = static_cast<int>(http_status);
-    curl_off_t t_name = 0, t_conn = 0, uploaded = 0;
-    curl_easy_getinfo(op->easy, CURLINFO_NAMELOOKUP_TIME_T, &t_name);
-    curl_easy_getinfo(op->easy, CURLINFO_CONNECT_TIME_T, &t_conn);
+    curl_off_t uploaded = 0;
     curl_easy_getinfo(op->easy, CURLINFO_SIZE_UPLOAD_T, &uploaded);
     r.attempt.request_body_bytes = uploaded;
     r.attempt.connection_reused = op->first_write_reused;
-    // The prerequisite callback runs before any request write, and is the conservative latch for
-    // "request bytes may have left". PRETRANSFER_TIME is not a send witness: newer libcurl also
-    // populates it while completing failures that never reached the request phase (connect/TLS).
-    // Response and upload observations remain independent positive evidence, never error-text rules.
-    if (op->response_seen) r.attempt.reached = Stage::ResponseStarted;
-    else if (op->prereq_count > 0 || uploaded > 0) r.attempt.reached = Stage::RequestStarted;
-    else if (t_conn > 0) r.attempt.reached = Stage::Connected;
-    else if (t_name > 0) r.attempt.reached = Stage::Resolved;
+    if (op->response_seen) {
+      r.attempt.reached = Stage::ResponseStarted;
+    } else if (op->prereq_count > 0 || uploaded > 0) {
+      r.attempt.reached = Stage::RequestStarted;
+    } else {
+      curl_off_t t_name = 0, t_conn = 0;
+      curl_easy_getinfo(op->easy, CURLINFO_NAMELOOKUP_TIME_T, &t_name);
+      curl_easy_getinfo(op->easy, CURLINFO_CONNECT_TIME_T, &t_conn);
+      if (t_conn > 0) r.attempt.reached = Stage::Connected;
+      else if (t_name > 0) r.attempt.reached = Stage::Resolved;
+    }
     if (r.attempt.version == ResponseVersion::Unknown) {
       long v = 0;
       curl_easy_getinfo(op->easy, CURLINFO_HTTP_VERSION, &v);
@@ -1347,7 +2260,28 @@ void TransportCore::finish(std::shared_ptr<OperationState> op, Status status, Fa
     op->in_multi = false;
   }
   if (op->easy) {
-    curl_easy_cleanup(op->easy);
+    if (!op->ws && !stopped && easy_pool.size() < kMaxEasyPool) {
+      bool fast_ok = op->used_fast_post && op->setup_error.empty();
+      if (fast_ok) {
+        fast_ok = curl_easy_setopt(op->easy, CURLOPT_PRIVATE, static_cast<void*>(nullptr)) == CURLE_OK &&
+            curl_easy_setopt(op->easy, CURLOPT_HEADERDATA, static_cast<void*>(nullptr)) == CURLE_OK &&
+            curl_easy_setopt(op->easy, CURLOPT_WRITEDATA, static_cast<void*>(nullptr)) == CURLE_OK &&
+            curl_easy_setopt(op->easy, CURLOPT_PREREQDATA, static_cast<void*>(nullptr)) == CURLE_OK &&
+            curl_easy_setopt(op->easy, CURLOPT_HTTPHEADER, static_cast<curl_slist*>(nullptr)) == CURLE_OK &&
+            curl_easy_setopt(op->easy, CURLOPT_POSTFIELDS, static_cast<const char*>(nullptr)) == CURLE_OK &&
+            curl_easy_setopt(op->easy, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(0)) == CURLE_OK &&
+            curl_easy_setopt(op->easy, CURLOPT_RESOLVE, static_cast<curl_slist*>(nullptr)) == CURLE_OK;
+      }
+      if (fast_ok) {
+        easy_pool.push_back(PooledEasy{op->easy, std::move(op->req.url), std::move(op->req.ca_file),
+                                       op->used_http_version, true});
+      } else {
+        curl_easy_reset(op->easy);
+        easy_pool.push_back(PooledEasy{op->easy, {}, {}, 0, false});
+      }
+    } else {
+      curl_easy_cleanup(op->easy);
+    }
     op->easy = nullptr;
   }
   if (op->hdrs) {
@@ -1355,22 +2289,25 @@ void TransportCore::finish(std::shared_ptr<OperationState> op, Status status, Fa
     op->hdrs = nullptr;
   }
   if (op->resolve_list) {
-    curl_slist_free_all(op->resolve_list);
+    if (op->owns_resolve_list) curl_slist_free_all(op->resolve_list);
     op->resolve_list = nullptr;
+    op->owns_resolve_list = true;
   }
-  if (op->needs_resolve) {  // a cancelled waiter must not stay referenced by a stuck lookup
-    const auto pending = dns_pending.find(lower(op->host));
-    if (pending != dns_pending.end()) {
-      auto& w = pending->second.waiters;
-      w.erase(std::remove(w.begin(), w.end(), op), w.end());
-    }
-  }
+  if (op->needs_resolve) core->erase_dns_waiter(op);
   if (op->sock != CURL_SOCKET_BAD) {
+#if defined(__linux__)
+    if (SockSlot* slot = find_sock(op->sock); slot && slot->owner == op.get()) slot->owner = nullptr;
+#else
     const auto owner = sock_owner.find(op->sock);
     if (owner != sock_owner.end() && owner->second == op.get()) sock_owner.erase(owner);
+#endif
   }
   note_resume(*op);
-  active.erase(op.get());
+  erase_active(op.get());
+  if (op->counted_in_flight) {
+    op->counted_in_flight = false;
+    in_flight.fetch_sub(1, std::memory_order_relaxed);
+  }
 
   if (status == Status::Completed && !op->trailers.empty()) {
     r.trailers = std::move(op->trailers);
@@ -1393,10 +2330,8 @@ void TransportCore::finish(std::shared_ptr<OperationState> op, Status status, Fa
     try {
       op->cb.on_done(r);
     } catch (...) {
-      // on_done must not throw; there is nowhere left to report it.
     }
   }
-  // Break callback-owned cycles now that no callback can run again, then release join().
   {
     Callbacks released = std::move(op->cb);
     op->cb = Callbacks{};
@@ -1404,7 +2339,7 @@ void TransportCore::finish(std::shared_ptr<OperationState> op, Status status, Fa
       WsCallbacks session = std::move(op->ws->cb);
       op->ws->cb = WsCallbacks{};
     }
-  }  // Destroy callback storage before join() can return.
+  }
   {
     std::lock_guard lock(op->mu);
     op->done = true;
@@ -1412,46 +2347,48 @@ void TransportCore::finish(std::shared_ptr<OperationState> op, Status status, Fa
   op->cv.notify_all();
 }
 
-void TransportCore::resume(const std::shared_ptr<OperationState>& op) {
+void TransportShard::resume(const std::shared_ptr<OperationState>& op) {
   if (op->finished || !op->paused || !multi) return;
   op->paused = false;
   if (op->idle_bound.count() > 0) op->last_activity = std::chrono::steady_clock::now();
   note_resume(*op);
-  // Unpausing redelivers the retained bytes synchronously; an error from that delivery (for
-  // example on_body throwing) comes back here and produces no completion message of its own.
   const CURLcode rc = curl_easy_pause(op->easy, CURLPAUSE_CONT);
   if (rc != CURLE_OK) {
     complete_from_curl(op, rc);
     return;
   }
-  on_timeout();  // documented kick after unpausing
+  on_timeout();
 }
 
-void TransportCore::note_pause(OperationState& op) {
+void TransportShard::note_pause(OperationState& op) {
   if ((op.head.version != ResponseVersion::Http1_0 && op.head.version != ResponseVersion::Http1_1) ||
       op.sock == CURL_SOCKET_BAD || op.counted_pause) return;
   op.counted_pause = true;
   paused_h1_socks.insert(op.sock);
-#ifdef _WIN32
-  rearm_socket(op.sock);  // remove FD_READ/FD_CLOSE interest before another event can drain data
+#if defined(_WIN32) || defined(__linux__)
+  rearm_socket(op.sock);
 #endif
 }
 
-void TransportCore::note_resume(OperationState& op) {
+void TransportShard::note_resume(OperationState& op) {
   if (!op.counted_pause) return;
   op.counted_pause = false;
   paused_h1_socks.erase(op.sock);
   rearm_socket(op.sock);
 }
 
-bool TransportCore::read_suppressed(curl_socket_t s) const { return paused_h1_socks.count(s) != 0; }
+bool TransportShard::read_suppressed(curl_socket_t s) const { return paused_h1_socks.count(s) != 0; }
 
-void TransportCore::rearm_socket(curl_socket_t s) {
+void TransportShard::rearm_socket(curl_socket_t s) {
+#if defined(__linux__)
+  arm_fd(s);
+#else
   const auto it = socks.find(s);
   if (it != socks.end()) arm(it->second);
+#endif
 }
 
-void TransportCore::complete_from_curl(const std::shared_ptr<OperationState>& op, CURLcode code) {
+void TransportShard::complete_from_curl(const std::shared_ptr<OperationState>& op, CURLcode code) {
   if (op->ws && code == CURLE_OK) {
     ws_connected(op);
     return;
@@ -1528,134 +2465,183 @@ void TransportCore::complete_from_curl(const std::shared_ptr<OperationState>& op
   finish(op, Status::Failed, kind, code, msg);
 }
 
-void TransportCore::check_multi_info() {
+void TransportShard::check_multi_info() {
   if (!multi) return;
   int left = 0;
   while (CURLMsg* msg = curl_multi_info_read(multi, &left)) {
     if (msg->msg != CURLMSG_DONE) continue;
     OperationState* raw = nullptr;
     curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &raw);
-    auto it = active.find(raw);
-    if (it == active.end()) continue;
-    std::shared_ptr<OperationState> op = it->second;
+    if (!raw || !raw->in_active || raw->active_idx >= active_list.size() ||
+        active_list[raw->active_idx].get() != raw)
+      continue;
+    std::shared_ptr<OperationState> op = active_list[raw->active_idx];
     complete_from_curl(op, msg->data.result);
   }
 }
 
-void TransportCore::on_timeout() {
+void TransportShard::on_timeout() {
   if (!multi) return;
   int running = 0;
   curl_multi_socket_action(multi, CURL_SOCKET_TIMEOUT, 0, &running);
   check_multi_info();
 }
 
-// Stall bounds. Each bound owns one timer, started at the attempt's start (OperationState::started).
-// A timer handler runs on the strand, so it observes a consistent view of the operation; the
-// handler of a wait that already completed when its bound was satisfied sees the cleared armed flag
-// (connect, first byte) or an expiry that moved later (idle) and does nothing. Completion goes
-// through finish(), which makes the first outcome win against the deadline, cancel and completion.
-void TransportCore::arm_stall_timers(const std::shared_ptr<OperationState>& op) {
+void TransportShard::arm_stall_timers(const std::shared_ptr<OperationState>& op) {
+#if defined(__linux__)
+  if (op->connect_bound.count() > 0) {
+    op->connect_armed = true;
+    arm_timer(op->connect_timer, op->started + op->connect_bound, TimerKind::Connect, op);
+  }
+  if (op->first_byte_bound.count() > 0) {
+    op->first_byte_armed = true;
+    arm_timer(op->first_byte_timer, op->started + op->first_byte_bound, TimerKind::FirstByte, op);
+  }
+  if (op->idle_bound.count() > 0) {
+    op->last_activity = op->started;
+    arm_timer(op->idle_timer, op->started + op->idle_bound, TimerKind::Idle, op);
+  }
+#else
   if (op->connect_bound.count() > 0) {
     op->connect_armed = true;
     op->connect_timer.emplace(ctx);
     op->connect_timer->expires_at(op->started + op->connect_bound);
-    op->connect_timer->async_wait(asio::bind_executor(
-        strand, [self = shared_from_this(), op](const asio::error_code& ec) {
-          if (ec || op->finished || !op->connect_armed) return;
-          self->finish(op, Status::Failed, FailureKind::ConnectTimeout, CURLE_OPERATION_TIMEDOUT,
-                       "connect timeout");
-        }));
+    op->connect_timer->async_wait([this, op](const asio::error_code& ec) {
+      if (ec || op->finished || !op->connect_armed) return;
+      finish(op, Status::Failed, FailureKind::ConnectTimeout, CURLE_OPERATION_TIMEDOUT, "connect timeout");
+    });
   }
   if (op->first_byte_bound.count() > 0) {
     op->first_byte_armed = true;
     op->first_byte_timer.emplace(ctx);
     op->first_byte_timer->expires_at(op->started + op->first_byte_bound);
-    op->first_byte_timer->async_wait(asio::bind_executor(
-        strand, [self = shared_from_this(), op](const asio::error_code& ec) {
-          if (ec || op->finished || !op->first_byte_armed) return;
-          self->finish(op, Status::Failed, FailureKind::FirstByteTimeout, CURLE_OPERATION_TIMEDOUT,
-                       "first byte timeout");
-        }));
+    op->first_byte_timer->async_wait([this, op](const asio::error_code& ec) {
+      if (ec || op->finished || !op->first_byte_armed) return;
+      finish(op, Status::Failed, FailureKind::FirstByteTimeout, CURLE_OPERATION_TIMEDOUT, "first byte timeout");
+    });
   }
   if (op->idle_bound.count() > 0) {
     op->last_activity = op->started;
     op->idle_timer.emplace(ctx);
     op->idle_timer->expires_at(op->started + op->idle_bound);
-    op->idle_timer->async_wait(asio::bind_executor(
-        strand, [self = shared_from_this(), op](const asio::error_code& ec) {
-          if (!ec) self->on_idle_expired(op);
-        }));
+    op->idle_timer->async_wait([this, op](const asio::error_code& ec) {
+      if (!ec) on_idle_expired(op);
+    });
   }
+#endif
 }
 
-// One timer serves the whole transfer: activity only stores a timestamp, and the timer is re-armed
-// here to last_activity + idle instead of once per chunk.
-void TransportCore::on_idle_expired(const std::shared_ptr<OperationState>& op) {
-  if (op->finished || !op->idle_timer) return;
+void TransportShard::on_idle_expired(const std::shared_ptr<OperationState>& op) {
+  if (op->finished) return;
+#if !defined(__linux__)
+  if (!op->idle_timer) return;
+#endif
   const auto now = std::chrono::steady_clock::now();
-  // A paused transfer is the application applying backpressure, not the peer going silent.
   if (op->paused) op->last_activity = now;
-  // Round positive slack upward before adding: preserve sub-millisecond deadline slack while
-  // rejecting enormous bounds that would overflow the clock's representable range.
   if (op->idle_bound >= std::chrono::ceil<std::chrono::milliseconds>(op->req.deadline - op->last_activity))
-    return;  // The immutable deadline is earlier (also avoids overflowing last_activity + bound).
+    return;
   const auto due = op->last_activity + op->idle_bound;
   if (due <= now) {
     finish(op, Status::Failed, FailureKind::IdleTimeout, CURLE_OPERATION_TIMEDOUT, "idle timeout");
     return;
   }
-  if (due >= op->req.deadline) return;  // the deadline is earlier and activity only moves `due` later
+  if (due >= op->req.deadline) return;
+#if defined(__linux__)
+  arm_timer(op->idle_timer, due, TimerKind::Idle, op);
+#else
   op->idle_timer->expires_at(due);
-  op->idle_timer->async_wait(asio::bind_executor(
-      strand, [self = shared_from_this(), op](const asio::error_code& ec) {
-        if (!ec) self->on_idle_expired(op);
-      }));
+  op->idle_timer->async_wait([this, op](const asio::error_code& ec) {
+    if (!ec) on_idle_expired(op);
+  });
+#endif
 }
 
-void TransportCore::set_timer(long ms) {
+void TransportShard::set_timer(long ms) {
+  if (stopped) return;
+#if defined(__linux__)
+  if (ms < 0) {
+    timer_mode = TimerMode::Inactive;
+    curl_timeout_at = std::chrono::steady_clock::time_point::max();
+  } else if (ms == 0) {
+    timer_mode = TimerMode::Immediate;
+    curl_timeout_at = std::chrono::steady_clock::time_point::min();
+  } else {
+    timer_mode = TimerMode::Delayed;
+    curl_timeout_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  }
+#else
   const auto generation = ++timer_generation;
   if (ms <= 0) {
     if (timer_mode == TimerMode::Delayed) timer.cancel();
     timer_mode = ms < 0 ? TimerMode::Inactive : TimerMode::Immediate;
     if (ms < 0 || timeout_posted || defer_start_kick) return;
-    // libcurl forbids re-entering socket_action inside its timer callback.
-    // Several zero-time updates before this strand turn need only one kick;
-    // a subsequent negative/positive update supersedes that queued kick.
     timeout_posted = true;
-    asio::post(strand, [self = shared_from_this()] {
-      self->timeout_posted = false;
-      if (self->timer_mode != TimerMode::Immediate) return;
-      self->timer_mode = TimerMode::Inactive;
-      self->on_timeout();
+    asio::post(ctx, [this] {
+      timeout_posted = false;
+      if (timer_mode != TimerMode::Immediate) return;
+      timer_mode = TimerMode::Inactive;
+      on_timeout();
     });
     return;
   }
   timer_mode = TimerMode::Delayed;
-  // expires_after already cancels the preceding wait; do not cancel it twice.
   timer.expires_after(std::chrono::milliseconds(ms));
-  timer.async_wait(asio::bind_executor(strand, [self = shared_from_this(), generation](const asio::error_code& ec) {
-    // Cancellation cannot retract a successful handler already on the strand.
-    if (ec || generation != self->timer_generation || self->timer_mode != TimerMode::Delayed) return;
-    self->timer_mode = TimerMode::Inactive;
-    self->on_timeout();
-  }));
+  timer.async_wait([this, generation](const asio::error_code& ec) {
+    if (ec || generation != timer_generation || timer_mode != TimerMode::Delayed) return;
+    timer_mode = TimerMode::Inactive;
+    on_timeout();
+  });
+#endif
 }
 
-void TransportCore::on_socket(CURL* easy, curl_socket_t s, int what) {
+void TransportShard::on_socket(CURL* easy, curl_socket_t s, int what) {
+  if (stopped || !multi) return;
+#if defined(__linux__)
+  if (SockSlot* existing = find_sock(s); existing && existing->ws_owner) return;
+  if (what == CURL_POLL_REMOVE) {
+    if (SockSlot* slot = find_sock(s)) {
+      slot->removed = true;
+      slot->release_quiet(epoll_fd);
+      if (slot->owner && slot->owner->sock == s) {
+        slot->owner->sock = CURL_SOCKET_BAD;
+        slot->owner->counted_pause = false;
+      }
+      erase_sock(s);
+    }
+    paused_h1_socks.erase(s);
+    return;
+  }
+  OperationState* op = nullptr;
+  if ((what & CURL_POLL_IN) && easy && curl_easy_getinfo(easy, CURLINFO_PRIVATE, &op) == CURLE_OK && op) {
+    if (op->sock != s) {
+      if (op->counted_pause) {
+        paused_h1_socks.erase(op->sock);
+        op->counted_pause = false;
+      }
+      op->sock = s;
+    }
+    if (op->paused) note_pause(*op);
+  }
+  SockSlot& slot = get_or_create_sock(s);
+  if (op) slot.owner = op;
+  slot.want_read = (what & CURL_POLL_IN) != 0;
+  slot.want_write = (what & CURL_POLL_OUT) != 0;
+  arm_fd(s);
+#else
   if (const auto session = socks.find(s); session != socks.end() && session->second->ws_owner)
-    return;  // a WebSocket session watches this socket now; ws_release ends that
+    return;
   if (what == CURL_POLL_REMOVE) {
     auto it = socks.find(s);
     if (it != socks.end()) {
       it->second->removed = true;
-      it->second->release_quiet();  // aborts pending waits; libcurl closes the descriptor
+      it->second->release_quiet();
       socks.erase(it);
     }
     paused_h1_socks.erase(s);
     const auto owner = sock_owner.find(s);
     if (owner != sock_owner.end()) {
       OperationState* gone = owner->second;
-      if (gone->sock == s) {  // the descriptor is gone: forget the association and any pause counted on it
+      if (gone->sock == s) {
         gone->sock = CURL_SOCKET_BAD;
         gone->counted_pause = false;
       }
@@ -1665,9 +2651,6 @@ void TransportCore::on_socket(CURL* easy, curl_socket_t s, int what) {
   }
   OperationState* op = nullptr;
   if ((what & CURL_POLL_IN) && easy && curl_easy_getinfo(easy, CURLINFO_PRIVATE, &op) == CURLE_OK && op) {
-    // On HTTP/1.x the socket that carries the response is the one libcurl wants to read from;
-    // candidate sockets of a connect race (Happy Eyeballs) only ever want OUT. The association is
-    // therefore updated whenever read interest is announced, not frozen at the first socket seen.
     if (op->sock != s) {
       if (op->counted_pause) {
         paused_h1_socks.erase(op->sock);
@@ -1676,26 +2659,77 @@ void TransportCore::on_socket(CURL* easy, curl_socket_t s, int what) {
       op->sock = s;
     }
     sock_owner[s] = op;
-    if (op->paused) note_pause(*op);  // the pause may have been requested before the socket was known
+    if (op->paused) note_pause(*op);
   }
   auto& slot = socks[s];
   if (!slot) slot = std::make_shared<SockWatch>(ctx, s);
   slot->want_read = (what & CURL_POLL_IN) != 0;
   slot->want_write = (what & CURL_POLL_OUT) != 0;
   arm(slot);
+#endif
 }
 
-void TransportCore::arm(const std::shared_ptr<SockWatch>& w) {
+#if defined(__linux__)
+void TransportShard::arm_fd(curl_socket_t s) {
+  SockSlot* w = find_sock(s);
+  if (!w || w->removed) return;
+  const bool read = w->want_read && !read_suppressed(w->fd);
+  const std::uint32_t desired = (read ? EPOLLIN : 0u) | (w->want_write ? EPOLLOUT : 0u);
+  if (desired == w->registered && w->in_epoll == (desired != 0)) return;
+  if (desired == 0) {
+    if (w->in_epoll) {
+      (void)::epoll_ctl(epoll_fd, EPOLL_CTL_DEL, w->fd, nullptr);
+      w->in_epoll = false;
+      w->registered = 0;
+    }
+    return;
+  }
+  epoll_event ev{};
+  ev.events = desired;
+  ev.data.fd = w->fd;
+  if (!w->in_epoll) {
+    if (::epoll_ctl(epoll_fd, EPOLL_CTL_ADD, w->fd, &ev) == 0) {
+      w->in_epoll = true;
+      w->registered = desired;
+    } else if (errno == EEXIST && ::epoll_ctl(epoll_fd, EPOLL_CTL_MOD, w->fd, &ev) == 0) {
+      w->in_epoll = true;
+      w->registered = desired;
+    }
+  } else {
+    if (::epoll_ctl(epoll_fd, EPOLL_CTL_MOD, w->fd, &ev) == 0) {
+      w->registered = desired;
+    } else if (errno == ENOENT) {
+      if (::epoll_ctl(epoll_fd, EPOLL_CTL_ADD, w->fd, &ev) == 0) {
+        w->in_epoll = true;
+        w->registered = desired;
+      } else {
+        w->in_epoll = false;
+        w->registered = 0;
+      }
+    }
+  }
+}
+
+void TransportShard::on_socket_event_fd(curl_socket_t s, int flags) {
+  if (!multi || stopped) return;
+  if (SockSlot* slot = find_sock(s); slot && slot->ws_owner) {
+    ws_ready(s, flags);
+    return;
+  }
+  int running = 0;
+  curl_multi_socket_action(multi, s, flags, &running);
+  check_multi_info();
+  if (!stopped) arm_fd(s);
+}
+#else
+void TransportShard::arm(const std::shared_ptr<SockWatch>& w) {
   if (w->removed) return;
-#ifdef _WIN32
+#if defined(_WIN32)
   if (w->failed) return;
   const bool read = w->want_read && !read_suppressed(w->fd);
   const long desired = (read ? FD_READ | FD_CLOSE : 0L) |
                        (w->want_write ? FD_WRITE | FD_CONNECT | FD_CLOSE : 0L);
   if (desired != w->selected_events) {
-    // Interest changes can race a completion already queued on the strand. Cancel only the
-    // event wait; the generation fence prevents its handler from touching a reused socket
-    // or clearing the armed flag of the replacement wait.
     ++w->generation;
     asio::error_code ignored;
     w->event.cancel(ignored);
@@ -1708,12 +2742,6 @@ void TransportCore::arm(const std::shared_ptr<SockWatch>& w) {
     w->selected_events = desired;
   }
   if (desired == 0 || w->armed) return;
-
-  // FD_WRITE is edge-triggered, unlike the level-triggered POSIX wait. Probe current
-  // readiness once before each one-shot wait, and post genuinely ready sockets to the
-  // strand. Otherwise the Winsock event wakes Asio with no timer or polling thread.
-  // Unlike resetting FD_WRITE with send(..., 0), this also works for QUIC/UDP sockets
-  // and cannot emit an empty datagram.
   fd_set reads, writes, errors;
   FD_ZERO(&reads);
   FD_ZERO(&writes);
@@ -1736,78 +2764,69 @@ void TransportCore::arm(const std::shared_ptr<SockWatch>& w) {
   w->armed = true;
   const std::uint64_t generation = w->generation;
   if (flags != 0) {
-    // Never drive curl inline from its socket callback, even for immediate readiness.
-    asio::post(strand, [self = shared_from_this(), w, generation, flags]() mutable {
+    asio::post(ctx, [this, w, generation, flags]() mutable {
       if (w->removed || w->generation != generation) return;
       w->armed = false;
-      if (!w->want_read || self->read_suppressed(w->fd)) flags &= ~CURL_CSELECT_IN;
+      if (!w->want_read || read_suppressed(w->fd)) flags &= ~CURL_CSELECT_IN;
       if (!w->want_write) flags &= ~CURL_CSELECT_OUT;
-      if (flags != 0) self->on_socket_event(w, flags);
-      else self->arm(w);
+      if (flags != 0) on_socket_event(w, flags);
+      else arm(w);
     });
     return;
   }
-  // The probe above found the socket not writable, so wait for FD_WRITE. Winsock records FD_WRITE
-  // only after a send() has failed with WSAEWOULDBLOCK and buffer space has returned. libcurl sends
-  // one chunk per socket action: when that send succeeded and left the socket not writable, no
-  // send has failed, FD_WRITE is never recorded, and the event wait alone would last until the
-  // operation deadline although the peer has drained the buffer. Poll select() as a bound.
   if (w->want_write) {
     w->write_poll_delay = kWritePollInitial;
     poll_write_readiness(w, generation);
   }
-  w->event.async_wait(asio::bind_executor(
-      strand, [self = shared_from_this(), w, generation](const asio::error_code& ec) {
-        if (w->removed || w->generation != generation) return;
-        w->armed = false;
-        if (ec == asio::error::operation_aborted) return;
-        WSANETWORKEVENTS events{};
-        if (ec || WSAEnumNetworkEvents(w->fd, w->event.native_handle(), &events) == SOCKET_ERROR) {
-          w->failed = true;
-          self->fail_watches_later();
-          return;
-        }
-        // EnumNetworkEvents atomically clears both the record and the manual-reset event.
-        // Recheck current interest: a paused HTTP/1.x response must stay in the kernel.
-        int observed = 0;
-        if (w->want_read && !self->read_suppressed(w->fd) &&
-            (events.lNetworkEvents & (FD_READ | FD_CLOSE)))
-          observed |= CURL_CSELECT_IN;
-        if (w->want_write && (events.lNetworkEvents & (FD_WRITE | FD_CONNECT | FD_CLOSE)))
-          observed |= CURL_CSELECT_OUT;
-        for (const int bit : {FD_READ_BIT, FD_WRITE_BIT, FD_CONNECT_BIT, FD_CLOSE_BIT}) {
-          if ((events.lNetworkEvents & (1L << bit)) && events.iErrorCode[bit] != 0)
-            observed |= CURL_CSELECT_ERR;
-        }
-        if (observed != 0) self->on_socket_event(w, observed);
-        else self->arm(w);
-      }));
+  w->event.async_wait([this, w, generation](const asio::error_code& ec) {
+    if (w->removed || w->generation != generation) return;
+    w->armed = false;
+    if (ec == asio::error::operation_aborted) return;
+    WSANETWORKEVENTS events{};
+    if (ec || WSAEnumNetworkEvents(w->fd, w->event.native_handle(), &events) == SOCKET_ERROR) {
+      w->failed = true;
+      fail_watches_later();
+      return;
+    }
+    int observed = 0;
+    if (w->want_read && !read_suppressed(w->fd) &&
+        (events.lNetworkEvents & (FD_READ | FD_CLOSE)))
+      observed |= CURL_CSELECT_IN;
+    if (w->want_write && (events.lNetworkEvents & (FD_WRITE | FD_CONNECT | FD_CLOSE)))
+      observed |= CURL_CSELECT_OUT;
+    for (const int bit : {FD_READ_BIT, FD_WRITE_BIT, FD_CONNECT_BIT, FD_CLOSE_BIT}) {
+      if ((events.lNetworkEvents & (1L << bit)) && events.iErrorCode[bit] != 0)
+        observed |= CURL_CSELECT_ERR;
+    }
+    if (observed != 0) on_socket_event(w, observed);
+    else arm(w);
+  });
 #else
   if (w->want_read && !w->armed_read && !read_suppressed(w->fd)) {
     w->armed_read = true;
     w->desc.async_wait(asio::posix::stream_descriptor::wait_read,
-                       asio::bind_executor(strand, [self = shared_from_this(), w](const asio::error_code& ec) {
+                       [this, w](const asio::error_code& ec) {
                          w->armed_read = false;
                          if (w->removed || ec == asio::error::operation_aborted) return;
-                         if (!w->want_read || self->read_suppressed(w->fd)) return;  // keep paused data in the kernel
-                         self->on_socket_event(w, ec ? CURL_CSELECT_ERR : CURL_CSELECT_IN);
-                       }));
+                         if (!w->want_read || read_suppressed(w->fd)) return;
+                         on_socket_event(w, ec ? CURL_CSELECT_ERR : CURL_CSELECT_IN);
+                       });
   }
   if (w->want_write && !w->armed_write) {
     w->armed_write = true;
     w->desc.async_wait(asio::posix::stream_descriptor::wait_write,
-                       asio::bind_executor(strand, [self = shared_from_this(), w](const asio::error_code& ec) {
+                       [this, w](const asio::error_code& ec) {
                          w->armed_write = false;
                          if (w->removed || ec == asio::error::operation_aborted) return;
-                         if (!w->want_write) return;  // a queued wait may outlive libcurl's write interest
-                         self->on_socket_event(w, ec ? CURL_CSELECT_ERR : CURL_CSELECT_OUT);
-                       }));
+                         if (!w->want_write) return;
+                         on_socket_event(w, ec ? CURL_CSELECT_ERR : CURL_CSELECT_OUT);
+                       });
   }
 #endif
 }
 
-void TransportCore::on_socket_event(const std::shared_ptr<SockWatch>& w, int flags) {
-  if (!multi) return;
+void TransportShard::on_socket_event(const std::shared_ptr<SockWatch>& w, int flags) {
+  if (!multi || stopped) return;
   if (w->ws_owner) {
     ws_ready(w, flags);
     return;
@@ -1815,100 +2834,136 @@ void TransportCore::on_socket_event(const std::shared_ptr<SockWatch>& w, int fla
   int running = 0;
   curl_multi_socket_action(multi, w->fd, flags, &running);
   check_multi_info();
-  if (!w->removed) arm(w);  // one-shot waits: re-arm whatever libcurl still wants
-}
-
-#ifdef _WIN32
-// Probes a pending write wait with select() on a short, growing interval. The interval stays small
-// because a missed FD_WRITE otherwise costs the whole interval per filled buffer, and bounded
-// because thousands of blocked uploads must not turn into a polling storm. Once the event fires,
-// the wait is replaced or the interest drops, the chain ends: a single timer per watch means a
-// newer wait replaces a pending poll instead of adding a second chain.
-void TransportCore::poll_write_readiness(const std::shared_ptr<SockWatch>& w, std::uint64_t generation) {
-  w->write_poll.expires_after(w->write_poll_delay);
-  w->write_poll_delay = (std::min)(w->write_poll_delay * 2, kWritePollMax);
-  w->write_poll.async_wait(asio::bind_executor(
-      strand, [self = shared_from_this(), w, generation](const asio::error_code& ec) {
-        if (ec || w->removed || w->failed || w->generation != generation || !w->armed || !w->want_write) return;
-        fd_set writes, errors;
-        FD_ZERO(&writes);
-        FD_ZERO(&errors);
-        FD_SET(w->fd, &writes);
-        FD_SET(w->fd, &errors);
-        timeval immediate{};
-        if (select(0, nullptr, &writes, &errors, &immediate) == SOCKET_ERROR) {
-          w->failed = true;
-          self->fail_watches_later();
-          return;
-        }
-        int flags = 0;
-        if (FD_ISSET(w->fd, &writes)) flags |= CURL_CSELECT_OUT;
-        if (FD_ISSET(w->fd, &errors)) flags |= CURL_CSELECT_ERR;
-        if (flags == 0) {
-          self->poll_write_readiness(w, generation);
-          return;
-        }
-        // The event wait is still pending. Retire it, then drive libcurl as the event would have;
-        // on_socket_event re-arms whatever libcurl still wants.
-        ++w->generation;
-        asio::error_code ignored;
-        w->event.cancel(ignored);
-        w->armed = false;
-        self->on_socket_event(w, flags);
-      }));
-}
-
-void TransportCore::fail_watches_later() {
-  if (stopped || watch_failure_pending) return;
-  watch_failure_pending = true;
-  // A socket callback is inside a libcurl call. Finish outside that call, on the same
-  // strand, rather than re-entering curl or waiting indefinitely on an unmonitored socket.
-  asio::post(strand, [self = shared_from_this()] {
-    self->watch_failure_pending = false;
-    if (self->stopped) return;
-    std::vector<std::shared_ptr<OperationState>> remaining;
-    remaining.reserve(self->active.size());
-    for (const auto& entry : self->active) remaining.push_back(entry.second);
-    for (const auto& op : remaining)
-      self->finish(op, Status::Failed, FailureKind::Other, CURLE_FAILED_INIT,
-                   "socket readiness monitoring failed");
-    for (auto& entry : self->socks) {
-      entry.second->removed = true;
-      entry.second->release_quiet();
-    }
-    self->socks.clear();
-  });
+  if (!w->removed && !stopped) arm(w);
 }
 #endif
 
-void TransportCore::shutdown() {
-  if (resolver) resolver->stop();
-  std::promise<void> cleaned;
-  std::future<void> cleaned_future = cleaned.get_future();
-  asio::post(strand, [this, &cleaned] {
-    stopped = true;
-    std::vector<std::shared_ptr<OperationState>> remaining;
-    remaining.reserve(active.size());
-    for (auto& entry : active) remaining.push_back(entry.second);
-    for (auto& op : remaining)
-      finish(op, Status::Cancelled, FailureKind::None, CURLE_OK, "transport shutdown");
-    dns_pending.clear();  // waiters were finished above; drop their references
-    dns_cache.clear();
-    set_timer(-1);
+#ifdef _WIN32
+void TransportShard::poll_write_readiness(const std::shared_ptr<SockWatch>& w, std::uint64_t generation) {
+  w->write_poll.expires_after(w->write_poll_delay);
+  w->write_poll_delay = (std::min)(w->write_poll_delay * 2, kWritePollMax);
+  w->write_poll.async_wait([this, w, generation](const asio::error_code& ec) {
+    if (ec || w->removed || w->failed || w->generation != generation || !w->armed || !w->want_write) return;
+    fd_set writes, errors;
+    FD_ZERO(&writes);
+    FD_ZERO(&errors);
+    FD_SET(w->fd, &writes);
+    FD_SET(w->fd, &errors);
+    timeval immediate{};
+    if (select(0, nullptr, &writes, &errors, &immediate) == SOCKET_ERROR) {
+      w->failed = true;
+      fail_watches_later();
+      return;
+    }
+    int flags = 0;
+    if (FD_ISSET(w->fd, &writes)) flags |= CURL_CSELECT_OUT;
+    if (FD_ISSET(w->fd, &errors)) flags |= CURL_CSELECT_ERR;
+    if (flags == 0) {
+      poll_write_readiness(w, generation);
+      return;
+    }
+    ++w->generation;
+    asio::error_code ignored;
+    w->event.cancel(ignored);
+    w->armed = false;
+    on_socket_event(w, flags);
+  });
+}
+
+void TransportShard::fail_watches_later() {
+  if (stopped || watch_failure_pending) return;
+  watch_failure_pending = true;
+  asio::post(ctx, [this] {
+    watch_failure_pending = false;
+    if (stopped) return;
+    std::vector<std::shared_ptr<OperationState>> remaining = active_list;
+    for (const auto& op : remaining)
+      finish(op, Status::Failed, FailureKind::Other, CURLE_FAILED_INIT,
+             "socket readiness monitoring failed");
     for (auto& entry : socks) {
       entry.second->removed = true;
       entry.second->release_quiet();
     }
     socks.clear();
+  });
+}
+#endif
+
+void TransportShard::shutdown() {
+  std::promise<void> cleaned;
+  std::future<void> cleaned_future = cleaned.get_future();
+  post([this, &cleaned] {
+    stopped = true;
+    std::vector<std::shared_ptr<OperationState>> remaining = active_list;
+    for (const auto& op : remaining)
+      finish(op, Status::Cancelled, FailureKind::None, CURLE_OK, "transport shutdown");
+#if defined(__linux__)
+    timers.clear();
+#endif
+    set_timer(-1);
+#if defined(__linux__)
+    for (auto& slot : sock_slots) {
+      if (!slot.active) continue;
+      slot.removed = true;
+      slot.release_quiet(epoll_fd);
+    }
+    sock_slots.clear();
+    for (auto& entry : sock_overflow) {
+      entry.second.removed = true;
+      entry.second.release_quiet(epoll_fd);
+    }
+    sock_overflow.clear();
+#else
+    for (auto& entry : socks) {
+      entry.second->removed = true;
+      entry.second->release_quiet();
+    }
+    socks.clear();
+#endif
+    for (auto& pooled : easy_pool) {
+      if (pooled.handle) curl_easy_cleanup(pooled.handle);
+    }
+    easy_pool.clear();
+    for (auto& entry : literal_resolve_cache) curl_slist_free_all(entry.second);
+    literal_resolve_cache.clear();
+    seeded_literals.clear();
+    last_seeded_host.clear();
+    last_seeded_port.clear();
     if (multi) {
-      curl_multi_cleanup(multi);  // closes cached idle connections
+      curl_multi_cleanup(multi);
       multi = nullptr;
     }
     cleaned.set_value();
   });
   cleaned_future.wait();
+#if !defined(__linux__)
   guard.reset();
-  for (auto& t : threads) t.join();
+#endif
+  if (thread.joinable()) thread.join();
+#if defined(__linux__)
+  {
+    std::lock_guard lock(post_mu);
+    accepting_posts = false;
+    post_q.clear();
+    drain_q.clear();
+    if (wake_fd >= 0) {
+      ::close(wake_fd);
+      wake_fd = -1;
+    }
+    if (epoll_fd >= 0) {
+      ::close(epoll_fd);
+      epoll_fd = -1;
+    }
+  }
+#endif
+}
+
+void TransportCore::shutdown() {
+  if (resolver) resolver->stop();
+  for (auto& shard : shards) shard->shutdown();
+  std::lock_guard lock(dns_mu);
+  dns_pending.clear();
+  dns_cache.clear();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1950,7 +3005,7 @@ bool header_line_safe(std::string_view s) {
 
 }  // namespace
 
-void TransportCore::ws_connected(const std::shared_ptr<OperationState>& op) {
+void TransportShard::ws_connected(const std::shared_ptr<OperationState>& op) {
   auto& ws = *op->ws;
   curl_socket_t fd = CURL_SOCKET_BAD;
   if (curl_easy_getinfo(op->easy, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK || fd == CURL_SOCKET_BAD) {
@@ -1959,11 +3014,20 @@ void TransportCore::ws_connected(const std::shared_ptr<OperationState>& op) {
   }
   op->note_connected();
   try {
+#if defined(__linux__)
+    SockSlot& slot = get_or_create_sock(fd);
+    slot.ws_owner = op.get();
+#else
     auto& slot = socks[fd];
     if (!slot) slot = std::make_shared<SockWatch>(ctx, fd);
     slot->ws_owner = op.get();
+#endif
   } catch (...) {
+#if defined(__linux__)
+    erase_sock(fd);
+#else
     socks.erase(fd);
+#endif
     finish(op, Status::Failed, FailureKind::Other, CURLE_FAILED_INIT, "socket readiness monitoring failed");
     return;
   }
@@ -1990,16 +3054,40 @@ void TransportCore::ws_connected(const std::shared_ptr<OperationState>& op) {
   if (!op->finished) ws_interest(op);
 }
 
-void TransportCore::ws_ready(const std::shared_ptr<SockWatch>& w, int flags) {
-  const auto it = active.find(w->ws_owner);
-  if (it == active.end()) return;
-  const std::shared_ptr<OperationState> op = it->second;
+#if defined(__linux__)
+void TransportShard::ws_ready(curl_socket_t s, int flags) {
+  SockSlot* slot = find_sock(s);
+  OperationState* raw = slot ? slot->ws_owner : nullptr;
+  if (!raw || !raw->in_active || raw->active_idx >= active_list.size() ||
+      active_list[raw->active_idx].get() != raw)
+    return;
+  const std::shared_ptr<OperationState> op = active_list[raw->active_idx];
   if (flags & CURL_CSELECT_OUT) ws_flush(op);
   if (!op->finished && (flags & (CURL_CSELECT_IN | CURL_CSELECT_ERR))) ws_read(op);
   if (!op->finished) ws_interest(op);
 }
 
-void TransportCore::ws_interest(const std::shared_ptr<OperationState>& op) {
+void TransportShard::ws_interest(const std::shared_ptr<OperationState>& op) {
+  auto& ws = *op->ws;
+  SockSlot* slot = find_sock(ws.fd);
+  if (!slot) return;
+  slot->want_read = true;  // until the end: a Close, the server's TCP close or an error
+  slot->want_write = ws.has_output();
+  arm_fd(ws.fd);
+}
+#else
+void TransportShard::ws_ready(const std::shared_ptr<SockWatch>& w, int flags) {
+  OperationState* raw = w->ws_owner;
+  if (!raw || !raw->in_active || raw->active_idx >= active_list.size() ||
+      active_list[raw->active_idx].get() != raw)
+    return;
+  const std::shared_ptr<OperationState> op = active_list[raw->active_idx];
+  if (flags & CURL_CSELECT_OUT) ws_flush(op);
+  if (!op->finished && (flags & (CURL_CSELECT_IN | CURL_CSELECT_ERR))) ws_read(op);
+  if (!op->finished) ws_interest(op);
+}
+
+void TransportShard::ws_interest(const std::shared_ptr<OperationState>& op) {
   auto& ws = *op->ws;
   const auto it = socks.find(ws.fd);
   if (it == socks.end()) return;
@@ -2007,8 +3095,9 @@ void TransportCore::ws_interest(const std::shared_ptr<OperationState>& op) {
   it->second->want_write = ws.has_output();
   arm(it->second);
 }
+#endif
 
-void TransportCore::ws_flush(const std::shared_ptr<OperationState>& op) {
+void TransportShard::ws_flush(const std::shared_ptr<OperationState>& op) {
   auto& ws = *op->ws;
   for (;;) {
     if (ws.out_offset == ws.out.size()) {
@@ -2029,7 +3118,7 @@ void TransportCore::ws_flush(const std::shared_ptr<OperationState>& op) {
   }
 }
 
-void TransportCore::ws_read(const std::shared_ptr<OperationState>& op) {
+void TransportShard::ws_read(const std::shared_ptr<OperationState>& op) {
   auto& ws = *op->ws;
   char buffer[16384];
   for (int round = 0; round < 64; ++round) {
@@ -2053,14 +3142,14 @@ void TransportCore::ws_read(const std::shared_ptr<OperationState>& op) {
   }
   // TLS may hold more decrypted bytes than socket readiness can show: continue on a later turn
   // instead of starving the other operations on the strand.
-  asio::post(strand, [self = shared_from_this(), op] {
+  post([this, op] {
     if (op->finished) return;
-    self->ws_read(op);
-    if (!op->finished) self->ws_interest(op);
+    ws_read(op);
+    if (!op->finished) ws_interest(op);
   });
 }
 
-bool TransportCore::ws_handshake(const std::shared_ptr<OperationState>& op, std::string_view& bytes) {
+bool TransportShard::ws_handshake(const std::shared_ptr<OperationState>& op, std::string_view& bytes) {
   auto& ws = *op->ws;
   const std::size_t before = ws.head.size();
   ws.head.append(bytes);
@@ -2101,7 +3190,7 @@ bool TransportCore::ws_handshake(const std::shared_ptr<OperationState>& op, std:
   return true;
 }
 
-bool TransportCore::ws_consume(const std::shared_ptr<OperationState>& op, std::string_view bytes) {
+bool TransportShard::ws_consume(const std::shared_ptr<OperationState>& op, std::string_view bytes) {
   auto& ws = *op->ws;
   if (ws.phase == WsState::Phase::Handshake && !ws_handshake(op, bytes)) return false;
   // After the server's Close, or a protocol failure, bytes are ignored until the server closes TCP.
@@ -2155,12 +3244,11 @@ bool TransportCore::ws_consume(const std::shared_ptr<OperationState>& op, std::s
       close = ws.decoder.close_code_for_error();
     }
     if (close) {
-      // Through the strand, so that what the callbacks above sent is written before the Close.
-      asio::post(strand, [self = shared_from_this(), op, code = *close] {
+      post([this, op, code = *close] {
         if (op->finished) return;
-        self->ws_send_close(op, code, {});
-        self->ws_flush(op);
-        if (!op->finished) self->ws_interest(op);
+        ws_send_close(op, code, {});
+        ws_flush(op);
+        if (!op->finished) ws_interest(op);
       });
     }
   }
@@ -2168,7 +3256,7 @@ bool TransportCore::ws_consume(const std::shared_ptr<OperationState>& op, std::s
   return !op->finished;
 }
 
-void TransportCore::ws_send(const std::shared_ptr<OperationState>& op, WsOpcode opcode, std::string payload) {
+void TransportShard::ws_send(const std::shared_ptr<OperationState>& op, WsOpcode opcode, std::string payload) {
   if (op->finished) return;
   auto& ws = *op->ws;
   if (ws.sent_close) return;
@@ -2181,22 +3269,20 @@ void TransportCore::ws_send(const std::shared_ptr<OperationState>& op, WsOpcode 
   if (!op->finished) ws_interest(op);
 }
 
-void TransportCore::ws_close(const std::shared_ptr<OperationState>& op, std::uint16_t code, std::string reason) {
+void TransportShard::ws_close(const std::shared_ptr<OperationState>& op, std::uint16_t code, std::string reason) {
   if (op->finished) return;
   auto& ws = *op->ws;
   if (ws.phase != WsState::Phase::Open && ws.phase != WsState::Phase::Closing) {
     finish(op, Status::Cancelled, FailureKind::None, CURLE_OK, "closed before the handshake completed");
     return;
   }
-  ws_send_close(op, code, reason);  // nothing when a Close was already sent
+  ws_send_close(op, code, reason);
   ws_flush(op);
   if (!op->finished) ws_interest(op);
 }
 
-// Queues the client's Close frame (code 0: an empty payload) and bounds the wait for the server's
-// Close and, after it, for the server's TCP close.
-void TransportCore::ws_send_close(const std::shared_ptr<OperationState>& op, std::uint16_t code,
-                                  std::string_view reason) {
+void TransportShard::ws_send_close(const std::shared_ptr<OperationState>& op, std::uint16_t code,
+                                   std::string_view reason) {
   auto& ws = *op->ws;
   if (ws.sent_close) return;
   ws.sent_close = true;
@@ -2207,33 +3293,48 @@ void TransportCore::ws_send_close(const std::shared_ptr<OperationState>& op, std
     ws.close_reason = std::string(reason);
   }
   ws.queue(WsOpcode::Close, code == 0 ? std::string() : ws_close_payload(code, reason));
+#if defined(__linux__)
+  arm_timer(ws.close_timer, std::chrono::steady_clock::now() + ws.req.close_timeout, TimerKind::WsClose, op);
+#else
   ws.close_timer.emplace(ctx);
   ws.close_timer->expires_after(ws.req.close_timeout);
-  ws.close_timer->async_wait(asio::bind_executor(strand, [self = shared_from_this(), op](const asio::error_code& ec) {
+  ws.close_timer->async_wait([this, op](const asio::error_code& ec) {
     if (ec || op->finished) return;
     const auto& state = *op->ws;
-    if (state.received_close || state.ending) self->ws_end(op);
+    if (state.received_close || state.ending) ws_end(op);
     else
-      self->finish(op, Status::Failed, FailureKind::Receive, CURLE_OPERATION_TIMEDOUT,
-                   "the server did not answer the Close frame");
-  }));
+      finish(op, Status::Failed, FailureKind::Receive, CURLE_OPERATION_TIMEDOUT,
+             "the server did not answer the Close frame");
+  });
+#endif
 }
 
-void TransportCore::ws_end(const std::shared_ptr<OperationState>& op) {
+void TransportShard::ws_end(const std::shared_ptr<OperationState>& op) {
   const auto& ws = *op->ws;
   if (ws.ending) finish(op, ws.ending->status, ws.ending->failure, CURLE_OK, ws.ending->detail.c_str());
   else finish(op, Status::Completed, FailureKind::None, CURLE_OK, "");
 }
 
-// Called by finish() before the easy handle, and with it the connection, is released.
-void TransportCore::ws_release(OperationState& op) {
+void TransportShard::ws_release(OperationState& op) {
   auto& ws = *op.ws;
   ws.accepting.store(false, std::memory_order_relaxed);
+#if defined(__linux__)
+  cancel_timer(ws.close_timer);
+#else
   if (ws.close_timer) {
     ws.close_timer->cancel();
     ws.close_timer.reset();
   }
+#endif
   if (ws.fd == CURL_SOCKET_BAD) return;
+#if defined(__linux__)
+  if (SockSlot* slot = find_sock(ws.fd); slot && slot->ws_owner == &op) {
+    slot->ws_owner = nullptr;
+    slot->removed = true;
+    slot->release_quiet(epoll_fd);
+    erase_sock(ws.fd);
+  }
+#else
   const auto it = socks.find(ws.fd);
   if (it != socks.end() && it->second->ws_owner == &op) {
     it->second->ws_owner = nullptr;
@@ -2241,6 +3342,7 @@ void TransportCore::ws_release(OperationState& op) {
     it->second->release_quiet();
     socks.erase(it);
   }
+#endif
   ws.fd = CURL_SOCKET_BAD;
 }
 
@@ -2265,13 +3367,19 @@ void Operation::cancel() noexcept {
   if (!state_) return;
   if (state_->finishing.load(std::memory_order_relaxed)) return;
   auto core = state_->owner.lock();
-  if (!core) return;  // transport gone: shutdown already delivered the outcome
+  if (!core || !state_->shard) return;
   try {
-    // Weak capture: a handler parked in the io_context after shutdown must not own the core that
-    // owns the io_context.
-    asio::post(core->strand, [weak = state_->owner, st = state_] {
-      if (auto self = weak.lock()) self->finish(st, Status::Cancelled, FailureKind::None, CURLE_OK, "cancelled");
+    TransportShard* shard = state_->shard;
+#if defined(__linux__)
+    shard->post_cmd(TransportShard::ShardCmd{TransportShard::ShardCmd::Kind::Cancel, state_, {}});
+#else
+    shard->post([weak = state_->owner, shard, st = state_] {
+      if (auto self = weak.lock()) {
+        (void)self;
+        shard->finish(st, Status::Cancelled, FailureKind::None, CURLE_OK, "cancelled");
+      }
     });
+#endif
   } catch (...) {
   }
 }
@@ -2280,11 +3388,19 @@ void Operation::resume() noexcept {
   if (!state_) return;
   if (state_->finishing.load(std::memory_order_relaxed)) return;
   auto core = state_->owner.lock();
-  if (!core) return;
+  if (!core || !state_->shard) return;
   try {
-    asio::post(core->strand, [weak = state_->owner, st = state_] {
-      if (auto self = weak.lock()) self->resume(st);
+    TransportShard* shard = state_->shard;
+#if defined(__linux__)
+    shard->post_cmd(TransportShard::ShardCmd{TransportShard::ShardCmd::Kind::Resume, state_, {}});
+#else
+    shard->post([weak = state_->owner, shard, st = state_] {
+      if (auto self = weak.lock()) {
+        (void)self;
+        shard->resume(st);
+      }
     });
+#endif
   } catch (...) {
   }
 }
@@ -2328,10 +3444,22 @@ Transport::~Transport() {
 }
 
 Operation Transport::start(HttpRequest request, Callbacks callbacks) {
-  auto op = std::make_shared<OperationState>(core_, std::move(request), std::move(callbacks), core_->opts);
-  op->core = core_.get();
-  op->setup();
-  asio::post(core_->strand, [core = core_, op] { core->begin(op); });
+  TransportShard* shard = core_->pick_shard(request.url, request.http_version, false);
+  std::shared_ptr<OperationState> op;
+  try {
+    op = std::make_shared<OperationState>(core_, std::move(request), std::move(callbacks), core_->opts);
+    op->shard = shard;
+    op->counted_in_flight = true;
+#if defined(__linux__)
+    shard->post_cmd(TransportShard::ShardCmd{TransportShard::ShardCmd::Kind::Begin, op, {}});
+#else
+    shard->post([core = core_, shard, op] { shard->begin(op); });
+#endif
+  } catch (...) {
+    if (op) op->counted_in_flight = false;
+    shard->in_flight.fetch_sub(1, std::memory_order_relaxed);
+    throw;
+  }
   return Operation(std::move(op));
 }
 
@@ -2346,7 +3474,7 @@ RuntimeInfo Transport::runtime_info() const {
   return out;
 }
 
-unsigned Transport::io_threads() const noexcept { return static_cast<unsigned>(core_->threads.size()); }
+unsigned Transport::io_threads() const noexcept { return static_cast<unsigned>(core_->shards.size()); }
 
 struct WsSessionState {
   std::shared_ptr<OperationState> op;
@@ -2372,10 +3500,14 @@ bool WsSession::send(WsOpcode opcode, std::string message) {
   if (op->finishing.load(std::memory_order_relaxed) || !op->ws->accepting.load(std::memory_order_relaxed))
     return false;
   auto core = op->owner.lock();
-  if (!core) return false;
+  if (!core || !op->shard) return false;
   try {
-    asio::post(core->strand, [weak = op->owner, op, opcode, message = std::move(message)]() mutable {
-      if (auto self = weak.lock()) self->ws_send(op, opcode, std::move(message));
+    TransportShard* shard = op->shard;
+    shard->post([weak = op->owner, shard, op, opcode, message = std::move(message)]() mutable {
+      if (auto self = weak.lock()) {
+        (void)self;
+        shard->ws_send(op, opcode, std::move(message));
+      }
     });
   } catch (...) {
     return false;
@@ -2395,12 +3527,16 @@ void WsSession::close(std::uint16_t code, std::string reason) {
   if (op->finishing.load(std::memory_order_relaxed)) return;
   op->ws->accepting.store(false, std::memory_order_relaxed);
   auto core = op->owner.lock();
-  if (!core) return;
+  if (!core || !op->shard) return;
   if (!ws_close_code_valid(code)) code = ws_close::Normal;
   if (reason.size() > 123 || !ws_utf8_valid(reason)) reason.clear();
   try {
-    asio::post(core->strand, [weak = op->owner, op, code, reason = std::move(reason)]() mutable {
-      if (auto self = weak.lock()) self->ws_close(op, code, std::move(reason));
+    TransportShard* shard = op->shard;
+    shard->post([weak = op->owner, shard, op, code, reason = std::move(reason)]() mutable {
+      if (auto self = weak.lock()) {
+        (void)self;
+        shard->ws_close(op, code, std::move(reason));
+      }
     });
   } catch (...) {
   }
@@ -2411,11 +3547,19 @@ void WsSession::cancel() noexcept {
   const auto& op = state_->op;
   if (op->finishing.load(std::memory_order_relaxed)) return;
   auto core = op->owner.lock();
-  if (!core) return;  // transport gone: shutdown already delivered the outcome
+  if (!core || !op->shard) return;
   try {
-    asio::post(core->strand, [weak = op->owner, op] {
-      if (auto self = weak.lock()) self->finish(op, Status::Cancelled, FailureKind::None, CURLE_OK, "cancelled");
+    TransportShard* shard = op->shard;
+#if defined(__linux__)
+    shard->post_cmd(TransportShard::ShardCmd{TransportShard::ShardCmd::Kind::Cancel, op, {}});
+#else
+    shard->post([weak = op->owner, shard, op] {
+      if (auto self = weak.lock()) {
+        (void)self;
+        shard->finish(op, Status::Cancelled, FailureKind::None, CURLE_OK, "cancelled");
+      }
     });
+#endif
   } catch (...) {
   }
 }
@@ -2466,23 +3610,26 @@ WsSession open_websocket(Transport& transport, WsRequest request, WsCallbacks ca
         !header_line_safe(h.value))
       error = "invalid handshake header";
 
+  TransportShard* shard = core->pick_shard(http.url, HttpVersion::Http1_1, true);
   auto op = std::make_shared<OperationState>(core, std::move(http), Callbacks{}, core->opts);
   op->ws = std::make_unique<WsState>(std::move(request), std::move(callbacks));
   op->ws->secure = secure;
-  // The operation's single outcome becomes the session's; the raw pointer cannot dangle because
-  // finish() holds the operation while it calls on_done.
   op->cb.on_done = [raw = op.get()](const Result& r) {
     const WsState& ws = *raw->ws;
     if (ws.cb.on_done) ws.cb.on_done(ws_result(ws, r));
   };
-  op->core = core.get();
-  op->setup();
+  op->shard = shard;
+  op->counted_in_flight = true;
   if (!error.empty()) {
     op->setup_error = error;
     op->setup_failure = FailureKind::Misuse;
     op->setup_code = CURLE_URL_MALFORMAT;
   }
-  asio::post(core->strand, [core, op] { core->begin(op); });
+#if defined(__linux__)
+  shard->post_cmd(TransportShard::ShardCmd{TransportShard::ShardCmd::Kind::Begin, op, {}});
+#else
+  shard->post([core, shard, op] { shard->begin(op); });
+#endif
   return WsSession(std::make_shared<WsSessionState>(WsSessionState{op}));
 }
 

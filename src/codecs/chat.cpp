@@ -114,7 +114,25 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
     if (unknown_event) return fail(ErrorKind::Unsupported, reason::chat::stream_event_unknown);
     return fail(named_error ? ErrorKind::RemoteFailure : ErrorKind::ProtocolCorrupt, named_error ? reason::chat::remote_error_event : reason::chat::response_object_required);
   }
-  const auto object = root.get("object");
+  json::Value root_id, root_model, root_object, root_created, choices, root_usage, root_error, root_obfuscation;
+  std::size_t unknown_root = 0;
+  const auto upstream_key = served::upstream_key(descriptor_);
+  for (auto member : root.members()) {
+    const auto k = member.key;
+    if (k == "id") root_id = member.value;
+    else if (k == "model") root_model = member.value;
+    else if (k == "object") root_object = member.value;
+    else if (k == "created") root_created = member.value;
+    else if (k == "choices") choices = member.value;
+    else if (k == "usage") root_usage = member.value;
+    else if (k == "error") root_error = member.value;
+    else if (k == upstream_key) {}
+    else {
+      if (k == "obfuscation") root_obfuscation = member.value;
+      ++unknown_root;
+    }
+  }
+  const auto object = root_object;
   std::string wire_type = named_error ? std::string(event)
       : object.is_string() && !object.as_string().empty() ? std::string(object.as_string())
       : !event.empty() ? std::string(event)
@@ -127,15 +145,16 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
     return fail(classified.kind, refusal);
   }
   if (!emit(RawWire{std::move(wire_type), wire})) return false;
-  if (root.get("error").valid()) return fail(ErrorKind::RemoteFailure, reason::chat::remote_error_property);
+  if (root_error.valid()) return fail(ErrorKind::RemoteFailure, reason::chat::remote_error_property);
   if (done_) return fail(ErrorKind::ProtocolCorrupt, reason::chat::done_frame_after);
-  for (auto name : {"id", "model", "object"}) if (!root.get(name).is_string()) return fail(ErrorKind::ProtocolCorrupt, reason::chat::metadata_string_required);
-  if (root.get("object").as_string() != (streaming ? "chat.completion.chunk" : "chat.completion")) return fail(ErrorKind::Unsupported, reason::chat::object_tag_unknown);
-  auto created = root.get("created");
+  if (!root_id.is_string() || !root_model.is_string() || !root_object.is_string())
+    return fail(ErrorKind::ProtocolCorrupt, reason::chat::metadata_string_required);
+  if (root_object.as_string() != (streaming ? "chat.completion.chunk" : "chat.completion")) return fail(ErrorKind::Unsupported, reason::chat::object_tag_unknown);
+  auto created = root_created;
   if (!unsigned_count(created)) return fail(ErrorKind::ProtocolCorrupt, reason::chat::created_required);
   // Stream identity is id + model. Some OpenAI-compatible servers stamp each chunk with
   // the current time, so created may repeat or advance between chunks but never go back.
-  if (begun_ && (generation_ != root.get("id").as_string() || model_ != root.get("model").as_string()))
+  if (begun_ && (generation_ != root_id.as_string() || model_ != root_model.as_string()))
     return fail(ErrorKind::ProtocolCorrupt, reason::chat::identity_changed);
   if (begun_ && uint_value(created) < created_) return fail(ErrorKind::ProtocolCorrupt, reason::chat::created_decreased);
   created_ = uint_value(created);
@@ -145,30 +164,35 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
     case served::UpstreamSeen::Unusable: ++diagnostics_.unknown_properties; break;
     case served::UpstreamSeen::Fine: break;
   }
-  unknown(root, {"id", "model", "object", "created", "choices", "usage", "error", served::upstream_key(descriptor_)});
-  auto choices = root.get("choices");
+  diagnostics_.unknown_properties += unknown_root;
   // A bare envelope without choices is still malformed; omitted-choice heartbeats carry
   // an explicit usage slot or obfuscation metadata rather than silently losing a choice.
   const bool omitted_choices = streaming && !choices.valid() &&
-      (root.get("usage").valid() || root.get("obfuscation").is_string());
+      (root_usage.valid() || root_obfuscation.is_string());
   if (!choices.is_array() && !omitted_choices)
     return fail(ErrorKind::ProtocolCorrupt, reason::chat::choices_array_required);
   const auto choice_count = choices.is_array() ? choices.size() : 0;
   if (choice_count > 1) return fail(ErrorKind::Unsupported, reason::chat::choices_multiple_unsupported);
   if (!begun_) {
-    generation_ = root.get("id").as_string();
-    model_ = root.get("model").as_string();
+    generation_ = root_id.as_string();
+    model_ = root_model.as_string();
     // Chat has never bound replay to the served name (compatible servers report their own), so the
     // name is only recorded.
     served::observe(descriptor_, accumulator_, context_, model_, false);
     if (!emit(Begin{generation_}) || !emit(MessageBegin{{0}, generation_, Role::Assistant, context_})) return false;
     begun_ = true;
   }
-  auto usage_value = root;
-  for (const auto& key : descriptor_.usage_path()) {
-    if (!usage_value.valid()) break;
-    if (!usage_value.is_object()) return fail(ErrorKind::ProtocolCorrupt, reason::chat::usage_path_invalid);
-    usage_value = usage_value.get(key);
+  json::Value usage_value;
+  const auto& usage_path = descriptor_.usage_path();
+  if (usage_path.size() == 1 && usage_path[0] == "usage") {
+    usage_value = root_usage;
+  } else {
+    usage_value = root;
+    for (const auto& key : usage_path) {
+      if (!usage_value.valid()) break;
+      if (!usage_value.is_object()) return fail(ErrorKind::ProtocolCorrupt, reason::chat::usage_path_invalid);
+      usage_value = usage_value.get(key);
+    }
   }
   if (choice_count == 0) {
     // Omitted or empty choices are genuine metadata heartbeats, not missing semantic deltas.
@@ -178,18 +202,28 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
     const bool terminal_tail = stopped_ || audio_usage_tail_;
     auto choice = choices.at(0);
     if (!choice.is_object()) return fail(ErrorKind::ProtocolCorrupt, reason::chat::choice_object_required);
-    unknown(choice, {"index", "message", "delta", "finish_reason", "logprobs"});
-    if (auto opposite = choice.get(streaming ? "message" : "delta"); opposite.valid())
+    json::Value choice_index, choice_message, choice_delta, reason, lp;
+    std::size_t unknown_choice = 0;
+    for (auto member : choice.members()) {
+      const auto k = member.key;
+      if (k == "index") choice_index = member.value;
+      else if (k == "message") choice_message = member.value;
+      else if (k == "delta") choice_delta = member.value;
+      else if (k == "finish_reason") reason = member.value;
+      else if (k == "logprobs") lp = member.value;
+      else ++unknown_choice;
+    }
+    diagnostics_.unknown_properties += unknown_choice;
+    if (auto opposite = streaming ? choice_message : choice_delta; opposite.valid())
       return fail(opposite.is_object() ? ErrorKind::Unsupported : ErrorKind::ProtocolCorrupt, reason::chat::choice_shape_invalid);
-    auto index = choice.get("index");
+    auto index = choice_index;
     if (!unsigned_count(index)) return fail(ErrorKind::ProtocolCorrupt, reason::chat::choice_index_required);
     if (uint_value(index) != 0) return fail(ErrorKind::Unsupported, reason::chat::choice_index_unsupported);
-    if (auto lp = choice.get("logprobs"); lp.valid() && !lp.is_null()) {
+    if (lp.valid() && !lp.is_null()) {
       if (!lp.is_object()) return fail(ErrorKind::ProtocolCorrupt, reason::chat::logprobs_invalid);
       return fail(ErrorKind::Unsupported, reason::chat::logprobs_placement_unsupported);
     }
-    auto reason = choice.get("finish_reason");
-    const auto delta = choice.get(streaming ? "delta" : "message");
+    const auto delta = streaming ? choice_delta : choice_message;
     const auto expiry_audio = delta.get("audio");
     // The usage-terminated audio expiry tail may omit finish_reason entirely. That is
     // not permission for ordinary choices, incomplete audio or semantic tails to omit it.
@@ -274,29 +308,43 @@ bool Codec::document(std::string_view bytes, std::string_view event, bool stream
 }
 bool Codec::item(json::Value value, bool streaming) {
   if (!value.is_object()) return fail(ErrorKind::ProtocolCorrupt, reason::chat::delta_object_required);
-  unknown(value, {"role", "content", "refusal", "tool_calls", "function_call", "annotations", "audio", "images", "reasoning", "reasoning_content", "reasoning_details"});
-  auto role = value.get("role");
+  json::Value role, content, refusal, calls, legacy, ann, aud, imgs, reasoning, reasoning_content, rdetails;
+  std::size_t unknown_item = 0;
+  for (auto member : value.members()) {
+    const auto k = member.key;
+    if (k == "role") role = member.value;
+    else if (k == "content") content = member.value;
+    else if (k == "refusal") refusal = member.value;
+    else if (k == "tool_calls") calls = member.value;
+    else if (k == "function_call") legacy = member.value;
+    else if (k == "annotations") ann = member.value;
+    else if (k == "audio") aud = member.value;
+    else if (k == "images") imgs = member.value;
+    else if (k == "reasoning") reasoning = member.value;
+    else if (k == "reasoning_content") reasoning_content = member.value;
+    else if (k == "reasoning_details") rdetails = member.value;
+    else ++unknown_item;
+  }
+  diagnostics_.unknown_properties += unknown_item;
   if ((!streaming && !role.valid()) || (role.valid() && (!role.is_string() || role.as_string() != "assistant"))) return fail(ErrorKind::ProtocolCorrupt, reason::chat::role_assistant_required);
-  if (auto legacy = value.get("function_call"); legacy.valid() && !legacy.is_null())
+  if (legacy.valid() && !legacy.is_null())
     return fail(legacy.is_object() ? ErrorKind::Unsupported : ErrorKind::ProtocolCorrupt, reason::chat::message_feature_unsupported);
-  if (!annotations(value.get("annotations"))) return false;
-  auto reasoning = value.get("reasoning"), reasoning_content = value.get("reasoning_content");
+  if (ann.valid() && !annotations(ann)) return false;
   for (auto fragment : {reasoning, reasoning_content})
     if (fragment.valid() && !fragment.is_null() && !fragment.is_string())
       return fail(ErrorKind::ProtocolCorrupt, reason::chat::reasoning_type_invalid);
   if (reasoning.is_string() && reasoning_content.is_string() && !json::equal(reasoning, reasoning_content))
     return fail(ErrorKind::Unsupported, reason::chat::reasoning_alias_contradiction);
   if (!text(reasoning_content.is_string() ? reasoning_content : reasoning, PartKind::Thinking, streaming) ||
-      !reasoning_details(value.get("reasoning_details"), streaming)) return false;
-  auto content = value.get("content");
+      (rdetails.valid() && !reasoning_details(rdetails, streaming))) return false;
   if (!streaming && !content.valid()) return fail(ErrorKind::ProtocolCorrupt, reason::chat::message_content_required);
-  if (!this->content(content, streaming) || !text(value.get("refusal"), PartKind::Refusal, streaming)) return false;
-  if (auto calls = value.get("tool_calls"); calls.valid()) {
+  if (!this->content(content, streaming) || (refusal.valid() && !text(refusal, PartKind::Refusal, streaming))) return false;
+  if (calls.valid()) {
     if (!calls.is_array()) return fail(ErrorKind::ProtocolCorrupt, reason::chat::tool_calls_array_required);
     uint64_t pos = 0;
     for (auto call : calls.elements()) if (!tool(call, streaming, pos++)) return false;
   }
-  if (!audio(value.get("audio"), streaming) || !images(value.get("images"))) return false;
+  if ((aud.valid() && !audio(aud, streaming)) || (imgs.valid() && !images(imgs))) return false;
   return true;
 }
 bool Codec::annotations(json::Value value) {
@@ -644,7 +692,12 @@ bool Codec::usage(json::Value value) {
   const auto leaves = [&](const auto& self, json::Value node, const std::string& path) -> void {
     if (node.is_object()) {
       for (auto member : node.members()) {
-        if (path.empty() && codecs::monetary_member(member.key)) continue;
+        if (path.empty()) {
+          if (codecs::monetary_member(member.key)) continue;
+          if (!member.value.is_object() && !member.value.is_array() &&
+              (member.key == "prompt_tokens" || member.key == "completion_tokens" || member.key == "total_tokens"))
+            continue;
+        }
         self(self, member.value, path.empty() ? std::string(member.key) : path + "." + std::string(member.key));
       }
     } else if (node.is_array()) {

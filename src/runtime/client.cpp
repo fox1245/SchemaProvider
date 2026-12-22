@@ -95,16 +95,120 @@ Result blocked_result(bool host_pumped) {
 // Workers own only Core, not the executor containing their thread handles. Thus a
 // shutdown on a worker can detach those existing handles without a reaper thread.
 class PoolExecutor final : public Executor {
+  struct TimerHeap {
+    struct Slot {
+      SteadyTime at{};
+      std::uint32_t gen = 1;
+      std::size_t pos = kInvalidPos;
+      bool active = false;
+      Task task;
+    };
+    static constexpr std::size_t kInvalidPos = std::numeric_limits<std::size_t>::max();
+    std::vector<Slot> slots;
+    std::vector<std::size_t> heap;
+    std::vector<std::size_t> free_slots;
+
+    static Timer make_id(std::size_t idx, std::uint32_t gen) noexcept {
+      return (static_cast<Timer>(gen) << 32) | static_cast<Timer>(idx + 1);
+    }
+    bool less(std::size_t a, std::size_t b) const noexcept { return slots[a].at < slots[b].at; }
+    void swap_pos(std::size_t pa, std::size_t pb) noexcept {
+      std::swap(heap[pa], heap[pb]);
+      slots[heap[pa]].pos = pa;
+      slots[heap[pb]].pos = pb;
+    }
+    void sift_up(std::size_t p) noexcept {
+      while (p > 0) {
+        const std::size_t parent = (p - 1) / 2;
+        if (!less(heap[p], heap[parent])) break;
+        swap_pos(p, parent);
+        p = parent;
+      }
+    }
+    void sift_down(std::size_t p) noexcept {
+      const std::size_t n = heap.size();
+      for (;;) {
+        std::size_t best = p;
+        const std::size_t l = 2 * p + 1;
+        const std::size_t r = l + 1;
+        if (l < n && less(heap[l], heap[best])) best = l;
+        if (r < n && less(heap[r], heap[best])) best = r;
+        if (best == p) break;
+        swap_pos(p, best);
+        p = best;
+      }
+    }
+    Timer schedule(SteadyTime at, Task task) {
+      std::size_t idx = 0;
+      if (!free_slots.empty()) {
+        idx = free_slots.back();
+        free_slots.pop_back();
+      } else {
+        idx = slots.size();
+        slots.emplace_back();
+      }
+      Slot& s = slots[idx];
+      s.at = at;
+      s.task = std::move(task);
+      s.active = true;
+      s.pos = heap.size();
+      heap.push_back(idx);
+      sift_up(s.pos);
+      return make_id(idx, s.gen);
+    }
+    Task cancel(Timer id) noexcept {
+      Task released;
+      if (!id) return released;
+      const std::size_t idx = static_cast<std::size_t>(id & 0xFFFFFFFFULL) - 1;
+      const std::uint32_t gen = static_cast<std::uint32_t>(id >> 32);
+      if (idx >= slots.size()) return released;
+      Slot& s = slots[idx];
+      if (!s.active || s.gen != gen) return released;
+      const std::size_t p = s.pos;
+      const std::size_t last = heap.size() - 1;
+      if (p != last) swap_pos(p, last);
+      heap.pop_back();
+      if (p < heap.size()) {
+        if (p > 0 && less(heap[p], heap[(p - 1) / 2])) sift_up(p);
+        else sift_down(p);
+      }
+      s.active = false;
+      s.pos = kInvalidPos;
+      s.gen = (s.gen + 1) ? (s.gen + 1) : 1;
+      released = std::move(s.task);
+      s.task = nullptr;
+      free_slots.push_back(idx);
+      return released;
+    }
+    bool empty() const noexcept { return heap.empty(); }
+    SteadyTime next_time() const noexcept { return slots[heap.front()].at; }
+    Task pop_top() noexcept {
+      const std::size_t idx = heap.front();
+      Slot& s = slots[idx];
+      const std::size_t last = heap.size() - 1;
+      if (last != 0) swap_pos(0, last);
+      heap.pop_back();
+      if (!heap.empty()) sift_down(0);
+      s.active = false;
+      s.pos = kInvalidPos;
+      s.gen = (s.gen + 1) ? (s.gen + 1) : 1;
+      Task task = std::move(s.task);
+      s.task = nullptr;
+      free_slots.push_back(idx);
+      return task;
+    }
+  };
+  struct Sleeper {
+    SteadyTime wake_at = SteadyTime::max();
+    Sleeper* prev = nullptr;
+    Sleeper* next = nullptr;
+  };
   struct Core {
     std::mutex mutex;
     std::condition_variable wake;
     std::deque<Task> ready;
-    using Key = std::pair<SteadyTime, Timer>;
-    using Timers = std::map<Key, Task>;
-    Timers timers;
-    std::unordered_map<Timer, std::map<Key, Task>::iterator> timer_index;
-    Timer next_timer = 1;
-    std::size_t sleepers = 0;
+    TimerHeap timers;
+    Sleeper* sleepers_head = nullptr;
     bool stopping = false;
   };
   std::shared_ptr<Core> core_ = std::make_shared<Core>();
@@ -118,12 +222,8 @@ class PoolExecutor final : public Executor {
       {
         std::unique_lock lock(core->mutex);
         for (;;) {
-          if (!core->timers.empty() &&
-              core->timers.begin()->first.first <= std::chrono::steady_clock::now()) {
-            auto timer = core->timers.begin();
-            core->timer_index.erase(timer->first.second);
-            task = std::move(timer->second);
-            core->timers.erase(timer);
+          if (!core->timers.empty() && core->timers.next_time() <= std::chrono::steady_clock::now()) {
+            task = core->timers.pop_top();
             break;
           }
           if (!core->ready.empty()) {
@@ -132,13 +232,18 @@ class PoolExecutor final : public Executor {
             break;
           }
           if (core->stopping) { pool_thread = nullptr; return; }
-          ++core->sleepers;
-          if (core->timers.empty()) core->wake.wait(lock);
-          else {
-            const auto wake_at = core->timers.begin()->first.first;
-            core->wake.wait_until(lock, wake_at);
-          }
-          --core->sleepers;
+          Sleeper self;
+          const bool has_timer = !core->timers.empty();
+          self.wake_at = has_timer ? core->timers.next_time() : SteadyTime::max();
+          self.prev = nullptr;
+          self.next = core->sleepers_head;
+          if (core->sleepers_head) core->sleepers_head->prev = &self;
+          core->sleepers_head = &self;
+          if (!has_timer) core->wake.wait(lock);
+          else core->wake.wait_until(lock, self.wake_at);
+          if (self.prev) self.prev->next = self.next;
+          else core->sleepers_head = self.next;
+          if (self.next) self.next->prev = self.prev;
         }
       }
       try { task(); } catch (...) { /* An operation boundary owns error delivery. */ }
@@ -159,7 +264,7 @@ class PoolExecutor final : public Executor {
       std::lock_guard lock(core_->mutex);
       if (core_->stopping) return;
       core_->ready.push_back(std::move(task));
-      wake = core_->sleepers != 0;
+      wake = core_->sleepers_head != nullptr;
     }
     // Wait admission and queue publication share the mutex: an active worker
     // cannot miss this task when it next checks the queue before sleeping.
@@ -168,57 +273,45 @@ class PoolExecutor final : public Executor {
   Timer schedule(SteadyTime at, Task task) override {
     Timer id;
     bool wake = false;
-    Core::Timers::node_type rollback;
     {
       std::lock_guard lock(core_->mutex);
       if (core_->stopping) return 0;
-      const bool earlier = core_->timers.empty() || at < core_->timers.begin()->first.first;
-      id = core_->next_timer++;
-      auto entry = core_->timers.emplace(Core::Key{at, id}, std::move(task)).first;
-      try { core_->timer_index.emplace(id, entry); }
-      catch (...) { rollback = core_->timers.extract(entry); throw; }
-      if (earlier) wake = core_->sleepers != 0;
+      id = core_->timers.schedule(at, std::move(task));
+      // Wake only when at least one worker is asleep and none will wake by `at`.
+      if (core_->sleepers_head != nullptr) {
+        wake = true;
+        for (Sleeper* s = core_->sleepers_head; s != nullptr; s = s->next) {
+          if (s->wake_at <= at) { wake = false; break; }
+        }
+      }
     }
-    // Broadcast even when only one sleeper was observed: after unlocking,
-    // another worker may enter wait and steal notify_one from an old sleeper
-    // whose timeout predates this update (or whose wait was indefinite).
-    if (wake) core_->wake.notify_all();
+    if (wake) core_->wake.notify_one();
     return id;
   }
   void cancel(Timer id) noexcept override {
-    // Destroy cancelled captures outside the queue lock: their destructors may
-    // release an operation or executor. No stale timer heap retains requests.
+    // Destroy cancelled captures outside the queue lock; removing a timer can
+    // never move the earliest remaining expiry earlier, so no wakeup is needed.
     Task released;
-    bool wake = false;
     {
       std::lock_guard lock(core_->mutex);
-      auto found = core_->timer_index.find(id);
-      if (found == core_->timer_index.end()) return;
-      const bool first = found->second == core_->timers.begin();
-      const auto at = found->second->first.first;
-      released = std::move(found->second->second);
-      core_->timers.erase(found->second);
-      core_->timer_index.erase(found);
-      if (first && (core_->timers.empty() || core_->timers.begin()->first.first != at))
-        wake = core_->sleepers != 0;
+      released = core_->timers.cancel(id);
     }
-    // The same unlocked sleeper-count race applies when recomputing the bound
-    // after earliest removal. Do not choose a single arbitrary waiter.
-    if (wake) core_->wake.notify_all();
+    (void)released;
   }
   SteadyTime now() const noexcept override { return std::chrono::steady_clock::now(); }
   WallTime wall_now() const noexcept override { return std::chrono::system_clock::now(); }
   bool in_thread() const noexcept override { return pool_thread != nullptr || runtime_depth != 0; }
   void shutdown() noexcept override {
     std::vector<std::thread> threads;
-    std::map<Core::Key, Task> released;
+    std::vector<TimerHeap::Slot> released;
     {
       std::lock_guard shutdown_lock(shutdown_mutex_);
       {
         std::lock_guard lock(core_->mutex);
         core_->stopping = true;
-        core_->timer_index.clear();
-        released.swap(core_->timers);
+        released.swap(core_->timers.slots);
+        core_->timers.heap.clear();
+        core_->timers.free_slots.clear();
       }
       threads.swap(threads_);
     }
@@ -327,12 +420,15 @@ struct ClientState : std::enable_shared_from_this<ClientState> {
   std::shared_ptr<AttemptTransport> transport;
   std::mutex mutex;
   std::condition_variable drained;
-  std::unordered_map<OperationState*, std::shared_ptr<OperationState>> active;
+  std::vector<std::shared_ptr<OperationState>> active;
   std::size_t prepared_operations = 0;
   TokenBucket bucket;
   std::function<double()> random01;
   bool stopping = false, asynchronous_shutdown = false, closing = false, closed = false;
   std::atomic<std::uint64_t> slow_callbacks{0}, callback_exceptions{0};
+
+  void add_active(const std::shared_ptr<OperationState>& op);
+  void erase_active(OperationState* op) noexcept;
 
   ClientState(descriptor::ValidatedDescriptor d, Options o, std::shared_ptr<Executor> e,
               std::shared_ptr<AttemptTransport> t, std::function<double()> random)
@@ -392,6 +488,8 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
   bool sink_whole = false;
   bool admitted = false;
   bool prepared = false;
+  bool in_active = false;
+  std::size_t active_idx = std::numeric_limits<std::size_t>::max();
   std::string prepared_model;
   std::optional<std::uint64_t> prepared_max_output_tokens;
   std::optional<std::uint64_t> prepared_model_invocation_limit;
@@ -402,6 +500,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
   std::condition_variable joined;
   bool ready = false, scheduled = false, finished = false, accepting = false;
   bool cancellation = false, deadline_fired = false, retry_fired = false, control_pending = false;
+  std::atomic<bool> stop_signaled{false};
   bool head_received = false, done_received = false, paused = false;
   std::size_t paused_bytes = 0;
   std::uint64_t generation = 0;
@@ -434,6 +533,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
   std::unique_ptr<transport::SseFramer> framer;
   std::optional<Head> response;
   ResponseInfo response_info;
+  bool head_inspected = false;
   std::string buffered;
   std::shared_ptr<const json::Document> observed_document;
   std::size_t response_bytes = 0;
@@ -511,6 +611,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
       std::lock_guard lock(mutex);
       if (finished || cancellation) return;
       cancellation = true;
+      stop_signaled.store(true, std::memory_order_release);
       control_pending = true;
       post = mark_scheduled_locked();
     }
@@ -522,28 +623,76 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
       std::lock_guard lock(mutex);
       if (finished) return;
       if (retry) retry_fired = true;
-      else { deadline_fired = true; control_pending = true; }
+      else {
+        deadline_fired = true;
+        stop_signaled.store(true, std::memory_order_release);
+        control_pending = true;
+      }
       post = mark_scheduled_locked();
     }
     if (post) post_actor();
   }
   void activate() {
-    if (!initial_error && options.stop_token.stop_possible()) {
-      stop_callback.emplace(options.stop_token, StopCallback{weak_from_this()});
+#if SP_BUILD_THREADS
+    const bool inline_ok = !initial_error &&
+        !stop_signaled.load(std::memory_order_acquire) &&
+        dynamic_cast<const PoolExecutor*>(executor.get()) != nullptr &&
+        !options.stop_token.stop_requested() &&
+        executor->now() < deadline;
+#else
+    const bool inline_ok = false;
+#endif
+    if (!inline_ok) {
+      if (!initial_error && options.stop_token.stop_possible()) {
+        stop_callback.emplace(options.stop_token, StopCallback{weak_from_this()});
+      }
+      bool post;
+      {
+        std::lock_guard lock(mutex);
+        ready = true;
+        post = mark_scheduled_locked();
+      }
+      if (post) post_actor();
+      return;
     }
-    bool post;
     {
       std::lock_guard lock(mutex);
       ready = true;
-      post = mark_scheduled_locked();
+      scheduled = true;
     }
-    if (post) post_actor();
+    if (options.stop_token.stop_possible()) {
+      stop_callback.emplace(options.stop_token, StopCallback{weak_from_this()});
+    }
+    bool defer = false;
+    {
+      std::lock_guard lock(mutex);
+      defer = cancellation || deadline_fired || executor->now() >= deadline;
+    }
+    if (defer) {
+      post_actor();
+      return;
+    }
+    try {
+      deadline_timer.arm(*executor, deadline, [weak = weak_from_this()] { if (auto self = weak.lock()) self->timer(false); });
+      dispatch(false);
+    } catch (...) {
+      post_actor();
+      return;
+    }
+    bool again;
+    {
+      std::lock_guard lock(mutex);
+      again = !finished && (head_input || !body_input.empty() || done_input || input_error ||
+          control_pending || retry_fired);
+      if (!again) scheduled = false;
+    }
+    if (again) post_actor();
   }
   void receive_head(std::uint64_t epoch, const transport::ResponseHead& value) {
     RuntimeScope scope;
     const auto received = executor->now();
     const auto wall_received = executor->wall_now();
-    bool post;
+    bool post = false;
     {
       std::lock_guard lock(mutex);
       if (finished || !accepting || epoch != generation) return;
@@ -564,7 +713,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
         head_received = true;
         head_input = Head{value, received, wall_received};
       }
-      post = mark_scheduled_locked();
+      if (input_error) post = mark_scheduled_locked();
     }
     if (post) post_actor();
   }
@@ -591,7 +740,8 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
           statistics.queued_chunks = body_input.size();
           statistics.peak_queued_bytes = std::max(statistics.peak_queued_bytes, statistics.queued_bytes);
         }
-        post = mark_scheduled_locked();
+        if (options.streaming || !sink_path.empty() || paused)
+          post = mark_scheduled_locked();
       }
     }
     if (post) post_actor();
@@ -618,10 +768,12 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
     }
     if (post) post_actor();
   }
-  void note_callback(SteadyTime before, bool threw) {
+  SteadyTime note_callback(SteadyTime before, bool threw) {
+    const auto after = executor->now();
     if (threw) ++client->callback_exceptions;
-    if (std::chrono::duration_cast<std::chrono::milliseconds>(executor->now() - before) >=
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(after - before) >=
         client->options.slow_callback_threshold) ++client->slow_callbacks;
+    return after;
   }
   void semantic(const Event& event) {
     if (std::holds_alternative<Commit>(event) || std::holds_alternative<Fail>(event)) return;
@@ -632,13 +784,12 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
     if (callbacks.on_event) {
       const auto before = executor->now();
       try { callbacks.on_event(event); }
-      catch (...) { note_callback(before, true); throw CallbackAbort{}; }
-      note_callback(before, false);
+      catch (...) { (void)note_callback(before, true); throw CallbackAbort{}; }
+      const auto after = note_callback(before, false);
+      if (stop_signaled.load(std::memory_order_acquire) || after >= deadline) throw StopObserved{};
+      return;
     }
-    {
-      std::lock_guard lock(mutex);
-      if (cancellation || deadline_fired || executor->now() >= deadline) throw StopObserved{};
-    }
+    if (stop_signaled.load(std::memory_order_acquire) || executor->now() >= deadline) throw StopObserved{};
   }
   void fresh_codec() {
     chat_codec.reset();
@@ -669,24 +820,34 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
     framer = options.streaming ? std::make_unique<transport::SseFramer>(client->options.limits.sse) : nullptr;
     response.reset();
     response_info = {};
+    head_inspected = false;
     buffered.clear();
     observed_document.reset();
     response_bytes = 0;
     semantic_output = false;
     stopping_error.reset();
   }
-  void dispatch() {
+  void dispatch(bool allow_inline_stop = true) {
     const bool retry = stage == Stage::Backoff;
     fresh_codec();
     const auto epoch = generation + 1;
     transport::Callbacks wire;
     auto weak = weak_from_this();
-    wire.on_head = [weak, epoch](const auto& head) { if (auto self = weak.lock()) self->receive_head(epoch, head); };
-    wire.on_body = [weak, epoch](std::string_view bytes) {
-      if (auto self = weak.lock()) return self->receive_body(epoch, bytes);
-      return true;
-    };
-    wire.on_done = [weak, epoch](const auto& done) { if (auto self = weak.lock()) self->receive_done(epoch, done); };
+    if (epoch == 1) {
+      wire.on_head = [weak](const auto& head) { if (auto self = weak.lock()) self->receive_head(1, head); };
+      wire.on_body = [weak](std::string_view bytes) {
+        if (auto self = weak.lock()) return self->receive_body(1, bytes);
+        return true;
+      };
+      wire.on_done = [weak](const auto& done) { if (auto self = weak.lock()) self->receive_done(1, done); };
+    } else {
+      wire.on_head = [weak, epoch](const auto& head) { if (auto self = weak.lock()) self->receive_head(epoch, head); };
+      wire.on_body = [weak, epoch](std::string_view bytes) {
+        if (auto self = weak.lock()) return self->receive_body(epoch, bytes);
+        return true;
+      };
+      wire.on_done = [weak, epoch](const auto& done) { if (auto self = weak.lock()) self->receive_done(epoch, done); };
+    }
     auto outbound = options.retry->enabled && attempts + 1 < options.retry->max_attempts ? request : std::move(request);
     outbound.deadline = deadline;
     {
@@ -694,6 +855,10 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
       // Dispatch is linearized here, after allocation/encoding and immediately
       // before calling the transport. No token is spent on a cancelled wait.
       if (cancellation || deadline_fired || executor->now() >= deadline) {
+        if (!allow_inline_stop) {
+          control_pending = true;
+          return;
+        }
         const auto kind = cancellation ? ErrorKind::Cancelled : ErrorKind::DeadlineExceeded;
         lock.unlock();
         stop(kind);
@@ -774,7 +939,11 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
     }
     if (attempt) attempt->cancel();
   }
+  void ensure_head_inspected() {
+    if (!head_inspected && response) inspect({});
+  }
   void inspect(std::string_view body, bool retain_body = false) {
+    head_inspected = true;
     static const std::vector<transport::Header> no_headers;
     auto classify = [&](json::Value document) {
       response_info = inspect_document_response(*client->options.policy, client->descriptor.family(),
@@ -785,6 +954,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
     // max_error_bytes, which bounds only bytes parsed here, does not apply. A
     // hosted image makes response.failed megabytes long; that is no local limit.
     if (observed_document) { classify(observed_document->root()); return; }
+    if (body.empty()) { classify({}); return; }
     if (body.size() > client->options.limits.max_error_bytes) {
       response_info = {};
       response_info.kind = ErrorKind::ResourceLimit;
@@ -869,9 +1039,15 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
     const bool http_error = (wire.http_status > 0 && (wire.http_status < 200 || wire.http_status >= 300)) ||
         (response && (response->value.status < 200 || response->value.status >= 300));
     if (http_error) inspect(buffered, true);
-    const auto close_error = stopping_error ? *stopping_error :
-        classify_failure(wire, response_info, {}, semantic_output, attempts, executor->now());
     const bool normal = wire.status == transport::Status::Completed && !stopping_error && !http_error;
+    Error close_error{ErrorKind::Transport, {}};
+    if (!normal) {
+      if (stopping_error) close_error = *stopping_error;
+      else {
+        ensure_head_inspected();
+        close_error = classify_failure(wire, response_info, {}, semantic_output, attempts, executor->now());
+      }
+    }
     if (!accumulator->terminal()) {
       if (http_error) {
         if (observed_document) accumulator->accept(RawWire{std::string(http_error_event), observed_document}, &close_error);
@@ -925,6 +1101,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
       if (!sink_path.empty()) discard_sink();
       if (!semantic_failure_decided && !normal && failure->error.kind == close_error.kind)
         failure->error = close_error;
+      ensure_head_inspected();
       failure->error = classify_failure(wire, response_info, failure->error, semantic_output, attempts, executor->now());
       bool available;
       double random;
@@ -1065,10 +1242,11 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
     if (!accumulator->terminal()) accumulator->accept(Fail{*stopping_error});
     auto outcome = accumulator->take_outcome();
     if (auto* failure = std::get_if<Failure>(&*outcome)) {
-      if (terminal_wire)
+      if (terminal_wire) {
+        ensure_head_inspected();
         failure->error = classify_failure(*terminal_wire, response_info, failure->error,
             semantic_output, attempts, executor->now());
-      else {
+      } else {
         failure->error.attempt.attempts = attempts;
         failure->error.retry_safety = semantic_output ? RetrySafety::OutputObserved : RetrySafety::PossiblyAccepted;
       }
@@ -1093,7 +1271,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
       control_pending = false;
       head = std::move(head_input); head_input.reset();
     }
-    if (head) { response = std::move(head); inspect({}); }
+    if (head) { response = std::move(head); head_inspected = false; }
     if (failure && accumulator)
       fail_semantic(*failure, *failure == ErrorKind::ProtocolCorrupt ? "transport.head.duplicate" : std::string_view{});
     if (cancelled || expired) {
@@ -1113,15 +1291,39 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
       }
       return;
     }
-    std::string bytes;
+    std::string single_buffered;
+    std::vector<std::string> buffered_chunks;
+    std::array<std::string, 8> stream_batch;
+    std::size_t stream_count = 0;
     std::optional<transport::Result> completed;
     bool resume = false;
     {
       std::lock_guard lock(mutex);
       if (!body_input.empty()) {
-        bytes = std::move(body_input.front()); body_input.pop_front();
-        statistics.queued_bytes -= bytes.size();
-        statistics.queued_chunks = body_input.size();
+        if (!options.streaming && sink_path.empty()) {
+          if (body_input.size() == 1) {
+            single_buffered = std::move(body_input.front());
+            statistics.queued_bytes -= single_buffered.size();
+            body_input.pop_front();
+          } else {
+            buffered_chunks.reserve(body_input.size());
+            while (!body_input.empty()) {
+              auto& chunk = body_input.front();
+              statistics.queued_bytes -= chunk.size();
+              buffered_chunks.push_back(std::move(chunk));
+              body_input.pop_front();
+            }
+          }
+          statistics.queued_chunks = 0;
+        } else {
+          while (!body_input.empty() && stream_count < stream_batch.size()) {
+            auto& chunk = body_input.front();
+            statistics.queued_bytes -= chunk.size();
+            stream_batch[stream_count++] = std::move(chunk);
+            body_input.pop_front();
+          }
+          statistics.queued_chunks = body_input.size();
+        }
       } else if (done_input) { completed = std::move(done_input); done_input.reset(); }
       if (paused && accepting && body_input.size() < client->options.limits.queued_body_chunks &&
           paused_bytes <= client->options.limits.queued_body_bytes - statistics.queued_bytes) {
@@ -1129,12 +1331,56 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
         resume = true;
       }
     }
-    if (!bytes.empty() && !stopping_error && !accumulator->terminal()) body(bytes);
-    if (resume && attempt && !stopping_error && !accumulator->terminal()) attempt->resume();
+    if (!single_buffered.empty()) {
+      if (!stopping_error && !accumulator->terminal()) {
+        const bool http_error = !response || response->value.status < 200 || response->value.status >= 300;
+        if (!http_error && buffered.empty()) {
+          const auto response_bound = response_limit();
+          if (single_buffered.size() > response_bound - response_bytes) {
+            fail_semantic(ErrorKind::ResourceLimit, "runtime.response.limit");
+          } else {
+            response_bytes += single_buffered.size();
+            buffered = std::move(single_buffered);
+          }
+        } else {
+          body(single_buffered);
+        }
+      }
+    } else if (!buffered_chunks.empty()) {
+      for (const auto& chunk : buffered_chunks) {
+        if (!chunk.empty() && !stopping_error && !accumulator->terminal()) body(chunk);
+      }
+    } else if (stream_count > 0) {
+      for (std::size_t i = 0; i < stream_count; ++i) {
+        if (stopping_error || accumulator->terminal() || stop_signaled.load(std::memory_order_acquire)) break;
+        if (!stream_batch[i].empty()) body(stream_batch[i]);
+      }
+    }
+    if (resume && attempt && !stopping_error && !accumulator->terminal() &&
+        !stop_signaled.load(std::memory_order_acquire))
+      attempt->resume();
     if (completed) done(std::move(*completed));
   }
 };
 
+void ClientState::add_active(const std::shared_ptr<OperationState>& operation) {
+  if (operation->in_active) return;
+  operation->active_idx = active.size();
+  operation->in_active = true;
+  active.push_back(operation);
+}
+void ClientState::erase_active(OperationState* operation) noexcept {
+  if (!operation->in_active) return;
+  const std::size_t idx = operation->active_idx;
+  const std::size_t last = active.size() - 1;
+  if (idx != last) {
+    active[idx] = std::move(active[last]);
+    active[idx]->active_idx = idx;
+  }
+  active.pop_back();
+  operation->in_active = false;
+  operation->active_idx = std::numeric_limits<std::size_t>::max();
+}
 void ClientState::close_resources() noexcept {
   {
     std::lock_guard lock(mutex);
@@ -1153,7 +1399,7 @@ void ClientState::release(OperationState* operation) {
   bool close;
   {
     std::lock_guard lock(mutex);
-    active.erase(operation);
+    erase_active(operation);
     close = stopping && asynchronous_shutdown && active.empty();
   }
   drained.notify_all();
@@ -1170,8 +1416,7 @@ void ClientState::shutdown() noexcept {
     // The cancelled operations of a host-pumped executor finish when the host runs it again, so the destructor cannot
     // wait for them: the last one to finish closes the resources.
     asynchronous_shutdown = asynchronous_shutdown || asynchronous || (pumped && !active.empty());
-    operations.reserve(active.size());
-    for (const auto& entry : active) operations.push_back(entry.second);
+    operations = active;
     empty = active.empty();
   }
   for (const auto& operation : operations) operation->cancel();
@@ -1432,67 +1677,51 @@ std::string_view PreparedRequest::method() const noexcept {
 std::string_view PreparedRequest::url() const noexcept {
   return state_ ? std::string_view(state_->request.url) : std::string_view{};
 }
-Operation Client::start(Request request, RunOptions options, Callbacks callbacks) {
-  return start(prepare(std::move(request), std::move(options)), std::move(callbacks));
-}
-Operation Client::start(PreparedRequest preparation, Callbacks callbacks) {
-  require_interface_contract(EXPECTED_INTERFACE_REVISION, capability::RequiredProvider);
-  auto client = state_;
-  auto& operation = preparation.state_;
-  if (!client || !operation || operation->client != client || !operation->prepared)
-    throw AdmissionError(ErrorKind::Misuse);
-  {
-    std::lock_guard lock(client->mutex);
-    if (client->stopping) throw AdmissionError(ErrorKind::Cancelled);
-    client->active.emplace(operation.get(), operation);
-    --client->prepared_operations;
-    operation->prepared = false;
-    operation->admitted = true;
-  }
-  struct Publication {
-    detail::ClientState& owner;
-    detail::OperationState& operation;
-    bool published = false;
-    ~Publication() {
-      if (published) return;
-      {
-        std::lock_guard lock(operation.mutex);
-        operation.ready = false;
-      }
-      operation.stop_callback.reset();
-      owner.release(&operation);
-    }
-  } publication{*client, *operation};
-  operation->callbacks = std::move(callbacks);
-  try { operation->activate(); }
-  catch (...) { throw AdmissionError(ErrorKind::ResourceLimit); }
-  publication.published = true;
-  return Operation(std::move(operation));
-}
-PreparedRequest Client::prepare_call(RunOptions options, const std::function<void(detail::OperationState&, std::optional<Error>&)>& encode) {
-  require_interface_contract(EXPECTED_INTERFACE_REVISION, capability::RequiredProvider);
-  auto client = state_;
-  if (!client) throw AdmissionError(ErrorKind::Misuse);
+namespace {
+template <class EncodeFn>
+std::shared_ptr<detail::OperationState> prepare_operation(
+    const std::shared_ptr<detail::ClientState>& client, RunOptions options,
+    bool admit_active, std::optional<ErrorKind>& admission, EncodeFn&& encode) {
+  if (!client) { admission = ErrorKind::Misuse; return {}; }
   if (!options.retry) options.retry = default_retry_policy(*client->options.policy);
   const auto now = client->executor->now();
   const auto room = std::chrono::duration_cast<std::chrono::milliseconds>(SteadyTime::max() - now);
   const auto deadline = options.deadline.value_or(client->options.default_timeout >= room
       ? SteadyTime::max() - SteadyTime::duration{1} : now + client->options.default_timeout);
-  PreparedRequest preparation(std::make_shared<detail::OperationState>(client, std::move(options), Callbacks{}, deadline));
-  auto& operation = preparation.state_;
-  std::optional<ErrorKind> admission;
+  auto operation = std::make_shared<detail::OperationState>(client, std::move(options), Callbacks{}, deadline);
   {
     std::lock_guard lock(client->mutex);
     if (client->stopping) admission = ErrorKind::Cancelled;
     else if (client->active.size() >= client->options.limits.max_operations ||
              client->prepared_operations >= client->options.limits.max_operations - client->active.size())
       admission = ErrorKind::ResourceLimit;
-    else {
+    else if (admit_active) {
+      client->add_active(operation);
+      operation->admitted = true;
+    } else {
       ++client->prepared_operations;
       operation->prepared = true;
     }
   }
-  if (admission) throw AdmissionError(*admission);
+  if (admission) return {};
+  struct SlotGuard {
+    detail::ClientState& owner;
+    detail::OperationState& op;
+    bool admit_active;
+    bool committed = false;
+    ~SlotGuard() {
+      if (committed) return;
+      if (admit_active) {
+        owner.release(&op);
+      } else {
+        std::lock_guard lock(owner.mutex);
+        if (op.prepared) {
+          --owner.prepared_operations;
+          op.prepared = false;
+        }
+      }
+    }
+  } slot_guard{*client, *operation, admit_active};
   std::optional<Error> error;
   const auto& retry_ceiling = client->options.policy->admission();
   const auto& stall_ceiling = retry_ceiling.default_timeout_ms;
@@ -1525,53 +1754,151 @@ PreparedRequest Client::prepare_call(RunOptions options, const std::function<voi
     error->retry_safety = RetrySafety::NotSent;
     operation->initial_error = std::move(error);
   }
-  return preparation;
+  slot_guard.committed = true;
+  return operation;
+}
+
+void encode_family_request(const std::shared_ptr<detail::ClientState>& client, const Request& request,
+                           detail::OperationState& state, std::optional<Error>& error) {
+  auto* operation = &state;
+  if (!error) std::visit([&](const auto& typed) {
+    using T = std::decay_t<decltype(typed)>;
+    operation->prepared_model = typed.model;
+    operation->family = std::is_same_v<T, chat::Request> ? detail::OperationState::Family::Chat :
+        std::is_same_v<T, messages::Request> ? detail::OperationState::Family::Messages :
+        std::is_same_v<T, responses::Request> ? detail::OperationState::Family::Responses :
+        std::is_same_v<T, gemini::Request> ? detail::OperationState::Family::Gemini :
+        detail::OperationState::Family::Interactions;
+    auto encoded = [&] {
+      if constexpr (std::is_same_v<T, chat::Request>) return chat::encode(client->descriptor, typed, operation->options.streaming);
+      else if constexpr (std::is_same_v<T, messages::Request>) return messages::encode(client->descriptor, typed, operation->options.streaming);
+      else if constexpr (std::is_same_v<T, responses::Request>) return responses::encode(client->descriptor, typed, operation->options.streaming);
+      else if constexpr (std::is_same_v<T, gemini::Request>) return gemini::encode(client->descriptor, typed, operation->options.streaming);
+      else return interactions::encode(client->descriptor, typed, operation->options.streaming);
+    }();
+    if (auto* failure = std::get_if<Error>(&encoded)) {
+      error = std::move(*failure);
+      // The encoder's text is replaced by the generic text of its kind below; its reason names the check.
+      return;
+    }
+    auto& value = std::get<0>(encoded);
+    // The descriptor's scheme, else its family policy's for its origin.
+    auto credential = endpoints::credential(descriptor::auth_scheme(client->descriptor), client->options.api_key);
+    if (auto* refused = std::get_if<Error>(&credential)) {
+      error = std::move(*refused);
+      return;
+    }
+    auto& wire = operation->request;
+    wire.method = std::move(value.method);
+    wire.url = std::string(client->descriptor.base_url()) + value.path;
+    wire.body = std::move(value.body);
+    operation->prepared_max_output_tokens = value.max_output_tokens;
+    operation->prepared_model_invocation_limit = value.model_invocation_limit;
+    operation->facts = detail::request_facts(client->descriptor, typed);
+    operation->prepared_cache_marks = value.cache_marks;
+    wire.headers.reserve(value.headers.size() + (client->options.api_key.empty() ? 0 : 1));
+    for (auto& header : value.headers) wire.headers.push_back({std::move(header.first), std::move(header.second)});
+    if (auto& header = std::get<0>(credential)) wire.headers.push_back({std::move(header->first), std::move(header->second)});
+    operation->native_context = std::move(value.context);
+  }, request);
+}
+}  // namespace
+Operation Client::start(Request request, RunOptions options, Callbacks callbacks) {
+  require_interface_contract(EXPECTED_INTERFACE_REVISION, capability::RequiredProvider);
+  auto client = state_;
+  std::optional<ErrorKind> admission;
+  auto operation = prepare_operation(client, std::move(options), true, admission,
+      [&](detail::OperationState& state, std::optional<Error>& error) {
+        encode_family_request(client, request, state, error);
+      });
+  if (admission) throw AdmissionError(*admission);
+  struct Publication {
+    detail::ClientState& owner;
+    detail::OperationState& operation;
+    bool published = false;
+    ~Publication() {
+      if (published) return;
+      operation.deadline_timer.reset();
+      if (operation.attempt) {
+        operation.attempt->cancel();
+        operation.attempt.reset();
+      }
+      {
+        std::lock_guard lock(operation.mutex);
+        operation.accepting = false;
+        operation.ready = false;
+        operation.scheduled = false;
+        operation.finished = true;
+      }
+      operation.stop_callback.reset();
+      owner.release(&operation);
+    }
+  } publication{*client, *operation};
+  operation->callbacks = std::move(callbacks);
+  try { operation->activate(); }
+  catch (...) { throw AdmissionError(ErrorKind::ResourceLimit); }
+  publication.published = true;
+  return Operation(std::move(operation));
+}
+Operation Client::start(PreparedRequest preparation, Callbacks callbacks) {
+  require_interface_contract(EXPECTED_INTERFACE_REVISION, capability::RequiredProvider);
+  auto client = state_;
+  auto& operation = preparation.state_;
+  if (!client || !operation || operation->client != client || !operation->prepared)
+    throw AdmissionError(ErrorKind::Misuse);
+  {
+    std::lock_guard lock(client->mutex);
+    if (client->stopping) throw AdmissionError(ErrorKind::Cancelled);
+    client->add_active(operation);
+    --client->prepared_operations;
+    operation->prepared = false;
+    operation->admitted = true;
+  }
+  struct Publication {
+    detail::ClientState& owner;
+    detail::OperationState& operation;
+    bool published = false;
+    ~Publication() {
+      if (published) return;
+      operation.deadline_timer.reset();
+      if (operation.attempt) {
+        operation.attempt->cancel();
+        operation.attempt.reset();
+      }
+      {
+        std::lock_guard lock(operation.mutex);
+        operation.accepting = false;
+        operation.ready = false;
+        operation.scheduled = false;
+        operation.finished = true;
+      }
+      operation.stop_callback.reset();
+      owner.release(&operation);
+    }
+  } publication{*client, *operation};
+  operation->callbacks = std::move(callbacks);
+  try { operation->activate(); }
+  catch (...) { throw AdmissionError(ErrorKind::ResourceLimit); }
+  publication.published = true;
+  return Operation(std::move(operation));
+}
+PreparedRequest Client::prepare_call(RunOptions options, const std::function<void(detail::OperationState&, std::optional<Error>&)>& encode) {
+  require_interface_contract(EXPECTED_INTERFACE_REVISION, capability::RequiredProvider);
+  std::optional<ErrorKind> admission;
+  auto operation = prepare_operation(state_, std::move(options), false, admission, encode);
+  if (admission) throw AdmissionError(*admission);
+  return PreparedRequest(std::move(operation));
 }
 PreparedRequest Client::prepare(Request request, RunOptions options) {
+  require_interface_contract(EXPECTED_INTERFACE_REVISION, capability::RequiredProvider);
   auto client = state_;
-  return prepare_call(std::move(options), [&](detail::OperationState& state, std::optional<Error>& error) {
-    auto* operation = &state;
-    if (!error) std::visit([&](const auto& typed) {
-      using T = std::decay_t<decltype(typed)>;
-      operation->prepared_model = typed.model;
-      operation->family = std::is_same_v<T, chat::Request> ? detail::OperationState::Family::Chat :
-          std::is_same_v<T, messages::Request> ? detail::OperationState::Family::Messages :
-          std::is_same_v<T, responses::Request> ? detail::OperationState::Family::Responses :
-          std::is_same_v<T, gemini::Request> ? detail::OperationState::Family::Gemini :
-          detail::OperationState::Family::Interactions;
-      auto encoded = [&] {
-        if constexpr (std::is_same_v<T, chat::Request>) return chat::encode(client->descriptor, typed, operation->options.streaming);
-        else if constexpr (std::is_same_v<T, messages::Request>) return messages::encode(client->descriptor, typed, operation->options.streaming);
-        else if constexpr (std::is_same_v<T, responses::Request>) return responses::encode(client->descriptor, typed, operation->options.streaming);
-        else if constexpr (std::is_same_v<T, gemini::Request>) return gemini::encode(client->descriptor, typed, operation->options.streaming);
-        else return interactions::encode(client->descriptor, typed, operation->options.streaming);
-      }();
-      if (auto* failure = std::get_if<Error>(&encoded)) {
-        error = std::move(*failure);
-        // The encoder's text is replaced by the generic text of its kind below; its reason names the check.
-        return;
-      }
-      auto& value = std::get<0>(encoded);
-      // The descriptor's scheme, else its family policy's for its origin.
-      auto credential = endpoints::credential(descriptor::auth_scheme(client->descriptor), client->options.api_key);
-      if (auto* refused = std::get_if<Error>(&credential)) {
-        error = std::move(*refused);
-        return;
-      }
-      auto& wire = operation->request;
-      wire.method = std::move(value.method);
-      wire.url = std::string(client->descriptor.base_url()) + value.path;
-      wire.body = std::move(value.body);
-      operation->prepared_max_output_tokens = value.max_output_tokens;
-      operation->prepared_model_invocation_limit = value.model_invocation_limit;
-      operation->facts = detail::request_facts(client->descriptor, typed);
-      operation->prepared_cache_marks = value.cache_marks;
-      wire.headers.reserve(value.headers.size() + (client->options.api_key.empty() ? 0 : 1));
-      for (auto& header : value.headers) wire.headers.push_back({std::move(header.first), std::move(header.second)});
-      if (auto& header = std::get<0>(credential)) wire.headers.push_back({std::move(header->first), std::move(header->second)});
-      operation->native_context = std::move(value.context);
-    }, request);
-  });
+  std::optional<ErrorKind> admission;
+  auto operation = prepare_operation(client, std::move(options), false, admission,
+      [&](detail::OperationState& state, std::optional<Error>& error) {
+        encode_family_request(client, request, state, error);
+      });
+  if (admission) throw AdmissionError(*admission);
+  return PreparedRequest(std::move(operation));
 }
 Result Client::complete(Request request, RunOptions options) {
   if (!state_) return detail::misuse_result();
