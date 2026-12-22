@@ -23,6 +23,39 @@ using RealTransportFactory = std::shared_ptr<AttemptTransport> (*)(transport::Tr
 // The libcurl backend. Defined by sp_transport, which sp_runtime does not link, so a program that
 // only uses an existing Client never loads libcurl.
 std::shared_ptr<AttemptTransport> make_real_attempt_transport(transport::TransportOptions);
+
+struct DirectCallbacks {
+  std::weak_ptr<void> owner;
+  void* context = nullptr;
+  std::uint64_t epoch = 0;
+  void (*on_head)(void*, std::uint64_t, transport::ResponseHead&&) = nullptr;
+  bool (*on_body)(void*, std::uint64_t, std::string_view) = nullptr;
+  void (*on_done)(void*, std::uint64_t, transport::Result&&) = nullptr;
+};
+
+struct DirectAttemptHandle {
+  std::shared_ptr<void> state;
+  void (*cancel_fn)(const std::shared_ptr<void>&) noexcept = nullptr;
+  void (*resume_fn)(const std::shared_ptr<void>&) noexcept = nullptr;
+  explicit operator bool() const noexcept { return static_cast<bool>(state); }
+  void cancel() noexcept {
+    if (state && cancel_fn) cancel_fn(state);
+  }
+  void resume() noexcept {
+    if (state && resume_fn) resume_fn(state);
+  }
+  void reset() noexcept {
+    state.reset();
+    cancel_fn = nullptr;
+    resume_fn = nullptr;
+  }
+};
+
+class DirectAttemptTransport : public AttemptTransport {
+ public:
+  virtual DirectAttemptHandle start_direct(transport::HttpRequest request, DirectCallbacks callbacks) = 0;
+};
+
 struct OperationStats {
   std::size_t queued_bytes = 0;
   std::size_t peak_queued_bytes = 0;

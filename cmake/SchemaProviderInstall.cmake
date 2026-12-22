@@ -33,6 +33,7 @@ install(DIRECTORY
   PATTERN "native_archive_fs.h" EXCLUDE
   PATTERN "native_archive_custody_format.h" EXCLUDE
   PATTERN "native_archive_custody_internal.h" EXCLUDE
+  PATTERN "http_transport_internal.h" EXCLUDE
   PATTERN "io_thread.h" EXCLUDE
   PATTERN "native_testing.h" EXCLUDE
   PATTERN "policy_refusals.h" EXCLUDE

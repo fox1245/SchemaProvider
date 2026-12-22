@@ -3,31 +3,11 @@
 // graph engine, for one) never loads libcurl or the libraries it pulls in. Constructing a Client
 // through the public constructor requires linking this library.
 #include "runtime/testing.h"
-#include "transport/http_transport.h"
+#include "transport/http_transport_internal.h"
 
 namespace sp::runtime::detail {
-namespace {
-class RealAttempt final : public Attempt {
-  transport::Operation operation_;
- public:
-  explicit RealAttempt(transport::Operation operation) : operation_(std::move(operation)) {}
-  void cancel() noexcept override { operation_.cancel(); }
-  void resume() noexcept override { operation_.resume(); }
-};
-class RealTransport final : public AttemptTransport {
-  std::unique_ptr<transport::Transport> transport_;
- public:
-  explicit RealTransport(transport::TransportOptions options)
-      : transport_(std::make_unique<transport::Transport>(std::move(options))) {}
-  std::unique_ptr<Attempt> start(transport::HttpRequest request, transport::Callbacks callbacks) override {
-    return std::make_unique<RealAttempt>(transport_->start(std::move(request), std::move(callbacks)));
-  }
-  void shutdown() noexcept override { transport_.reset(); }
-};
-}  // namespace
-
 std::shared_ptr<AttemptTransport> make_real_attempt_transport(transport::TransportOptions options) {
-  return std::make_shared<RealTransport>(std::move(options));
+  return transport::detail::make_direct_http_transport(std::move(options));
 }
 }  // namespace sp::runtime::detail
 

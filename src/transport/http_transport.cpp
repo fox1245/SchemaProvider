@@ -24,6 +24,7 @@
 #include <ws2tcpip.h>
 #endif
 #include "transport/http_transport.h"
+#include "transport/http_transport_internal.h"
 #include "transport/io_thread.h"
 #include "transport/ws_transport.h"
 #include "crypto/crypto.h"
@@ -166,9 +167,74 @@ struct PooledEasy {
   CURL* handle = nullptr;
   std::string url;
   std::string ca_file;
+  std::vector<Header> headers;
+  curl_slist* hdrs = nullptr;
   long resolved_http_version = 0;
   bool fast_post_ready = false;
+
+  PooledEasy() = default;
+  PooledEasy(CURL* h, std::string u, std::string ca, std::vector<Header> hs, curl_slist* list,
+             long ver, bool fast) noexcept
+      : handle(h),
+        url(std::move(u)),
+        ca_file(std::move(ca)),
+        headers(std::move(hs)),
+        hdrs(list),
+        resolved_http_version(ver),
+        fast_post_ready(fast) {}
+  PooledEasy(const PooledEasy&) = delete;
+  PooledEasy& operator=(const PooledEasy&) = delete;
+  PooledEasy(PooledEasy&& other) noexcept
+      : handle(std::exchange(other.handle, nullptr)),
+        url(std::move(other.url)),
+        ca_file(std::move(other.ca_file)),
+        headers(std::move(other.headers)),
+        hdrs(std::exchange(other.hdrs, nullptr)),
+        resolved_http_version(other.resolved_http_version),
+        fast_post_ready(other.fast_post_ready) {
+    other.resolved_http_version = 0;
+    other.fast_post_ready = false;
+  }
+  PooledEasy& operator=(PooledEasy&& other) noexcept {
+    if (this != &other) {
+      reset();
+      handle = std::exchange(other.handle, nullptr);
+      url = std::move(other.url);
+      ca_file = std::move(other.ca_file);
+      headers = std::move(other.headers);
+      hdrs = std::exchange(other.hdrs, nullptr);
+      resolved_http_version = other.resolved_http_version;
+      fast_post_ready = other.fast_post_ready;
+      other.resolved_http_version = 0;
+      other.fast_post_ready = false;
+    }
+    return *this;
+  }
+  ~PooledEasy() { reset(); }
+  void reset() noexcept {
+    if (handle) {
+      curl_easy_cleanup(handle);  // must precede freeing hdrs while easy may reference it
+      handle = nullptr;
+    }
+    if (hdrs) {
+      curl_slist_free_all(hdrs);
+      hdrs = nullptr;
+    }
+    url.clear();
+    ca_file.clear();
+    headers.clear();
+    resolved_http_version = 0;
+    fast_post_ready = false;
+  }
 };
+
+bool headers_equal(const std::vector<Header>& a, const std::vector<Header>& b) noexcept {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (a[i].name != b[i].name || a[i].value != b[i].value) return false;
+  }
+  return true;
+}
 
 #if defined(__linux__)
 enum class TimerKind : std::uint8_t { Deadline, Connect, FirstByte, Idle, WsClose };
@@ -586,6 +652,19 @@ struct OperationState {
         idle_bound(effective_bound(req.idle_timeout, options.idle_timeout, started, req.deadline)),
         last_activity(started) {}
 
+  OperationState(std::weak_ptr<TransportCore> core, HttpRequest request,
+                 runtime::detail::DirectCallbacks direct_callbacks, const TransportOptions& options)
+      : owner(std::move(core)),
+        req(std::move(request)),
+        direct_cb(std::move(direct_callbacks)),
+        max_head_bytes(options.max_head_bytes),
+        max_trailer_bytes(options.max_trailer_bytes),
+        started(std::chrono::steady_clock::now()),
+        connect_bound(effective_bound(req.connect_timeout, options.connect_timeout, started, req.deadline)),
+        first_byte_bound(effective_bound(req.first_byte_timeout, options.first_byte_timeout, started, req.deadline)),
+        idle_bound(effective_bound(req.idle_timeout, options.idle_timeout, started, req.deadline)),
+        last_activity(started) {}
+
   ~OperationState() {
     if (easy) curl_easy_cleanup(easy);  // before freeing lists libcurl may still reference
     if (hdrs) curl_slist_free_all(hdrs);
@@ -597,6 +676,7 @@ struct OperationState {
   std::weak_ptr<TransportCore> owner;
   HttpRequest req;
   Callbacks cb;
+  runtime::detail::DirectCallbacks direct_cb;
   const std::size_t max_head_bytes;
   const std::size_t max_trailer_bytes;
   const std::chrono::steady_clock::time_point started;
@@ -681,6 +761,7 @@ struct OperationState {
   // outcome, shared with join()
   std::mutex mu;
   std::condition_variable cv;
+  std::uint32_t join_waiters = 0;
   bool done = false;
   Result result;
 
@@ -818,6 +899,7 @@ struct TransportShard {
   std::vector<ShardCmd> drain_q;
   bool wake_pending = false;
   bool accepting_posts = true;
+  bool accepting_begins = true;
   bool in_drain_batch = false;
   TimerHeap timers;
   std::chrono::steady_clock::time_point curl_timeout_at = std::chrono::steady_clock::time_point::max();
@@ -856,7 +938,7 @@ struct TransportShard {
   void init(long max_host_connections, std::size_t max_connects);
   void post(std::function<void()> fn);
 #if defined(__linux__)
-  void post_cmd(ShardCmd cmd);
+  bool post_cmd(ShardCmd cmd);
   void drain_posted();
   void run_loop();
   void arm_timer(TimerId& id, std::chrono::steady_clock::time_point at, TimerKind kind,
@@ -945,7 +1027,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore> {
   std::shared_ptr<ResolverPool> resolver;
   std::vector<std::shared_ptr<TransportShard>> shards;
   unsigned http1_shards = 1;
-  std::mutex pick_mu;
+  std::atomic<unsigned> pick_cursor{0};
 
   // Shared DNS single-flight & TTL cache (untouched by IP literals).
   struct DnsEntry {
@@ -1005,8 +1087,27 @@ void OperationState::setup(PooledEasy pooled) {
   bool reuse_fast = pooled.handle && pooled.fast_post_ready && qualifies_fast_post &&
       (pooled.ca_file.empty() == req.ca_file.empty());
   if (pooled.handle) {
-    easy = pooled.handle;
-    if (!reuse_fast && pooled.fast_post_ready) curl_easy_reset(easy);
+    easy = std::exchange(pooled.handle, nullptr);
+    if (reuse_fast) {
+      if (pooled.hdrs && headers_equal(pooled.headers, req.headers)) {
+        hdrs = std::exchange(pooled.hdrs, nullptr);
+      } else if (pooled.hdrs) {
+        if (curl_easy_setopt(easy, CURLOPT_HTTPHEADER, static_cast<curl_slist*>(nullptr)) != CURLE_OK) {
+          curl_easy_reset(easy);
+          reuse_fast = false;
+        }
+        curl_slist_free_all(pooled.hdrs);
+        pooled.hdrs = nullptr;
+        pooled.headers.clear();
+      }
+    } else if (pooled.fast_post_ready) {
+      curl_easy_reset(easy);
+      if (pooled.hdrs) {
+        curl_slist_free_all(pooled.hdrs);
+        pooled.hdrs = nullptr;
+      }
+      pooled.headers.clear();
+    }
   } else {
     easy = curl_easy_init();
   }
@@ -1027,9 +1128,9 @@ void OperationState::setup(PooledEasy pooled) {
   }
   needs_resolve = !is_ip_literal(host);
 
+  static const int curl_features = curl_version_info(CURLVERSION_NOW)->features;
   if (reuse_fast) {
-    const auto features = curl_version_info(CURLVERSION_NOW)->features;
-    const long normal_http = (features & CURL_VERSION_HTTP2) ? CURL_HTTP_VERSION_2TLS : CURL_HTTP_VERSION_1_1;
+    const long normal_http = (curl_features & CURL_VERSION_HTTP2) ? CURL_HTTP_VERSION_2TLS : CURL_HTTP_VERSION_1_1;
     long target_http = normal_http;
     switch (req.http_version) {
       case HttpVersion::Auto: target_http = normal_http; break;
@@ -1038,7 +1139,7 @@ void OperationState::setup(PooledEasy pooled) {
         target_http = static_cast<long>(CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE);
         break;
       case HttpVersion::Http3Preferred:
-        target_http = https && (features & CURL_VERSION_HTTP3) ? static_cast<long>(CURL_HTTP_VERSION_3) : normal_http;
+        target_http = https && (curl_features & CURL_VERSION_HTTP3) ? static_cast<long>(CURL_HTTP_VERSION_3) : normal_http;
         break;
       case HttpVersion::Http3Only: break;
     }
@@ -1051,35 +1152,37 @@ void OperationState::setup(PooledEasy pooled) {
     set(CURLOPT_PREREQDATA, static_cast<void*>(this));
     set(CURLOPT_POSTFIELDS, req.body.data());
     set(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(req.body.size()));
-    std::string line;
-    line.reserve(128);
-    unsigned seen = 0;
-    for (const Header& h : req.headers) {
-      if (iequals(h.name, "Accept")) seen |= 1u;
-      else if (iequals(h.name, "User-Agent")) seen |= 2u;
-      else if (iequals(h.name, "Expect")) seen |= 4u;
-      else if (iequals(h.name, "Content-Type")) seen |= 8u;
-      line.clear();
-      line.append(h.name);
-      if (h.value.empty()) {
-        line.push_back(';');
-      } else {
-        line.append(": ");
-        line.append(h.value);
+    if (!hdrs) {
+      std::string line;
+      line.reserve(128);
+      unsigned seen = 0;
+      for (const Header& h : req.headers) {
+        if (iequals(h.name, "Accept")) seen |= 1u;
+        else if (iequals(h.name, "User-Agent")) seen |= 2u;
+        else if (iequals(h.name, "Expect")) seen |= 4u;
+        else if (iequals(h.name, "Content-Type")) seen |= 8u;
+        line.clear();
+        line.append(h.name);
+        if (h.value.empty()) {
+          line.push_back(';');
+        } else {
+          line.append(": ");
+          line.append(h.value);
+        }
+        curl_slist* next = curl_slist_append(hdrs, line.c_str());
+        if (!next) { setup_error = "curl_slist_append failed"; return; }
+        hdrs = next;
       }
-      curl_slist* next = curl_slist_append(hdrs, line.c_str());
-      if (!next) { setup_error = "curl_slist_append failed"; return; }
-      hdrs = next;
+      static constexpr std::pair<const char*, unsigned> kSuppressed[] = {
+          {"Accept:", 1u}, {"User-Agent:", 2u}, {"Expect:", 4u}, {"Content-Type:", 8u}};
+      for (const auto& [suppressed, bit] : kSuppressed) {
+        if (seen & bit) continue;
+        curl_slist* next = curl_slist_append(hdrs, suppressed);
+        if (!next) { setup_error = "curl_slist_append failed"; return; }
+        hdrs = next;
+      }
+      set(CURLOPT_HTTPHEADER, hdrs);
     }
-    static constexpr std::pair<const char*, unsigned> kSuppressed[] = {
-        {"Accept:", 1u}, {"User-Agent:", 2u}, {"Expect:", 4u}, {"Content-Type:", 8u}};
-    for (const auto& [suppressed, bit] : kSuppressed) {
-      if (seen & bit) continue;
-      curl_slist* next = curl_slist_append(hdrs, suppressed);
-      if (!next) { setup_error = "curl_slist_append failed"; return; }
-      hdrs = next;
-    }
-    set(CURLOPT_HTTPHEADER, hdrs);
     if (setup_error.empty()) {
       used_fast_post = true;
       used_http_version = target_http;
@@ -1124,8 +1227,7 @@ void OperationState::setup(PooledEasy pooled) {
     return;
   }
 
-  const auto features = curl_version_info(CURLVERSION_NOW)->features;
-  const long normal_http = (features & CURL_VERSION_HTTP2) ? CURL_HTTP_VERSION_2TLS : CURL_HTTP_VERSION_1_1;
+  const long normal_http = (curl_features & CURL_VERSION_HTTP2) ? CURL_HTTP_VERSION_2TLS : CURL_HTTP_VERSION_1_1;
   long resolved_http = normal_http;
   switch (req.http_version) {
     case HttpVersion::Auto:
@@ -1141,12 +1243,12 @@ void OperationState::setup(PooledEasy pooled) {
       set(CURLOPT_HTTP_VERSION, resolved_http);
       break;
     case HttpVersion::Http3Preferred:
-      resolved_http = https && (features & CURL_VERSION_HTTP3)
+      resolved_http = https && (curl_features & CURL_VERSION_HTTP3)
                           ? static_cast<long>(CURL_HTTP_VERSION_3) : normal_http;
       set(CURLOPT_HTTP_VERSION, resolved_http);
       break;
     case HttpVersion::Http3Only:
-      if (!https || !(features & CURL_VERSION_HTTP3)) {
+      if (!https || !(curl_features & CURL_VERSION_HTTP3)) {
         setup_error = !https ? "HTTP/3-only requires HTTPS" : "linked libcurl lacks HTTP/3";
         setup_failure = FailureKind::Protocol;
         setup_code = CURLE_UNSUPPORTED_PROTOCOL;
@@ -1441,7 +1543,18 @@ std::size_t OperationState::header_cb(char* buf, std::size_t size, std::size_t n
     }
     op->head.framing = derive_framing(op->head, iequals(op->req.method, "HEAD"));
     op->head_delivered = true;
-    if (op->cb.on_head) {
+    if (op->direct_cb.on_head) {
+      try {
+        if (auto owner = op->direct_cb.owner.lock()) {
+          ResponseHead moved{op->head.status, op->head.version, op->head.framing,
+                             std::move(op->head.headers)};
+          op->direct_cb.on_head(op->direct_cb.context, op->direct_cb.epoch, std::move(moved));
+        }
+      } catch (...) {
+        op->callback_threw = true;
+        return 0;
+      }
+    } else if (op->cb.on_head) {
       try {
         op->cb.on_head(op->head);
       } catch (...) {
@@ -1471,6 +1584,22 @@ std::size_t OperationState::write_cb(char* ptr, std::size_t size, std::size_t n,
   auto* op = static_cast<OperationState*>(ud);
   const std::size_t len = size * n;
   op->note_activity();
+  if (op->direct_cb.on_body) {
+    try {
+      if (auto owner = op->direct_cb.owner.lock()) {
+        if (op->direct_cb.on_body(op->direct_cb.context, op->direct_cb.epoch, std::string_view(ptr, len)))
+          return len;
+      } else {
+        return len;
+      }
+    } catch (...) {
+      op->callback_threw = true;
+      return CURL_WRITEFUNC_ERROR;
+    }
+    op->paused = true;  // not consumed: libcurl keeps the bytes and stops reading this transfer
+    if (op->shard) op->shard->note_pause(*op);
+    return CURL_WRITEFUNC_PAUSE;
+  }
   if (!op->cb.on_body) return len;
   try {
     if (op->cb.on_body(std::string_view(ptr, len))) return len;
@@ -1520,6 +1649,7 @@ int OperationState::prereq_cb(void* ud, char*, char*, int, int) {
 // Core & Shards
 // ---------------------------------------------------------------------------------------------
 void TransportShard::init(long max_host_connections, std::size_t max_connects) {
+  easy_pool.reserve(kMaxEasyPool);
   const curl_version_info_data* info = curl_version_info(CURLVERSION_NOW);
   ipv6_resolve_hosts = info->version_num >= 0x080D00;
   multi = curl_multi_init();
@@ -1648,9 +1778,9 @@ void TransportShard::post(std::function<void()> fn) {
 }
 
 #if defined(__linux__)
-void TransportShard::post_cmd(ShardCmd cmd) {
+bool TransportShard::post_cmd(ShardCmd cmd) {
   std::lock_guard lock(post_mu);
-  if (!accepting_posts) return;
+  if (!accepting_posts || (cmd.kind == ShardCmd::Kind::Begin && !accepting_begins)) return false;
   post_q.push_back(std::move(cmd));
   if (!wake_pending && t_current_shard != this && wake_fd >= 0) {
     wake_pending = true;
@@ -1660,6 +1790,7 @@ void TransportShard::post_cmd(ShardCmd cmd) {
       n = ::write(wake_fd, &one, sizeof(one));
     } while (n < 0 && errno == EINTR);
   }
+  return true;
 }
 
 void TransportShard::drain_posted() {
@@ -1919,13 +2050,19 @@ TransportShard* TransportCore::pick_shard(const std::string& url, HttpVersion ve
   unsigned idx = 0;
   if (http1_shards > 1) {
     if (!is_ws && version == HttpVersion::Http1_1) {
-      std::lock_guard lock(pick_mu);
-      std::size_t best_load = shards[0]->in_flight.load(std::memory_order_relaxed);
-      for (unsigned i = 1; i < http1_shards; ++i) {
-        const std::size_t load = shards[i]->in_flight.load(std::memory_order_relaxed);
+      if (shards[0]->in_flight.load(std::memory_order_relaxed) == 0) {
+        shards[0]->in_flight.fetch_add(1, std::memory_order_relaxed);
+        return shards[0].get();
+      }
+      const unsigned start = pick_cursor.fetch_add(1, std::memory_order_relaxed) % http1_shards;
+      idx = start;
+      std::size_t best_load = shards[start]->in_flight.load(std::memory_order_relaxed);
+      for (unsigned offset = 1; offset < http1_shards; ++offset) {
+        const unsigned candidate = (start + offset) % http1_shards;
+        const std::size_t load = shards[candidate]->in_flight.load(std::memory_order_relaxed);
         if (load < best_load) {
           best_load = load;
-          idx = i;
+          idx = candidate;
         }
       }
       shards[idx]->in_flight.fetch_add(1, std::memory_order_relaxed);
@@ -2262,22 +2399,20 @@ void TransportShard::finish(std::shared_ptr<OperationState> op, Status status, F
   if (op->easy) {
     if (!op->ws && !stopped && easy_pool.size() < kMaxEasyPool) {
       bool fast_ok = op->used_fast_post && op->setup_error.empty();
-      if (fast_ok) {
-        fast_ok = curl_easy_setopt(op->easy, CURLOPT_PRIVATE, static_cast<void*>(nullptr)) == CURLE_OK &&
-            curl_easy_setopt(op->easy, CURLOPT_HEADERDATA, static_cast<void*>(nullptr)) == CURLE_OK &&
-            curl_easy_setopt(op->easy, CURLOPT_WRITEDATA, static_cast<void*>(nullptr)) == CURLE_OK &&
-            curl_easy_setopt(op->easy, CURLOPT_PREREQDATA, static_cast<void*>(nullptr)) == CURLE_OK &&
-            curl_easy_setopt(op->easy, CURLOPT_HTTPHEADER, static_cast<curl_slist*>(nullptr)) == CURLE_OK &&
-            curl_easy_setopt(op->easy, CURLOPT_POSTFIELDS, static_cast<const char*>(nullptr)) == CURLE_OK &&
-            curl_easy_setopt(op->easy, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(0)) == CURLE_OK &&
-            curl_easy_setopt(op->easy, CURLOPT_RESOLVE, static_cast<curl_slist*>(nullptr)) == CURLE_OK;
+      if (fast_ok && op->resolve_list != nullptr) {
+        fast_ok = curl_easy_setopt(op->easy, CURLOPT_RESOLVE, static_cast<curl_slist*>(nullptr)) == CURLE_OK;
       }
       if (fast_ok) {
-        easy_pool.push_back(PooledEasy{op->easy, std::move(op->req.url), std::move(op->req.ca_file),
-                                       op->used_http_version, true});
+        PooledEasy entry(op->easy, std::move(op->req.url), std::move(op->req.ca_file),
+                         std::move(op->req.headers), std::exchange(op->hdrs, nullptr),
+                         op->used_http_version, true);
+        op->easy = nullptr;
+        easy_pool.push_back(std::move(entry));
       } else {
         curl_easy_reset(op->easy);
-        easy_pool.push_back(PooledEasy{op->easy, {}, {}, 0, false});
+        PooledEasy entry(op->easy, std::string{}, std::string{}, std::vector<Header>{}, nullptr, 0, false);
+        op->easy = nullptr;
+        easy_pool.push_back(std::move(entry));
       }
     } else {
       curl_easy_cleanup(op->easy);
@@ -2322,6 +2457,18 @@ void TransportShard::finish(std::shared_ptr<OperationState> op, Status status, F
     }
   }
 
+  if (op->direct_cb.on_done || op->direct_cb.on_head || op->direct_cb.on_body) {
+    runtime::detail::DirectCallbacks direct = std::move(op->direct_cb);
+    op->direct_cb = runtime::detail::DirectCallbacks{};
+    if (direct.on_done) {
+      try {
+        if (auto owner = direct.owner.lock())
+          direct.on_done(direct.context, direct.epoch, std::move(r));
+      } catch (...) {
+      }
+    }
+    return;
+  }
   {
     std::lock_guard lock(op->mu);
     op->result = r;
@@ -2340,11 +2487,13 @@ void TransportShard::finish(std::shared_ptr<OperationState> op, Status status, F
       op->ws->cb = WsCallbacks{};
     }
   }
+  bool notify = false;
   {
     std::lock_guard lock(op->mu);
     op->done = true;
+    notify = op->join_waiters > 0;
   }
-  op->cv.notify_all();
+  if (notify) op->cv.notify_all();
 }
 
 void TransportShard::resume(const std::shared_ptr<OperationState>& op) {
@@ -2890,6 +3039,12 @@ void TransportShard::fail_watches_later() {
 #endif
 
 void TransportShard::shutdown() {
+#if defined(__linux__)
+  {
+    std::lock_guard lock(post_mu);
+    accepting_begins = false;
+  }
+#endif
   std::promise<void> cleaned;
   std::future<void> cleaned_future = cleaned.get_future();
   post([this, &cleaned] {
@@ -2920,9 +3075,6 @@ void TransportShard::shutdown() {
     }
     socks.clear();
 #endif
-    for (auto& pooled : easy_pool) {
-      if (pooled.handle) curl_easy_cleanup(pooled.handle);
-    }
     easy_pool.clear();
     for (auto& entry : literal_resolve_cache) curl_slist_free_all(entry.second);
     literal_resolve_cache.clear();
@@ -3422,6 +3574,11 @@ Result Operation::join() {
     return r;
   }
   std::unique_lock lock(state->mu);
+  ++state->join_waiters;
+  struct WaiterGuard {
+    std::uint32_t& count;
+    ~WaiterGuard() { --count; }
+  } guard{state->join_waiters};
   state->cv.wait(lock, [&state] { return state->done; });
   return state->result;
 }
@@ -3580,6 +3737,11 @@ WsResult WsSession::join() {
   }
   OperationState& op = *state->op;
   std::unique_lock lock(op.mu);
+  ++op.join_waiters;
+  struct WaiterGuard {
+    std::uint32_t& count;
+    ~WaiterGuard() { --count; }
+  } guard{op.join_waiters};
   op.cv.wait(lock, [&op] { return op.done; });
   return ws_result(*op.ws, op.result);
 }
@@ -3633,5 +3795,177 @@ WsSession open_websocket(Transport& transport, WsRequest request, WsCallbacks ca
   return WsSession(std::make_shared<WsSessionState>(WsSessionState{op}));
 }
 
+namespace detail {
+namespace {
+void cancel_direct_op(const std::shared_ptr<void>& erased) noexcept {
+  const auto op = std::static_pointer_cast<OperationState>(erased);
+  if (!op || op->finishing.load(std::memory_order_relaxed)) return;
+  auto core = op->owner.lock();
+  if (!core || !op->shard) return;
+  try {
+    TransportShard* shard = op->shard;
+#if defined(__linux__)
+    shard->post_cmd(TransportShard::ShardCmd{TransportShard::ShardCmd::Kind::Cancel, op, {}});
+#else
+    shard->post([weak = op->owner, shard, op] {
+      if (auto self = weak.lock()) {
+        (void)self;
+        shard->finish(op, Status::Cancelled, FailureKind::None, CURLE_OK, "cancelled");
+      }
+    });
+#endif
+  } catch (...) {
+  }
+}
+
+void resume_direct_op(const std::shared_ptr<void>& erased) noexcept {
+  const auto op = std::static_pointer_cast<OperationState>(erased);
+  if (!op || op->finishing.load(std::memory_order_relaxed)) return;
+  auto core = op->owner.lock();
+  if (!core || !op->shard) return;
+  try {
+    TransportShard* shard = op->shard;
+#if defined(__linux__)
+    shard->post_cmd(TransportShard::ShardCmd{TransportShard::ShardCmd::Kind::Resume, op, {}});
+#else
+    shard->post([weak = op->owner, shard, op] {
+      if (auto self = weak.lock()) {
+        (void)self;
+        shard->resume(op);
+      }
+    });
+#endif
+  } catch (...) {
+  }
+}
+
+class LegacyAttempt final : public runtime::detail::Attempt {
+  std::shared_ptr<OperationState> op_;
+ public:
+  explicit LegacyAttempt(std::shared_ptr<OperationState> op) : op_(std::move(op)) {}
+  ~LegacyAttempt() override { cancel(); }
+  void cancel() noexcept override { cancel_direct_op(op_); }
+  void resume() noexcept override { resume_direct_op(op_); }
+};
+
+class DirectHttpTransport final : public runtime::detail::DirectAttemptTransport {
+  struct ShutdownState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+  };
+  std::mutex core_mu_;
+  std::shared_ptr<TransportCore> core_;
+  std::shared_ptr<ShutdownState> shutdown_state_ = std::make_shared<ShutdownState>();
+  bool shutting_down_ = false;
+
+  std::shared_ptr<TransportCore> load_core() {
+    std::lock_guard lock(core_mu_);
+    return core_;
+  }
+ public:
+  explicit DirectHttpTransport(TransportOptions options)
+      : core_(std::make_shared<TransportCore>(std::move(options))) {
+    core_->init();
+  }
+  ~DirectHttpTransport() override { shutdown(); }
+
+  runtime::detail::DirectAttemptHandle start_direct(HttpRequest request,
+                                                    runtime::detail::DirectCallbacks callbacks) override {
+    auto core = load_core();
+    if (!core) throw std::runtime_error("transport shut down");
+    TransportShard* shard = core->pick_shard(request.url, request.http_version, false);
+    std::shared_ptr<OperationState> op;
+    try {
+      op = std::make_shared<OperationState>(core, std::move(request), std::move(callbacks), core->opts);
+      op->shard = shard;
+      op->counted_in_flight = true;
+#if defined(__linux__)
+      if (!shard->post_cmd(TransportShard::ShardCmd{TransportShard::ShardCmd::Kind::Begin, op, {}}))
+        throw std::runtime_error("transport shut down");
+#else
+      shard->post([core, shard, op] { shard->begin(op); });
+#endif
+    } catch (...) {
+      if (op) op->counted_in_flight = false;
+      shard->in_flight.fetch_sub(1, std::memory_order_relaxed);
+      throw;
+    }
+    return runtime::detail::DirectAttemptHandle{std::move(op), &cancel_direct_op, &resume_direct_op};
+  }
+
+  std::unique_ptr<runtime::detail::Attempt> start(HttpRequest request, Callbacks callbacks) override {
+    auto core = load_core();
+    if (!core) throw std::runtime_error("transport shut down");
+    TransportShard* shard = core->pick_shard(request.url, request.http_version, false);
+    std::shared_ptr<OperationState> op;
+    try {
+      op = std::make_shared<OperationState>(core, std::move(request), std::move(callbacks), core->opts);
+      op->shard = shard;
+      op->counted_in_flight = true;
+#if defined(__linux__)
+      if (!shard->post_cmd(TransportShard::ShardCmd{TransportShard::ShardCmd::Kind::Begin, op, {}}))
+        throw std::runtime_error("transport shut down");
+#else
+      shard->post([core, shard, op] { shard->begin(op); });
+#endif
+    } catch (...) {
+      if (op) op->counted_in_flight = false;
+      shard->in_flight.fetch_sub(1, std::memory_order_relaxed);
+      throw;
+    }
+    return std::make_unique<LegacyAttempt>(std::move(op));
+  }
+
+  void shutdown() noexcept override {
+    std::shared_ptr<TransportCore> core;
+    std::shared_ptr<ShutdownState> state;
+    bool already_shutting_down = false;
+    {
+      std::lock_guard lock(core_mu_);
+      state = shutdown_state_;
+      if (shutting_down_) {
+        already_shutting_down = true;
+      } else {
+        shutting_down_ = true;
+        core = std::move(core_);
+      }
+    }
+    if (already_shutting_down) {
+      if (!on_io_thread()) {
+        std::unique_lock wait_lock(state->mu);
+        state->cv.wait(wait_lock, [&state] { return state->done; });
+      }
+      return;
+    }
+    auto finish_state = [](const std::shared_ptr<ShutdownState>& s) noexcept {
+      {
+        std::lock_guard lock(s->mu);
+        s->done = true;
+      }
+      s->cv.notify_all();
+    };
+    if (!core) {
+      finish_state(state);
+      return;
+    }
+    if (on_io_thread()) {
+      std::thread([core = std::move(core), state = std::move(state), finish_state] {
+        core->shutdown();
+        finish_state(state);
+      }).detach();
+      return;
+    }
+    core->shutdown();
+    finish_state(state);
+  }
+};
+}  // namespace
+
+std::shared_ptr<runtime::detail::DirectAttemptTransport> make_direct_http_transport(TransportOptions options) {
+  return std::make_shared<DirectHttpTransport>(std::move(options));
+}
+
+}  // namespace detail
 
 }  // namespace sp::transport
