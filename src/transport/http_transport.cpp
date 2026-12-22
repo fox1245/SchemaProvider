@@ -113,18 +113,22 @@ void ensure_curl_global_init() {
   });
 }
 
+char ascii_lower(char c) noexcept {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
 std::string lower(std::string_view s) {
   std::string out(s);
-  std::transform(out.begin(), out.end(), out.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  for (char& c : out) c = ascii_lower(c);
   return out;
 }
 
 bool iequals(std::string_view a, std::string_view b) {
-  return a.size() == b.size() &&
-         std::equal(a.begin(), a.end(), b.begin(), [](unsigned char x, unsigned char y) {
-           return std::tolower(x) == std::tolower(y);
-         });
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (ascii_lower(a[i]) != ascii_lower(b[i])) return false;
+  }
+  return true;
 }
 
 std::string_view trim(std::string_view s) {
@@ -163,49 +167,78 @@ constexpr std::size_t kInvalidActiveIdx = std::numeric_limits<std::size_t>::max(
 constexpr int kFlatFdLimit = 65536;
 #endif
 
+struct EasySlot {
+  OperationState* op = nullptr;
+};
+
 struct PooledEasy {
   CURL* handle = nullptr;
+  std::unique_ptr<EasySlot> slot;
   std::string url;
   std::string ca_file;
+  std::string host;
+  std::string port;
   std::vector<Header> headers;
   curl_slist* hdrs = nullptr;
   long resolved_http_version = 0;
+  bool https = false;
+  bool needs_resolve = false;
   bool fast_post_ready = false;
 
   PooledEasy() = default;
-  PooledEasy(CURL* h, std::string u, std::string ca, std::vector<Header> hs, curl_slist* list,
-             long ver, bool fast) noexcept
+  PooledEasy(CURL* h, std::unique_ptr<EasySlot> s, std::string u, std::string ca,
+             std::string hst, std::string prt, std::vector<Header> hs, curl_slist* list,
+             long ver, bool tls, bool resolve, bool fast) noexcept
       : handle(h),
+        slot(std::move(s)),
         url(std::move(u)),
         ca_file(std::move(ca)),
+        host(std::move(hst)),
+        port(std::move(prt)),
         headers(std::move(hs)),
         hdrs(list),
         resolved_http_version(ver),
+        https(tls),
+        needs_resolve(resolve),
         fast_post_ready(fast) {}
   PooledEasy(const PooledEasy&) = delete;
   PooledEasy& operator=(const PooledEasy&) = delete;
   PooledEasy(PooledEasy&& other) noexcept
       : handle(std::exchange(other.handle, nullptr)),
+        slot(std::move(other.slot)),
         url(std::move(other.url)),
         ca_file(std::move(other.ca_file)),
+        host(std::move(other.host)),
+        port(std::move(other.port)),
         headers(std::move(other.headers)),
         hdrs(std::exchange(other.hdrs, nullptr)),
         resolved_http_version(other.resolved_http_version),
+        https(other.https),
+        needs_resolve(other.needs_resolve),
         fast_post_ready(other.fast_post_ready) {
     other.resolved_http_version = 0;
+    other.https = false;
+    other.needs_resolve = false;
     other.fast_post_ready = false;
   }
   PooledEasy& operator=(PooledEasy&& other) noexcept {
     if (this != &other) {
       reset();
       handle = std::exchange(other.handle, nullptr);
+      slot = std::move(other.slot);
       url = std::move(other.url);
       ca_file = std::move(other.ca_file);
+      host = std::move(other.host);
+      port = std::move(other.port);
       headers = std::move(other.headers);
       hdrs = std::exchange(other.hdrs, nullptr);
       resolved_http_version = other.resolved_http_version;
+      https = other.https;
+      needs_resolve = other.needs_resolve;
       fast_post_ready = other.fast_post_ready;
       other.resolved_http_version = 0;
+      other.https = false;
+      other.needs_resolve = false;
       other.fast_post_ready = false;
     }
     return *this;
@@ -213,17 +246,22 @@ struct PooledEasy {
   ~PooledEasy() { reset(); }
   void reset() noexcept {
     if (handle) {
-      curl_easy_cleanup(handle);  // must precede freeing hdrs while easy may reference it
+      curl_easy_cleanup(handle);  // must precede freeing slot and hdrs while easy may reference them
       handle = nullptr;
     }
+    slot.reset();
     if (hdrs) {
       curl_slist_free_all(hdrs);
       hdrs = nullptr;
     }
     url.clear();
     ca_file.clear();
+    host.clear();
+    port.clear();
     headers.clear();
     resolved_http_version = 0;
+    https = false;
+    needs_resolve = false;
     fast_post_ready = false;
   }
 };
@@ -666,7 +704,8 @@ struct OperationState {
         last_activity(started) {}
 
   ~OperationState() {
-    if (easy) curl_easy_cleanup(easy);  // before freeing lists libcurl may still reference
+    if (easy) curl_easy_cleanup(easy);  // before freeing slot and lists libcurl may still reference
+    slot.reset();
     if (hdrs) curl_slist_free_all(hdrs);
     if (owns_resolve_list && resolve_list) curl_slist_free_all(resolve_list);
     if (upload_file) std::fclose(upload_file);
@@ -688,8 +727,10 @@ struct OperationState {
 
   // libcurl objects: built and confined on the assigned shard thread
   CURL* easy = nullptr;
+  std::unique_ptr<EasySlot> slot;
   curl_slist* hdrs = nullptr;
   bool used_fast_post = false;
+  bool used_https = false;
   long used_http_version = 0;
   bool literal_resolve_applied = false;
   std::string setup_error;
@@ -897,6 +938,9 @@ struct TransportShard {
   std::mutex post_mu;
   std::vector<ShardCmd> post_q;
   std::vector<ShardCmd> drain_q;
+  std::vector<ShardCmd> local_q;
+  std::vector<ShardCmd> local_drain_q;
+  std::atomic<bool> accepting_begins_atomic{true};
   bool wake_pending = false;
   bool accepting_posts = true;
   bool accepting_begins = true;
@@ -1088,6 +1132,7 @@ void OperationState::setup(PooledEasy pooled) {
       (pooled.ca_file.empty() == req.ca_file.empty());
   if (pooled.handle) {
     easy = std::exchange(pooled.handle, nullptr);
+    slot = std::move(pooled.slot);
     if (reuse_fast) {
       if (pooled.hdrs && headers_equal(pooled.headers, req.headers)) {
         hdrs = std::exchange(pooled.hdrs, nullptr);
@@ -1115,6 +1160,14 @@ void OperationState::setup(PooledEasy pooled) {
     setup_error = "curl_easy_init failed";
     return;
   }
+  if (!slot) {
+    if (reuse_fast) {
+      curl_easy_reset(easy);
+      reuse_fast = false;
+    }
+    slot = std::make_unique<EasySlot>();
+  }
+  slot->op = this;
   auto set = [&](CURLoption option, auto value) {
     if (!setup_error.empty()) return;
     const CURLcode rc = curl_easy_setopt(easy, option, value);
@@ -1122,11 +1175,19 @@ void OperationState::setup(PooledEasy pooled) {
   };
 
   bool https = false;
-  if (!parse_host_port(req.url, host, port, https)) {
-    setup_error = "invalid URL";
-    return;
+  if (reuse_fast && req.url == pooled.url && !pooled.host.empty()) {
+    host = std::move(pooled.host);
+    port = std::move(pooled.port);
+    https = pooled.https;
+    needs_resolve = pooled.needs_resolve;
+  } else {
+    if (!parse_host_port(req.url, host, port, https)) {
+      setup_error = "invalid URL";
+      return;
+    }
+    needs_resolve = !is_ip_literal(host);
   }
-  needs_resolve = !is_ip_literal(host);
+  used_https = https;
 
   static const int curl_features = curl_version_info(CURLVERSION_NOW)->features;
   if (reuse_fast) {
@@ -1146,10 +1207,6 @@ void OperationState::setup(PooledEasy pooled) {
     if (req.url != pooled.url) set(CURLOPT_URL, req.url.c_str());
     if (req.ca_file != pooled.ca_file) set(CURLOPT_CAINFO, req.ca_file.c_str());
     if (target_http != pooled.resolved_http_version) set(CURLOPT_HTTP_VERSION, target_http);
-    set(CURLOPT_PRIVATE, static_cast<void*>(this));
-    set(CURLOPT_HEADERDATA, static_cast<void*>(this));
-    set(CURLOPT_WRITEDATA, static_cast<void*>(this));
-    set(CURLOPT_PREREQDATA, static_cast<void*>(this));
     set(CURLOPT_POSTFIELDS, req.body.data());
     set(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(req.body.size()));
     if (!hdrs) {
@@ -1208,13 +1265,13 @@ void OperationState::setup(PooledEasy pooled) {
     set(CURLOPT_DEBUGDATA, static_cast<void*>(this));
   }
   set(CURLOPT_PROXY, "");  // proxies are not supported: an empty value also disables environment proxies
-  set(CURLOPT_PRIVATE, static_cast<void*>(this));
+  set(CURLOPT_PRIVATE, static_cast<void*>(slot.get()));
   set(CURLOPT_HEADERFUNCTION, &OperationState::header_cb);
-  set(CURLOPT_HEADERDATA, static_cast<void*>(this));
+  set(CURLOPT_HEADERDATA, static_cast<void*>(slot.get()));
   set(CURLOPT_WRITEFUNCTION, &OperationState::write_cb);
-  set(CURLOPT_WRITEDATA, static_cast<void*>(this));
+  set(CURLOPT_WRITEDATA, static_cast<void*>(slot.get()));
   set(CURLOPT_PREREQFUNCTION, &OperationState::prereq_cb);
-  set(CURLOPT_PREREQDATA, static_cast<void*>(this));
+  set(CURLOPT_PREREQDATA, static_cast<void*>(slot.get()));
 
   if (ws) {
     // libcurl only connects (TCP and TLS with ALPN http/1.1); the session writes the request. A
@@ -1475,7 +1532,9 @@ int OperationState::seek_cb(void* ud, curl_off_t offset, int origin) {
 }
 
 std::size_t OperationState::header_cb(char* buf, std::size_t size, std::size_t n, void* ud) {
-  auto* op = static_cast<OperationState*>(ud);
+  auto* slot = static_cast<EasySlot*>(ud);
+  OperationState* op = slot ? slot->op : nullptr;
+  if (!op) return 0;
   const std::size_t len = size * n;
   op->note_activity();
   op->note_response_started();  // any response header line means the peer answered
@@ -1515,7 +1574,7 @@ std::size_t OperationState::header_cb(char* buf, std::size_t size, std::size_t n
   std::string_view line = trim(std::string_view(buf, len));
 
   if (!continuation && line.substr(0, 5) == "HTTP/") {
-    op->head = ResponseHead{};
+    if (op->response_seen) op->head = ResponseHead{};
     op->head.headers.reserve(8);
     op->head_started = true;
     op->response_seen = true;
@@ -1541,7 +1600,7 @@ std::size_t OperationState::header_cb(char* buf, std::size_t size, std::size_t n
       op->head_started = false;
       return len;
     }
-    op->head.framing = derive_framing(op->head, iequals(op->req.method, "HEAD"));
+    op->head.framing = derive_framing(op->head, op->used_fast_post ? false : iequals(op->req.method, "HEAD"));
     op->head_delivered = true;
     if (op->direct_cb.on_head) {
       try {
@@ -1581,7 +1640,9 @@ std::size_t OperationState::header_cb(char* buf, std::size_t size, std::size_t n
 }
 
 std::size_t OperationState::write_cb(char* ptr, std::size_t size, std::size_t n, void* ud) {
-  auto* op = static_cast<OperationState*>(ud);
+  auto* slot = static_cast<EasySlot*>(ud);
+  OperationState* op = slot ? slot->op : nullptr;
+  if (!op) return CURL_WRITEFUNC_ERROR;
   const std::size_t len = size * n;
   op->note_activity();
   if (op->direct_cb.on_body) {
@@ -1629,7 +1690,9 @@ int OperationState::debug_cb(CURL*, curl_infotype type, char*, std::size_t size,
 }
 
 int OperationState::prereq_cb(void* ud, char*, char*, int, int) {
-  auto* op = static_cast<OperationState*>(ud);
+  auto* slot = static_cast<EasySlot*>(ud);
+  OperationState* op = slot ? slot->op : nullptr;
+  if (!op) return CURL_PREREQFUNC_ABORT;
   op->note_connected();  // also reached for a reused connection; a second visit is harmless
   // The prerequisite point is reached once per request write. A second arrival means libcurl is
   // about to resend on a fresh connection after a reused one died. One attempt is one write.
@@ -1779,10 +1842,17 @@ void TransportShard::post(std::function<void()> fn) {
 
 #if defined(__linux__)
 bool TransportShard::post_cmd(ShardCmd cmd) {
+  if (t_current_shard == this) {
+    if (stopped || (cmd.kind == ShardCmd::Kind::Begin &&
+                    !accepting_begins_atomic.load(std::memory_order_acquire)))
+      return false;
+    local_q.push_back(std::move(cmd));
+    return true;
+  }
   std::lock_guard lock(post_mu);
   if (!accepting_posts || (cmd.kind == ShardCmd::Kind::Begin && !accepting_begins)) return false;
   post_q.push_back(std::move(cmd));
-  if (!wake_pending && t_current_shard != this && wake_fd >= 0) {
+  if (!wake_pending && wake_fd >= 0) {
     wake_pending = true;
     const std::uint64_t one = 1;
     ssize_t n;
@@ -1799,30 +1869,35 @@ void TransportShard::drain_posted() {
     wake_pending = false;
     drain_q.swap(post_q);
   }
+  local_drain_q.swap(local_q);
   in_drain_batch = true;
   struct ResetBatch {
     bool& flag;
     ~ResetBatch() { flag = false; }
   } reset{in_drain_batch};
-  for (auto& cmd : drain_q) {
-    switch (cmd.kind) {
-      case ShardCmd::Kind::Begin:
-        begin(cmd.op);
-        break;
-      case ShardCmd::Kind::Cancel:
-        finish(std::move(cmd.op), Status::Cancelled, FailureKind::None, CURLE_OK, "cancelled");
-        break;
-      case ShardCmd::Kind::Resume:
-        resume(cmd.op);
-        break;
-      case ShardCmd::Kind::Fn:
-        if (cmd.fn) cmd.fn();
-        break;
+  auto run_batch = [this](std::vector<ShardCmd>& batch) {
+    for (auto& cmd : batch) {
+      switch (cmd.kind) {
+        case ShardCmd::Kind::Begin:
+          begin(cmd.op);
+          break;
+        case ShardCmd::Kind::Cancel:
+          finish(std::move(cmd.op), Status::Cancelled, FailureKind::None, CURLE_OK, "cancelled");
+          break;
+        case ShardCmd::Kind::Resume:
+          resume(cmd.op);
+          break;
+        case ShardCmd::Kind::Fn:
+          if (cmd.fn) cmd.fn();
+          break;
+      }
+      cmd.op.reset();
+      cmd.fn = nullptr;
     }
-    cmd.op.reset();
-    cmd.fn = nullptr;
-  }
-  drain_q.clear();
+    batch.clear();
+  };
+  run_batch(drain_q);
+  run_batch(local_drain_q);
 }
 
 void TransportShard::arm_timer(TimerId& id, std::chrono::steady_clock::time_point at, TimerKind kind,
@@ -1918,6 +1993,7 @@ void TransportShard::erase_sock(curl_socket_t s) noexcept {
 void TransportShard::run_loop() {
   constexpr int kMaxEvents = 64;
   epoll_event events[kMaxEvents];
+  unsigned fast_spins = 0;
   while (!stopped) {
     drain_posted();
     if (stopped) break;
@@ -1943,24 +2019,30 @@ void TransportShard::run_loop() {
       on_timeout();
     }
     if (stopped) break;
-    bool more = (timer_mode == TimerMode::Immediate);
+    bool more = (timer_mode == TimerMode::Immediate) || !local_q.empty();
     if (!more) {
       std::lock_guard lock(post_mu);
       more = !post_q.empty();
     }
-    if (more) continue;
-
     int timeout_ms = -1;
-    auto next = timers.next_time();
-    if (timer_mode == TimerMode::Delayed && curl_timeout_at < next) next = curl_timeout_at;
-    if (next != std::chrono::steady_clock::time_point::max()) {
-      const auto now = std::chrono::steady_clock::now();
-      if (next <= now) {
-        timeout_ms = 0;
-      } else {
-        const auto wait = std::chrono::ceil<std::chrono::milliseconds>(next - now).count();
-        timeout_ms = static_cast<int>(std::min<long long>(
-            std::max<long long>(1, wait), std::numeric_limits<int>::max()));
+    if (more) {
+      if (++fast_spins < 8) continue;
+      timeout_ms = 0;
+    }
+    fast_spins = 0;
+
+    if (!more) {
+      auto next = timers.next_time();
+      if (timer_mode == TimerMode::Delayed && curl_timeout_at < next) next = curl_timeout_at;
+      if (next != std::chrono::steady_clock::time_point::max()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (next <= now) {
+          timeout_ms = 0;
+        } else {
+          const auto wait = std::chrono::ceil<std::chrono::milliseconds>(next - now).count();
+          timeout_ms = static_cast<int>(std::min<long long>(
+              std::max<long long>(1, wait), std::numeric_limits<int>::max()));
+        }
       }
     }
     int n = 0;
@@ -2050,7 +2132,21 @@ TransportShard* TransportCore::pick_shard(const std::string& url, HttpVersion ve
   unsigned idx = 0;
   if (http1_shards > 1) {
     if (!is_ws && version == HttpVersion::Http1_1) {
-      if (shards[0]->in_flight.load(std::memory_order_relaxed) == 0) {
+      TransportShard* local = t_current_shard;
+      std::size_t min_load = shards[0]->in_flight.load(std::memory_order_relaxed);
+      if (local && local->core == this) {
+        unsigned local_idx = http1_shards;
+        for (unsigned i = 0; i < http1_shards; ++i) {
+          const std::size_t load = shards[i]->in_flight.load(std::memory_order_relaxed);
+          if (load < min_load) min_load = load;
+          if (shards[i].get() == local) local_idx = i;
+        }
+        if (local_idx < http1_shards &&
+            local->in_flight.load(std::memory_order_relaxed) <= min_load + 1) {
+          local->in_flight.fetch_add(1, std::memory_order_relaxed);
+          return local;
+        }
+      } else if (min_load == 0) {
         shards[0]->in_flight.fetch_add(1, std::memory_order_relaxed);
         return shards[0].get();
       }
@@ -2360,9 +2456,13 @@ void TransportShard::finish(std::shared_ptr<OperationState> op, Status status, F
   r.upload_sha256 = op->upload_digest;
 
   if (op->easy) {
-    long http_status = 0;
-    curl_easy_getinfo(op->easy, CURLINFO_RESPONSE_CODE, &http_status);
-    r.http_status = static_cast<int>(http_status);
+    if (op->head_delivered && !op->ws) {
+      r.http_status = op->head.status;
+    } else {
+      long http_status = 0;
+      curl_easy_getinfo(op->easy, CURLINFO_RESPONSE_CODE, &http_status);
+      r.http_status = static_cast<int>(http_status);
+    }
     curl_off_t uploaded = 0;
     curl_easy_getinfo(op->easy, CURLINFO_SIZE_UPLOAD_T, &uploaded);
     r.attempt.request_body_bytes = uploaded;
@@ -2396,6 +2496,8 @@ void TransportShard::finish(std::shared_ptr<OperationState> op, Status status, F
     curl_multi_remove_handle(multi, op->easy);
     op->in_multi = false;
   }
+  if (op->slot) op->slot->op = nullptr;
+  if (op->needs_resolve) core->erase_dns_waiter(op);
   if (op->easy) {
     if (!op->ws && !stopped && easy_pool.size() < kMaxEasyPool) {
       bool fast_ok = op->used_fast_post && op->setup_error.empty();
@@ -2403,19 +2505,23 @@ void TransportShard::finish(std::shared_ptr<OperationState> op, Status status, F
         fast_ok = curl_easy_setopt(op->easy, CURLOPT_RESOLVE, static_cast<curl_slist*>(nullptr)) == CURLE_OK;
       }
       if (fast_ok) {
-        PooledEasy entry(op->easy, std::move(op->req.url), std::move(op->req.ca_file),
-                         std::move(op->req.headers), std::exchange(op->hdrs, nullptr),
-                         op->used_http_version, true);
+        PooledEasy entry(op->easy, std::move(op->slot), std::move(op->req.url), std::move(op->req.ca_file),
+                         std::move(op->host), std::move(op->port), std::move(op->req.headers),
+                         std::exchange(op->hdrs, nullptr), op->used_http_version, op->used_https,
+                         op->needs_resolve, true);
         op->easy = nullptr;
         easy_pool.push_back(std::move(entry));
       } else {
         curl_easy_reset(op->easy);
-        PooledEasy entry(op->easy, std::string{}, std::string{}, std::vector<Header>{}, nullptr, 0, false);
+        PooledEasy entry(op->easy, std::move(op->slot), std::string{}, std::string{}, std::string{},
+                         std::string{}, std::vector<Header>{}, nullptr, 0, false, false, false);
         op->easy = nullptr;
         easy_pool.push_back(std::move(entry));
       }
     } else {
       curl_easy_cleanup(op->easy);
+      op->easy = nullptr;
+      op->slot.reset();
     }
     op->easy = nullptr;
   }
@@ -2428,7 +2534,6 @@ void TransportShard::finish(std::shared_ptr<OperationState> op, Status status, F
     op->resolve_list = nullptr;
     op->owns_resolve_list = true;
   }
-  if (op->needs_resolve) core->erase_dns_waiter(op);
   if (op->sock != CURL_SOCKET_BAD) {
 #if defined(__linux__)
     if (SockSlot* slot = find_sock(op->sock); slot && slot->owner == op.get()) slot->owner = nullptr;
@@ -2619,8 +2724,10 @@ void TransportShard::check_multi_info() {
   int left = 0;
   while (CURLMsg* msg = curl_multi_info_read(multi, &left)) {
     if (msg->msg != CURLMSG_DONE) continue;
-    OperationState* raw = nullptr;
-    curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &raw);
+    EasySlot* slot = nullptr;
+    if (curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &slot) != CURLE_OK || !slot)
+      continue;
+    OperationState* raw = slot->op;
     if (!raw || !raw->in_active || raw->active_idx >= active_list.size() ||
         active_list[raw->active_idx].get() != raw)
       continue;
@@ -2760,8 +2867,11 @@ void TransportShard::on_socket(CURL* easy, curl_socket_t s, int what) {
     paused_h1_socks.erase(s);
     return;
   }
+  EasySlot* easy_slot = nullptr;
   OperationState* op = nullptr;
-  if ((what & CURL_POLL_IN) && easy && curl_easy_getinfo(easy, CURLINFO_PRIVATE, &op) == CURLE_OK && op) {
+  if ((what & CURL_POLL_IN) && easy && curl_easy_getinfo(easy, CURLINFO_PRIVATE, &easy_slot) == CURLE_OK && easy_slot)
+    op = easy_slot->op;
+  if (op) {
     if (op->sock != s) {
       if (op->counted_pause) {
         paused_h1_socks.erase(op->sock);
@@ -2798,8 +2908,11 @@ void TransportShard::on_socket(CURL* easy, curl_socket_t s, int what) {
     }
     return;
   }
+  EasySlot* easy_slot = nullptr;
   OperationState* op = nullptr;
-  if ((what & CURL_POLL_IN) && easy && curl_easy_getinfo(easy, CURLINFO_PRIVATE, &op) == CURLE_OK && op) {
+  if ((what & CURL_POLL_IN) && easy && curl_easy_getinfo(easy, CURLINFO_PRIVATE, &easy_slot) == CURLE_OK && easy_slot)
+    op = easy_slot->op;
+  if (op) {
     if (op->sock != s) {
       if (op->counted_pause) {
         paused_h1_socks.erase(op->sock);
@@ -3043,6 +3156,7 @@ void TransportShard::shutdown() {
   {
     std::lock_guard lock(post_mu);
     accepting_begins = false;
+    accepting_begins_atomic.store(false, std::memory_order_release);
   }
 #endif
   std::promise<void> cleaned;
@@ -3053,6 +3167,16 @@ void TransportShard::shutdown() {
     for (const auto& op : remaining)
       finish(op, Status::Cancelled, FailureKind::None, CURLE_OK, "transport shutdown");
 #if defined(__linux__)
+    for (auto& cmd : local_q) {
+      if (cmd.kind == ShardCmd::Kind::Begin && cmd.op)
+        finish(std::move(cmd.op), Status::Cancelled, FailureKind::None, CURLE_OK, "transport shutdown");
+    }
+    local_q.clear();
+    for (auto& cmd : local_drain_q) {
+      if (cmd.kind == ShardCmd::Kind::Begin && cmd.op)
+        finish(std::move(cmd.op), Status::Cancelled, FailureKind::None, CURLE_OK, "transport shutdown");
+    }
+    local_drain_q.clear();
     timers.clear();
 #endif
     set_timer(-1);

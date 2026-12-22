@@ -516,6 +516,9 @@ struct ClientState : std::enable_shared_from_this<ClientState> {
   const descriptor::ValidatedDescriptor descriptor;
   const Options options;
   const RetryPolicy default_retry;
+  const std::variant<std::optional<std::pair<std::string, std::string>>, Error> cached_credential;
+  std::string cached_buffered_url;
+  std::string cached_streaming_url;
   std::shared_ptr<Executor> executor;
   std::shared_ptr<AttemptTransport> transport;
 #if SP_BUILD_THREADS
@@ -538,17 +541,28 @@ struct ClientState : std::enable_shared_from_this<ClientState> {
               std::shared_ptr<AttemptTransport> t, std::function<double()> random)
       : descriptor(std::move(d)), options(std::move(o)),
         default_retry(default_retry_policy(*options.policy)),
+        cached_credential(endpoints::credential(descriptor::auth_scheme(descriptor), options.api_key)),
         executor(std::move(e)), transport(std::move(t)),
 #if SP_BUILD_THREADS
         pool_executor(dynamic_cast<PoolExecutor*>(executor.get())),
 #endif
         direct_transport(dynamic_cast<DirectAttemptTransport*>(transport.get())),
         bucket(options.retry_tokens, options.retry_tokens_per_second, executor->now()), random01(std::move(random)) {
+    if (const auto p = descriptor.path(false); p.find('{') == std::string_view::npos)
+      cached_buffered_url = std::string(descriptor.base_url()) + std::string(p);
+    if (const auto p = descriptor.path(true); p.find('{') == std::string_view::npos)
+      cached_streaming_url = std::string(descriptor.base_url()) + std::string(p);
     if (!random01) {
       random01 = [engine = std::mt19937_64(std::random_device{}())]() mutable {
         return std::generate_canonical<double, 53>(engine);
       };
     }
+  }
+  SteadyTime fast_now() const noexcept {
+#if SP_BUILD_THREADS
+    if (pool_executor) return std::chrono::steady_clock::now();
+#endif
+    return executor->now();
   }
   bool in_thread() const noexcept {
     return runtime_depth || pool_thread || sp::transport::on_io_thread() || executor->in_thread();
@@ -564,6 +578,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
     transport::ResponseHead value;
     SteadyTime received;
     WallTime wall_received;
+    bool has_timestamps = false;
   };
   struct ChunkQueue {
     std::string first;
@@ -852,7 +867,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
     }
     bool defer = false;
     const auto check_now =
-        (stop_callback || !(client && client->direct_transport)) ? executor->now() : now;
+        (stop_callback || !(client && client->direct_transport)) ? fast_now() : now;
     {
       std::lock_guard lock(mutex);
       defer = cancellation || deadline_fired || check_now >= deadline;
@@ -891,11 +906,36 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
   void receive_head(std::uint64_t epoch, const transport::ResponseHead& value) {
     receive_head_move(epoch, transport::ResponseHead(value));
   }
+  SteadyTime fast_now() const noexcept {
+#if SP_BUILD_THREADS
+    if (pool_executor) return std::chrono::steady_clock::now();
+#endif
+    return executor->now();
+  }
+  bool can_inline_on_io_locked(const transport::Result& done_val) const noexcept {
+#if SP_BUILD_THREADS
+    return pool_executor != nullptr &&
+        client && client->direct_transport != nullptr &&
+        !options.streaming &&
+        !options.retry->enabled &&
+        sink_path.empty() &&
+        !callbacks.on_event &&
+        !input_error &&
+        !cancellation &&
+        !deadline_fired &&
+        done_val.status == transport::Status::Completed &&
+        done_val.http_status >= 200 && done_val.http_status < 300 &&
+        statistics.queued_bytes <= 65536 &&
+        transport::on_io_thread();
+#else
+    return false;
+#endif
+  }
   void receive_head_move(std::uint64_t epoch, transport::ResponseHead&& value) {
     RuntimeScope scope;
-    const auto received = executor->now();
-    const auto wall_received =
-        (value.status < 200 || value.status >= 300) ? executor->wall_now() : WallTime{};
+    const bool is_http_error = value.status < 200 || value.status >= 300;
+    const auto received = is_http_error ? fast_now() : SteadyTime{};
+    const auto wall_received = is_http_error ? executor->wall_now() : WallTime{};
     bool post = false;
     {
       std::lock_guard lock(mutex);
@@ -915,7 +955,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
       else if (head_received) input_error = ErrorKind::ProtocolCorrupt;
       else {
         head_received = true;
-        head_input.emplace(Head{std::move(value), received, wall_received});
+        head_input.emplace(Head{std::move(value), received, wall_received, is_http_error});
       }
       if (input_error) post = mark_scheduled_locked();
     }
@@ -964,7 +1004,8 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
   }
   void receive_done_move(std::uint64_t epoch, transport::Result&& value) {
     RuntimeScope scope;
-    bool post;
+    bool run_inline = false;
+    bool post = false;
     {
       std::lock_guard lock(mutex);
       if (finished || epoch != generation || done_received) return;
@@ -978,13 +1019,18 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
       bounded.attempt = value.attempt;
       bounded.elapsed = value.elapsed;
       bounded.upload_sha256 = std::move(value.upload_sha256);
+      const bool inline_ok = can_inline_on_io_locked(bounded);
       done_input = std::move(bounded);
-      post = mark_scheduled_locked();
+      if (mark_scheduled_locked()) {
+        if (inline_ok) run_inline = true;
+        else post = true;
+      }
     }
-    if (post) post_actor();
+    if (run_inline) run();
+    else if (post) post_actor();
   }
   SteadyTime note_callback(SteadyTime before, bool threw) {
-    const auto after = executor->now();
+    const auto after = fast_now();
     if (threw) ++client->callback_exceptions;
     if (std::chrono::duration_cast<std::chrono::milliseconds>(after - before) >=
         client->options.slow_callback_threshold) ++client->slow_callbacks;
@@ -997,14 +1043,14 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
         !std::holds_alternative<ResponseEnvelope>(event)) semantic_output = true;
     if (stopping_error) return;
     if (callbacks.on_event) {
-      const auto before = executor->now();
+      const auto before = fast_now();
       try { callbacks.on_event(event); }
       catch (...) { (void)note_callback(before, true); throw CallbackAbort{}; }
       const auto after = note_callback(before, false);
       if (stop_signaled.load(std::memory_order_acquire) || after >= deadline) throw StopObserved{};
       return;
     }
-    if (stop_signaled.load(std::memory_order_acquire) || executor->now() >= deadline) throw StopObserved{};
+    if (stop_signaled.load(std::memory_order_acquire) || fast_now() >= deadline) throw StopObserved{};
   }
   void fresh_codec() {
     family_codec.emplace<std::monostate>();
@@ -1058,7 +1104,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
     const auto epoch = generation + 1;
     auto outbound = options.retry->enabled && attempts + 1 < options.retry->max_attempts ? request : std::move(request);
     outbound.deadline = deadline;
-    const auto now = known_now ? *known_now : executor->now();
+    const auto now = known_now ? *known_now : fast_now();
     {
       std::unique_lock lock(mutex);
       // Dispatch is linearized here, after allocation/encoding and immediately
@@ -1184,11 +1230,12 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
     head_inspected = true;
     static const std::vector<transport::Header> no_headers;
     auto classify = [&](json::Value document) {
-      const auto wall = response && response->wall_received != WallTime{}
-          ? response->wall_received : executor->wall_now();
+      const bool have_ts = response && response->has_timestamps;
+      const auto steady = have_ts ? response->received : fast_now();
+      const auto wall = have_ts ? response->wall_received : executor->wall_now();
       response_info = inspect_document_response(*client->options.policy, client->descriptor.family(),
           response ? response->value.status : 0, response ? response->value.headers : no_headers, document,
-          response ? response->received : executor->now(), wall);
+          steady, wall);
     };
     // The codec already admitted this document under the response bounds, so
     // max_error_bytes, which bounds only bytes parsed here, does not apply. A
@@ -1289,7 +1336,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
       if (stopping_error) close_error = *stopping_error;
       else {
         ensure_head_inspected();
-        close_error = classify_failure(wire, response_info, {}, semantic_output, attempts, executor->now());
+        close_error = classify_failure(wire, response_info, {}, semantic_output, attempts, fast_now());
       }
     }
     if (!accumulator->terminal()) {
@@ -1355,12 +1402,12 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
       if (!semantic_failure_decided && !normal && failure->error.kind == close_error.kind)
         failure->error = close_error;
       ensure_head_inspected();
-      failure->error = classify_failure(wire, response_info, failure->error, semantic_output, attempts, executor->now());
+      failure->error = classify_failure(wire, response_info, failure->error, semantic_output, attempts, fast_now());
       bool available;
       double random;
       {
         std::lock_guard lock(client->mutex);
-        available = client->bucket.available(executor->now());
+        available = client->bucket.available(fast_now());
         random = available && options.retry->enabled ? client->random01() : 0;
       }
       auto retry = *options.retry;
@@ -1374,7 +1421,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
       if (refused && failure->error.retry_safety == RetrySafety::PossiblyAccepted)
         failure->error.retry_safety = RetrySafety::RejectedBeforeOutput;
       const bool repeatable = !charge_on_accept || refused || failure->error.retry_safety == RetrySafety::NotSent;
-      auto at = available && repeatable ? retry_at(failure->error, retry, attempts, executor->now(), deadline, random) : std::nullopt;
+      auto at = available && repeatable ? retry_at(failure->error, retry, attempts, fast_now(), deadline, random) : std::nullopt;
       if (at) {
         prior_usage_unknown = prior_usage_unknown || !prior_attempt_proves_no_usage(*failure);
         pending_failure = std::move(outcome);
@@ -1438,7 +1485,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
     stop_callback.reset();
     RuntimeScope scope;
     if (callbacks.on_outcome) {
-      const auto before = executor ? executor->now() : SteadyTime{};
+      const auto before = executor ? fast_now() : SteadyTime{};
       bool threw = false;
       try { callbacks.on_outcome(result); } catch (...) { threw = true; }
       if (client) note_callback(before, threw);
@@ -1503,7 +1550,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
       if (terminal_wire) {
         ensure_head_inspected();
         failure->error = classify_failure(*terminal_wire, response_info, failure->error,
-            semantic_output, attempts, executor->now());
+            semantic_output, attempts, fast_now());
       } else {
         failure->error.attempt.attempts = attempts;
         failure->error.retry_safety = semantic_output ? RetrySafety::OutputObserved : RetrySafety::PossiblyAccepted;
@@ -1523,7 +1570,7 @@ struct OperationState : std::enable_shared_from_this<OperationState> {
     {
       std::lock_guard lock(mutex);
       cancelled = cancellation;
-      expired = deadline_fired || executor->now() >= deadline;
+      expired = deadline_fired || fast_now() >= deadline;
       retry = std::exchange(retry_fired, false);
       failure = std::exchange(input_error, {});
       control_pending = false;
@@ -1664,7 +1711,16 @@ void ClientState::release(OperationState* operation) {
     close = notify && asynchronous_shutdown;
   }
   if (notify) drained.notify_all();
-  if (close) close_resources();
+  if (close) {
+    if (sp::transport::on_io_thread()) {
+      try {
+        executor->post([self = shared_from_this()] { self->close_resources(); });
+        return;
+      } catch (...) {
+      }
+    }
+    close_resources();
+  }
 }
 void ClientState::shutdown() noexcept {
   const bool asynchronous = in_thread();
@@ -1956,7 +2012,7 @@ std::shared_ptr<detail::OperationState> prepare_operation(
     SteadyTime* out_now = nullptr) {
   if (!client) { admission = ErrorKind::Misuse; return {}; }
   if (!options.retry) options.retry = client->default_retry;
-  const auto now = client->executor->now();
+  const auto now = client->fast_now();
   if (out_now) *out_now = now;
   const auto room = std::chrono::duration_cast<std::chrono::milliseconds>(SteadyTime::max() - now);
   const auto deadline = options.deadline.value_or(client->options.default_timeout >= room
@@ -2057,22 +2113,23 @@ void encode_family_request(const std::shared_ptr<detail::ClientState>& client, c
     }
     auto& value = std::get<0>(encoded);
     // The descriptor's scheme, else its family policy's for its origin.
-    auto credential = endpoints::credential(descriptor::auth_scheme(client->descriptor), client->options.api_key);
-    if (auto* refused = std::get_if<Error>(&credential)) {
-      error = std::move(*refused);
+    if (const auto* refused = std::get_if<Error>(&client->cached_credential)) {
+      error = *refused;
       return;
     }
+    const auto& credential_header = std::get<0>(client->cached_credential);
     auto& wire = operation->request;
     wire.method = std::move(value.method);
-    wire.url = std::string(client->descriptor.base_url()) + value.path;
+    const auto& cached_url = operation->options.streaming ? client->cached_streaming_url : client->cached_buffered_url;
+    wire.url = cached_url.empty() ? std::string(client->descriptor.base_url()) + value.path : cached_url;
     wire.body = std::move(value.body);
     operation->prepared_max_output_tokens = value.max_output_tokens;
     operation->prepared_model_invocation_limit = value.model_invocation_limit;
     if (collect_facts) operation->facts = detail::request_facts(client->descriptor, typed);
     operation->prepared_cache_marks = value.cache_marks;
-    wire.headers.reserve(value.headers.size() + (client->options.api_key.empty() ? 0 : 1));
+    wire.headers.reserve(value.headers.size() + (credential_header ? 1 : 0));
     for (auto& header : value.headers) wire.headers.push_back({std::move(header.first), std::move(header.second)});
-    if (auto& header = std::get<0>(credential)) wire.headers.push_back({std::move(header->first), std::move(header->second)});
+    if (credential_header) wire.headers.push_back({credential_header->first, credential_header->second});
     operation->native_context = std::move(value.context);
   }, request);
 }
@@ -2148,7 +2205,7 @@ Operation Client::start(PreparedRequest preparation, Callbacks callbacks) {
     }
   } publication{*client, *operation};
   operation->callbacks = std::move(callbacks);
-  try { operation->activate(client->executor->now()); }
+  try { operation->activate(client->fast_now()); }
   catch (...) { throw AdmissionError(ErrorKind::ResourceLimit); }
   publication.published = true;
   return Operation(std::move(operation));
