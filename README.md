@@ -32,9 +32,51 @@ Most C++ LLM wrappers treat vendor APIs as interchangeable JSON-over-HTTP endpoi
 | **Token usage & gateway cost reporting** | Conflates missing counters with `0` and loses floating-point USD precision | Distinguishes `std::nullopt` (**unknown**) from `0` (**known zero**) with `Evidence`, and converts OpenRouter USD to integer `nano_usd` |
 | **Vendor fact drift** (new model rules, header versions) | Hardcodes model names in C++, so each vendor change is a rebuild, or forwards whatever fields the caller supplies | Keeps vendor facts in a closed, bounded policy that `load_policy_bundle_file()` can load at startup and pin by SHA-256 identity; request fields stay typed per family |
 
+## Performance (model-free SDK comparison)
+
+Measured against a model-free local mock TLS peer using the reproducible [SDK comparison harness](benchmarks/sdk_comparison/README.md) (**closed-loop** service time at fixed concurrency, not model inference or network latency). All rows run HTTP/1.1 over TLS with peer CA verification (1 system + 1 user message, `max_tokens=256`, 1,213-byte reply, 50 SSE text deltas when streamed, `reps=3` fresh processes per cell; `n=20` for cold start).
+
+- **Host & toolchain:** AMD Ryzen 7 5800X (x86_64 Linux), client pinned to 2 physical cores, 4 mock peer worker processes pinned to 4 separate cores; `gcc 13.3.0`, `OpenSSL 3.0.13`, `rustc 1.100.0`, `libcurl 8.5.0` (system) and `libcurl 8.23.0` (private build).
+- **Contenders:** SchemaProvider `0.4.9` at commit `32db1df` (Phase 4B, measured from the identical uncommitted tree on top of `dae3246c13ad`) built with `neojson v0.2.1`; `genai (Rust)` `0.7.1-WIP` (`06eca2124811`); and the `null-curl` C floor (`libcurl 8.5.0`, no parsing or validation).
+- **Per-request work & pooling:** SchemaProvider performs typed request encoding, policy admission, per-request deadline/stall timers, bounded queues with back-pressure, stream causality and terminal-evidence checks, and owned immutable outcomes on every request. Both `null-curl` and `SchemaProvider` opened zero new connections during every measured window.
+
+### Streamed (50 SSE text deltas; `req/s · client CPU µs/req`)
+
+| API · Concurrency | `null-curl` (8.5.0) | `SchemaProvider` (libcurl 8.5.0) | `SchemaProvider` (libcurl 8.23.0) | `genai (Rust)` |
+|---|---:|---:|---:|---:|
+| OpenAI · `c=1` | 2,140 · 72.4 µs | 1,392 · 311 µs | **1,474 · 300 µs** | 762 · 1,036 µs† |
+| OpenAI · `c=32` | 9,866 · 91.7 µs‡ | 8,113 · 238 µs | **8,401 · 231 µs** | 5,254 · 352 µs† |
+| OpenAI · `c=128` | 10,677 · 90.6 µs‡ | 7,658 · 257 µs | **7,823 · 249 µs** (`p50 15.6 ms`) | 5,167 · 377 µs† (`p50 24.2 ms`) |
+| Anthropic · `c=1` | 2,182 · 70.3 µs | 1,442 · 302 µs | **1,507 · 298 µs** | 1,004 · 705 µs† |
+| Anthropic · `c=32` | 10,224 · 88.5 µs‡ | **8,537 · 223 µs**‡ | 7,687 · 245 µs‡ | 6,813 · 244 µs† |
+| Anthropic · `c=128` | 10,778 · 91.1 µs‡ | **8,871** · 222 µs | 8,827 · **217 µs**‡ (`p50 14.0 ms`) | 6,720 · 277 µs† (`p50 17.6 ms`) |
+
+### Buffered (`req/s · client CPU µs/req`)
+
+| API · Concurrency | `null-curl` (8.5.0) | `SchemaProvider` (libcurl 8.5.0) | `SchemaProvider` (libcurl 8.23.0) | `genai (Rust)` |
+|---|---:|---:|---:|---:|
+| OpenAI · `c=1` | 2,693 · 61.1 µs | **2,499** · 91.5 µs | 2,367 · 104 µs | 2,453 · **85.4 µs** |
+| OpenAI · `c=8` | 12,277 · 62.9 µs | 11,319 · 110 µs | 11,376 · 118 µs | **11,760 · 102 µs** |
+| OpenAI · `c=32` | 14,825 · 65.2 µs‡ | 14,546 · 116 µs‡ | **15,055** · 115 µs‡ | 14,896 · **110 µs**‡ |
+| OpenAI · `c=128` | 15,211 · 63.9 µs‡ | 13,594 · 119 µs‡ | 14,302 · 117 µs‡ (`p50 7.15 ms`) | **15,158 · 111 µs**‡ (`p50 7.23 ms`) |
+| Anthropic · `c=1` | 2,823 · 59.1 µs | 2,320 · 103 µs | **2,389** · 107 µs | 2,322 · **80.9 µs** |
+| Anthropic · `c=128` | 15,167 · 65.7 µs‡ | 14,251 · 121 µs‡ | 12,240 · 115 µs‡ | **14,764 · 107 µs**‡ |
+
+### Cold start, footprint, and peak RSS
+
+| Metric | `null-curl` (8.5.0) | `SchemaProvider` (libcurl 8.5.0) | `SchemaProvider` (libcurl 8.23.0) | `genai (Rust)` |
+|---|---:|---:|---:|---:|
+| Cold start (`n=20`, median) | 11–12 ms | 16 ms | **12–13 ms** | 35–37 ms |
+| Stripped binary | 0.02 MB | **6.08 MB** | **6.08 MB** | 8.65 MB |
+| Peak RSS (`c=1` / `c=128` buffered) | 13 / 22 MiB | 20–21 / 35 MiB | 15–16 / 27–28 MiB | **10 / 18 MiB** |
+
+- ‡ The mock peer used at least 80% of the cores it could use during the window, so throughput and latency measure the peer ceiling as well as the client.
+- † `genai (Rust)` stops polling streamed response bodies at the terminal event (`[DONE]` / `message_stop`), so connections are not always returned to `reqwest`'s pool and new connections opened in streamed windows.
+- See [benchmarks/sdk_comparison/README.md](benchmarks/sdk_comparison/README.md) for the full method, fairness rules, and multi-language reference sessions (including Python SDKs, Vercel AI SDK on Node, and ClickHouse `ai-sdk-cpp`).
+
 ## Install and use the unstable C++ SDK
 
-Build prerequisites are CMake 3.20+, a C++20 compiler and standard library implementing `std::stop_token`, Python 3 for configuration generation, standalone Asio headers, libcurl 7.88+ and yyjson. Asio and libcurl belong to the transport only: a runtime-only or WebAssembly build needs neither (see [build options](#build-options-and-webassembly)). Supply an installed yyjson library or its source tree; configuration does not download dependencies. The SDK libraries have no OpenSSL dependency: SHA-256, HMAC-SHA256, constant-time comparison and operating-system entropy are implemented in-tree (`src/crypto`). TLS comes from your libcurl's backend, and the test suite uses the `openssl` command-line tool only to generate throwaway certificates (its optional `crypto_openssl_differential` check also links OpenSSL's libcrypto into that one test when the development files are installed).
+Build prerequisites are CMake 3.20+, a C++20 compiler and standard library implementing `std::stop_token`, Python 3 for configuration generation, standalone Asio headers, libcurl 7.88+ and either yyjson or neojson `>= 0.2.1` (`-DSP_JSON_BACKEND=NEOJSON -DNEOJSON_ROOT=...`). Asio and libcurl belong to the transport only: a runtime-only or WebAssembly build needs neither (see [build options](#build-options-and-webassembly)). Supply an installed JSON backend library or its source tree; configuration does not download dependencies. The SDK libraries have no OpenSSL dependency: SHA-256, HMAC-SHA256, constant-time comparison and operating-system entropy are implemented in-tree (`src/crypto`). TLS comes from your libcurl's backend, and the test suite uses the `openssl` command-line tool only to generate throwaway certificates (its optional `crypto_openssl_differential` check also links OpenSSL's libcrypto into that one test when the development files are installed).
 
 ```sh
 cmake -S . -B build-sdk -DSP_BUILD_TESTS=OFF -DSP_BUILD_CANARY=OFF \
@@ -166,7 +208,7 @@ The old NeoGraph `Provider::complete`, `OpenAIProvider`, `RateLimitedProvider` a
 - [PoC and historical evidence](docs/POC_PLAN.md): separate cohort-scoped results, including the old-ABI lossless NO-GO and interface 3 typed-cutover provenance.
 - [Roadmap](docs/ROADMAP.md): implemented work versus unclaimed release/platform/vendor gates.
 - [Research](docs/RESEARCH.md) and [decisions](docs/decisions/): source-linked rationale; external papers are not proof of SDK behavior.
-- [SDK comparison harness](benchmarks/sdk_comparison/README.md): a reproducible comparison of this SDK with other LLM client SDKs against a mock peer. It holds the method, the pins and the tooling, and no results.
+- [SDK comparison harness](benchmarks/sdk_comparison/README.md): a reproducible comparison of this SDK with other LLM client SDKs against a mock peer. It holds the method, the pins, the tooling, and committed reference sessions under `benchmarks/sdk_comparison/results/`.
 - [SDK benchmark records](benchmarks/current-sdk-benchmark-results.json) and [summary](benchmarks/current-sdk-summary.json): model-free protocol/ownership measurements, not model inference speed.
 - [Qualification summary](config/qualification-final-summary.json): the paid baseline achieved 293/300 pairs, not an all-family pass. Google carrier acceptance does not prove signature validation or native consumption. That campaign has no remaining authorized calls.
 - [Security policy](SECURITY.md): best-effort vulnerability reporting with no SLA or maintenance commitment.
