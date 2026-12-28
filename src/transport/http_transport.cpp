@@ -2813,7 +2813,8 @@ void TransportShard::on_idle_expired(const std::shared_ptr<OperationState>& op) 
 }
 
 void TransportShard::set_timer(long ms) {
-  if (stopped) return;
+  // Shutdown must still cancel the pending curl timer before joining the Asio thread.
+  if (stopped && ms >= 0) return;
 #if defined(__linux__)
   if (ms < 0) {
     timer_mode = TimerMode::Inactive;
