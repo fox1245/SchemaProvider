@@ -1500,6 +1500,8 @@ auto request = sp::gemini::Request::simple("gemini-2.5-flash", "Hello", 128, "Re
 auto full = google_client.complete(sp::tokens::Count{request});
 auto openai = responses_client.complete(
     sp::tokens::Count{sp::responses::Request::simple("gpt-5-nano", "Hello")});
+auto anthropic = messages_client.complete(
+    sp::tokens::Count{sp::messages::Request::simple("claude-haiku-4-5", "Hello")});
 ```
 
 `input` is the total. Google's `cached` and per-modality counts describe parts of that total. Google Cloud may also report `billable_characters` separately. Missing optional counters stay unset. [Google's multimodal counts](https://docs.cloud.google.com/gemini/platform/models/capabilities/get-token-count) are estimates that can differ from the usage reported after generation.

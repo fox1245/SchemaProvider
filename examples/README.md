@@ -39,6 +39,7 @@ With the quickstart built above, set `DOTENV` to your private dotenv file. Each 
 ```sh
 examples/quickstart/build/sp_quickstart --count-tokens gemini gemini-2.5-flash "$DOTENV" GEMINI_API_KEY "What is the highest mountain in Africa?"
 examples/quickstart/build/sp_quickstart --count-tokens openai-responses gpt-5-nano "$DOTENV" OPENAI_API_KEY "What is the highest mountain in Africa?"
+examples/quickstart/build/sp_quickstart --count-tokens anthropic claude-haiku-4-5 "$DOTENV" ANTHROPIC_API_KEY "What is the highest mountain in Africa?"
 ```
 
 See [Count input tokens](../docs/USAGE.md#count-input-tokens) for the C++ API, multi-turn input and Google Cloud configuration.

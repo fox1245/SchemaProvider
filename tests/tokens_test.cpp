@@ -42,7 +42,8 @@ void requests() {
     const auto body = document(claude.body);
     const auto root = body->root();
     // Generation controls are not counted, and the count endpoint refuses them.
-    CHECK(claude.path == "/v1/messages/count_tokens" && !claude.charge_on_accept && header(claude, "anthropic-version") == "2023-06-01" &&
+    CHECK(claude.method == "POST" && claude.auth == "x-api-key" && claude.path == "/v1/messages/count_tokens" &&
+          !claude.charge_on_accept && header(claude, "anthropic-version") == "2023-06-01" &&
           root.get("model").as_string() == "claude-haiku-4-5" && root.get("messages").size() == 1 && root.get("system").valid() &&
           !root.get("max_tokens").valid() && !root.get("temperature").valid() && !root.get("stream").valid());
   }
@@ -164,9 +165,11 @@ void answers() {
   const auto zero = std::get<tokens::Result>(counted(gemini, R"({"totalTokens":"0","totalBillableCharacters":0,"cachedContentTokenCount":0})"));
   CHECK(zero.input == 0 && zero.billable_characters == 0 && zero.cached == 0);
   const auto openai = descriptor::presets::openai_responses();
-  CHECK(std::get<tokens::Result>(counted(openai, R"({"input_tokens":0})")).input == 0);
-  for (const auto* body : {"{}", R"({"totalTokens":1})", R"({"input_tokens":-1})"})
-    CHECK(std::get<Failure>(counted(openai, body)).error.kind == ErrorKind::ProtocolCorrupt);
+  for (const auto* provider : {&openai, &anthropic}) {
+    CHECK(std::get<tokens::Result>(counted(*provider, R"({"input_tokens":0})")).input == 0);
+    for (const auto* body : {"{}", R"({"totalTokens":1})", R"({"input_tokens":-1})"})
+      CHECK(std::get<Failure>(counted(*provider, body)).error.kind == ErrorKind::ProtocolCorrupt);
+  }
   for (const auto* body : {R"({"input_tokens":9})", R"({"totalTokens":-1})", R"({"totalTokens":"18446744073709551616"})",
                            R"({"input_tokens":9,"promptTokensDetails":[]})", R"({"cachedContentTokenCount":7,"promptTokensDetails":[]})",
                            R"({"totalTokens":0,"cachedContentTokenCount":1})",
