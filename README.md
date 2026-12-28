@@ -181,7 +181,7 @@ Built-in presets in `sp::descriptor::presets` (`openai_chat`, `openai_responses`
 
 For a hosted endpoint, pass credentials through `sp::runtime::Client(descriptor, std::move(api_key))` or `sp::runtime::Options::with_api_key(...)` (or load a custom HTTPS descriptor via `sp::descriptor::load`). Do not put credentials in descriptor JSON or print encoded request bodies. [Configuration and credential rules](docs/USAGE.md#descriptors-credentials-and-defaults) explain validation and defaults.
 
-To [count input tokens](docs/USAGE.md#count-input-tokens) before generating a reply, pass `sp::tokens::GooglePrompt::simple(model, prompt)` or `sp::tokens::Count{request}` to `client.complete`. The [quickstart](examples/README.md#count-input-tokens) supports `--count-tokens` for Gemini and OpenAI Responses.
+To [count input tokens](docs/USAGE.md#count-input-tokens) before generating a reply, pass `sp::tokens::GooglePrompt::simple(model, prompt)` or `sp::tokens::Count{request}` to `client.complete`. The [quickstart](examples/README.md#count-input-tokens) supports `--count-tokens` for Gemini, OpenAI Responses and Anthropic Messages.
 
 ## Owned requests, results and configuration
 

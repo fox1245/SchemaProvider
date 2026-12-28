@@ -76,8 +76,8 @@ int run_quickstart(std::string_view preset, const char* model, const char* doten
                    const char* key_name, const char* prompt, bool count_tokens) {
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION,
                                           sp::capability::RequiredProvider);
-  if (count_tokens && preset != "openai-responses" && preset != "gemini")
-    throw QuickstartError("--count-tokens requires openai-responses or gemini");
+  if (count_tokens && preset != "openai-responses" && preset != "anthropic" && preset != "gemini")
+    throw QuickstartError("--count-tokens requires openai-responses, anthropic or gemini");
   std::string api_key = load_api_key(dotenv_path, key_name);
   const auto run = default_run_options();
   constexpr std::uint64_t max_tokens = 128;
@@ -94,6 +94,7 @@ int run_quickstart(std::string_view preset, const char* model, const char* doten
   }
   if (preset == "anthropic") {
     sp::runtime::Client client(presets::anthropic_messages(), std::move(api_key));
+    if (count_tokens) return print_count(client.complete(sp::tokens::Count{sp::messages::Request::simple(model, prompt)}, run));
     return print_outcome(client.complete(sp::messages::Request::simple(model, prompt, max_tokens), run));
   }
   if (preset == "gemini") {
