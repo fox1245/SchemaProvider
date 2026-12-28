@@ -628,6 +628,8 @@
     {"endpoint":"tokens","shape":"anthropic","origins":["https://api.anthropic.com"],"paths":{"count":"/v1/messages/count_tokens"},"billing":"none","auth":"x-api-key","headers":{"anthropic-version":"2023-06-01"},
      "keep":["model","messages","system","tools","tool_choice","thinking","output_config","cache_control","mcp_servers"]},
     {"endpoint":"tokens","shape":"google","origins":["https://generativelanguage.googleapis.com"],"paths":{"count":"/v1beta/models/{model}:countTokens"},"billing":"none","auth":"x-goog-api-key"},
+    {"endpoint":"tokens","shape":"vertex","origins":["https://aiplatform.googleapis.com"],"paths":{"count":"/v1/publishers/google/models/{model}:countTokens"},"billing":"none","auth":"x-goog-api-key",
+     "keep":["contents","systemInstruction","tools","generationConfig"]},
     {"endpoint":"generations","shape":"openrouter","origins":["https://openrouter.ai"],"paths":{"get":"/api/v1/generation"},"billing":"none"},
     {"endpoint":"realtime","shape":"google","origins":["https://generativelanguage.googleapis.com"],"paths":{"connect":"/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"},"billing":{"connect":"model"},"auth":"x-goog-api-key",
      "audio":{"input":[{"mime":"audio/pcm;rate=16000","rate":16000,"sample_bytes":2},{"mime":"audio/pcm;rate=8000","rate":8000,"sample_bytes":2}],"output":[{"mime":"audio/pcm;rate=24000","rate":24000,"sample_bytes":2}]},

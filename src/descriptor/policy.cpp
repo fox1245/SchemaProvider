@@ -821,7 +821,7 @@ class PolicyLoader {
           if (endpoint == "batches" && shape == "google") return {"submit", "get", "cancel", "delete"};
           // OpenRouter: the items inline, the results inline in the batch, no cancel.
           if (endpoint == "batches" && shape == "openrouter") return {"submit", "get", "list", "delete"};
-          if (endpoint == "tokens" && (shape == "openai" || shape == "anthropic" || shape == "google")) return {"count"};
+          if (endpoint == "tokens" && (shape == "openai" || shape == "anthropic" || shape == "google" || shape == "vertex")) return {"count"};
           if (endpoint == "generations" && shape == "openrouter") return {"get"};
           // Provider-side search stores: OpenAI vector stores (their files, file batches and search) and Google file
           // search stores (their documents, and the operations an import starts).
@@ -991,8 +991,11 @@ class PolicyLoader {
           }
           if (e.get("keep").valid()) {
             fact.keep = strings(e.get("keep"), "/endpoints/keep");
-            if (fact.keep.size() > 64 || std::any_of(fact.keep.begin(), fact.keep.end(), [](const std::string& name) {
-                  return name.empty() || name.size() > 64 || !std::all_of(name.begin(), name.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
+            const bool google = fact.endpoint == "tokens" && (fact.shape == "google" || fact.shape == "vertex");
+            if (fact.keep.size() > 64 || std::any_of(fact.keep.begin(), fact.keep.end(), [google](const std::string& name) {
+                  return name.empty() || name.size() > 64 || !std::all_of(name.begin(), name.end(), [google](char c) {
+                    return (c >= 'a' && c <= 'z') || (google && c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+                  });
                 }))
               fail("/endpoints/keep", "at most 64 member names");
           }

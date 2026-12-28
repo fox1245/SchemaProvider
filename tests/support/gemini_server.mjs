@@ -34,6 +34,11 @@ function sse(model, parts, reason = 'STOP', counters = usage) {
 }
 function examine(req, body, model, c) {
   if (req.method !== 'POST' || req.headers['x-goog-api-key'] !== key || req.headers.authorization || req.headers['x-api-key']) throw new Error('auth');
+  if (c.scenario === 'count-prompt') {
+    if (req.url !== `/v1beta/models/${model}:countTokens` ||
+        !equal(body, { contents: [{ role: 'user', parts: [{ text: 'Hello there' }] }] })) throw new Error('count prompt');
+    return;
+  }
   if (req.url !== `/v1beta/models/${model}:generateContent` && req.url !== `/v1beta/models/${model}:streamGenerateContent?alt=sse`) throw new Error('path');
   if (!equal(body.systemInstruction, { parts: [{ text: 'Answer briefly' }] })) throw new Error('system');
   const portable = c.scenario === 'portable' || c.scenario === 'portable-text';
@@ -99,6 +104,13 @@ const server = http.createServer(async (req, res) => {
     const streaming = req.url.includes(':streamGenerateContent');
     const fault = () => { ++c.faults; notify(); };
     res.on('close', () => { ++c.closed; c.held.delete(res); notify(); });
+    if (c.scenario === 'count-prompt') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(c.count === 1
+        ? { totalTokens: 3, cachedContentTokenCount: '1', promptTokensDetails: [{ modality: 'TEXT', tokenCount: 3 }] }
+        : { totalTokens: -1 }));
+      return;
+    }
     if (c.scenario === 'reset') { fault(); res.socket.resetAndDestroy(); return; }
     let parts = c.count === 1 ? group(scene) : [{ text: JSON.stringify({ result: scene.expected.weighted }) }];
     if (['close-gate', 'completed-reset', 'completed-error', 'short-close', 'hold'].includes(c.scenario)) parts = [{ thought: true, text: 'Thinking', thoughtSignature: 'THOUGHT_SIG' }, { text: 'hello' }];

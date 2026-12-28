@@ -2747,6 +2747,15 @@ PreparedEndpoint<tokens::Outcome> Client::prepare(tokens::Count count, RunOption
       [&] { return tokens::encode(client->descriptor, count); }, [&] { return endpoints::call_facts(client->descriptor, "tokens", tokens::operation(count), counted_model(count)); }));
 }
 tokens::Outcome Client::complete(tokens::Count count, RunOptions options) { return complete(prepare(std::move(count), std::move(options))); }
+PreparedEndpoint<tokens::Outcome> Client::prepare(tokens::GooglePrompt prompt, RunOptions options) {
+  auto client = state_;
+  const auto model = prompt.model;
+  const auto operation = tokens::operation(prompt);
+  return PreparedEndpoint<tokens::Outcome>(prepare_endpoint<tokens::Encoded>(std::move(options), "tokens",
+      [&] { return tokens::encode(client->descriptor, std::move(prompt)); },
+      [&] { return endpoints::call_facts(client->descriptor, "tokens", operation, model); }));
+}
+tokens::Outcome Client::complete(tokens::GooglePrompt prompt, RunOptions options) { return complete(prepare(std::move(prompt), std::move(options))); }
 tokens::Outcome Client::complete(PreparedEndpoint<tokens::Outcome> call) { return complete_endpoint(std::move(call)); }
 EndpointCall<tokens::Outcome> Client::start(PreparedEndpoint<tokens::Outcome> call, std::function<void(tokens::Outcome)> on_outcome) {
   return start_endpoint(std::move(call), std::move(on_outcome));

@@ -57,10 +57,27 @@ int print_outcome(const sp::runtime::Result& result) {
   return 0;
 }
 
+int print_count(const sp::tokens::Outcome& outcome) {
+  if (const auto* failure = std::get_if<sp::Failure>(&outcome)) {
+    std::cerr << "token count failed, SDK error kind=" << static_cast<int>(failure->error.kind)
+              << ", HTTP status=" << failure->error.http_status << '\n';
+    return 1;
+  }
+  const auto& count = std::get<sp::tokens::Result>(outcome);
+  std::cout << "input tokens: " << count.input << '\n';
+  if (count.cached) std::cout << "cached tokens: " << *count.cached << '\n';
+  for (const auto& [modality, tokens] : count.modalities)
+    std::cout << modality << " tokens: " << tokens << '\n';
+  if (count.billable_characters) std::cout << "billable characters: " << *count.billable_characters << '\n';
+  return 0;
+}
+
 int run_quickstart(std::string_view preset, const char* model, const char* dotenv_path,
-                   const char* key_name, const char* prompt) {
+                   const char* key_name, const char* prompt, bool count_tokens) {
   sp::runtime::require_interface_contract(sp::EXPECTED_INTERFACE_REVISION,
                                           sp::capability::RequiredProvider);
+  if (count_tokens && preset != "openai-responses" && preset != "gemini")
+    throw QuickstartError("--count-tokens requires openai-responses or gemini");
   std::string api_key = load_api_key(dotenv_path, key_name);
   const auto run = default_run_options();
   constexpr std::uint64_t max_tokens = 128;
@@ -72,6 +89,7 @@ int run_quickstart(std::string_view preset, const char* model, const char* doten
   }
   if (preset == "openai-responses") {
     sp::runtime::Client client(presets::openai_responses(), std::move(api_key));
+    if (count_tokens) return print_count(client.complete(sp::tokens::Count{sp::responses::Request::simple(model, prompt)}, run));
     return print_outcome(client.complete(sp::responses::Request::simple(model, prompt, max_tokens), run));
   }
   if (preset == "anthropic") {
@@ -80,6 +98,7 @@ int run_quickstart(std::string_view preset, const char* model, const char* doten
   }
   if (preset == "gemini") {
     sp::runtime::Client client(presets::google_generate(model), std::move(api_key));
+    if (count_tokens) return print_count(client.complete(sp::tokens::GooglePrompt::simple(model, prompt), run));
     return print_outcome(client.complete(sp::gemini::Request::simple(model, prompt, max_tokens), run));
   }
   if (preset == "interactions") {
@@ -110,8 +129,10 @@ int run_quickstart(std::string_view preset, const char* model, const char* doten
 }  // namespace
 
 int main(int argc, char** argv) {
+  const bool count_tokens = argc > 1 && std::string_view(argv[1]) == "--count-tokens";
+  if (count_tokens) { --argc; ++argv; }
   if (argc != 5 && argc != 6) {
-    std::cerr << "Usage: sp_quickstart <preset-or-base-url> <model> <dotenv-path> <key-name> [prompt]\n";
+    std::cerr << "Usage: sp_quickstart [--count-tokens] <preset-or-base-url> <model> <dotenv-path> <key-name> [prompt]\n";
     return 2;
   }
   for (int index = 1; index < argc; ++index) {
@@ -122,7 +143,7 @@ int main(int argc, char** argv) {
   }
   try {
     return run_quickstart(argv[1], argv[2], argv[3], argv[4],
-                          argc == 6 ? argv[5] : "Reply with one short greeting.");
+                          argc == 6 ? argv[5] : "Reply with one short greeting.", count_tokens);
   } catch (const QuickstartError& error) {
     std::cerr << "error: " << error.what() << '\n';
   } catch (const sp::descriptor::ConfigError&) {
