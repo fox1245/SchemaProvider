@@ -1549,6 +1549,7 @@ constexpr BuiltinBilling builtin_billing[]{
     {"batches", "openrouter", "submit", Billing::Carried}, {"batches", "openrouter", "get", Billing::None},
     {"batches", "openrouter", "list", Billing::None}, {"batches", "openrouter", "delete", Billing::None},
     {"tokens", "openai", "count", Billing::None}, {"tokens", "anthropic", "count", Billing::None}, {"tokens", "google", "count", Billing::None},
+    {"tokens", "vertex", "count", Billing::None},
     {"generations", "openrouter", "get", Billing::None},
     {"stores", "openai", "create", Billing::Unpriced}, {"stores", "openai", "get", Billing::None}, {"stores", "openai", "list", Billing::None},
     {"stores", "openai", "update", Billing::None}, {"stores", "openai", "delete", Billing::None},
@@ -1812,6 +1813,7 @@ void endpoint_facts_of_prepared_calls() {
   reports(generate_api.prepare(batches::Delete{"batches/b1"}), "batches", "delete", Billing::None);
   reports(generate_api.prepare(batches::Results{batch_at(google, "google", "batches/b1", "files/out")}), "files", "content", Billing::None);
   reports(generate_api.prepare(tokens::Count{gemini::Request::simple("zz-gemini", "hi", 16)}), "tokens", "count", Billing::None, "zz-gemini");
+  reports(generate_api.prepare(tokens::GooglePrompt::simple("zz-gemini", "hi")), "tokens", "count", Billing::None, "zz-gemini");
 
   auto router = client_of(openrouter_chat());
   reports(router.prepare(images::Request{"vendor/zz-image", "A flat icon of a fox"}), "images", "generate", Billing::Model, "vendor/zz-image");

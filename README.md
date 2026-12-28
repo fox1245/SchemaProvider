@@ -181,6 +181,8 @@ Built-in presets in `sp::descriptor::presets` (`openai_chat`, `openai_responses`
 
 For a hosted endpoint, pass credentials through `sp::runtime::Client(descriptor, std::move(api_key))` or `sp::runtime::Options::with_api_key(...)` (or load a custom HTTPS descriptor via `sp::descriptor::load`). Do not put credentials in descriptor JSON or print encoded request bodies. [Configuration and credential rules](docs/USAGE.md#descriptors-credentials-and-defaults) explain validation and defaults.
 
+To [count input tokens](docs/USAGE.md#count-input-tokens) before generating a reply, pass `sp::tokens::GooglePrompt::simple(model, prompt)` or `sp::tokens::Count{request}` to `client.complete`. The [quickstart](examples/README.md#count-input-tokens) supports `--count-tokens` for Gemini and OpenAI Responses.
+
 ## Owned requests, results and configuration
 
 The typed SDK replaces descriptor interpretation with family code and closed immutable configuration. Encoders own message ordering, tool validation and native replay checks; codecs own stream causality, usage meaning and terminal evidence. Interface 4 adds declared reasoning/tool/sampling controls, Responses provider-held cursors and an explicit Gemini portable-history path without restoring the interpreter. JSON supplies admitted routes, bindings, stop mappings, defaults and model/error facts; it cannot add loops, callbacks, templates or event actions.

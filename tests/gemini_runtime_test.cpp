@@ -2,7 +2,10 @@
 #include "runtime/client.h"
 #include "codecs/gemini_request.h"
 #include "core/native.h"
+#include "descriptor/policy.h"
+#include "descriptor/presets.h"
 #include "json/json.h"
+#include "sp/config_defaults.h"
 #include "support/runtime_peer.h"
 #include "support/vision_fixture.h"
 #include <condition_variable>
@@ -77,6 +80,29 @@ struct Capture {
   Result await() { std::unique_lock lock(mutex); require(cv.wait_for(lock, 20s, [&] { return !!result; }), "outcome timeout"); require(outcomes == 1 && terminals == 0, "terminal callbacks duplicated"); return result; }
 };
 Result join(sp::runtime::Operation& op, Capture& capture) { auto r = capture.await(); require(op.join() == r, "join lost ownership"); return r; }
+void count_prompt(Peer& peer) {
+  const auto model = peer.arm("count-prompt");
+  // Keep the real endpoint path and auth scheme, with the local peer as Google's origin.
+  sp::descriptor::presets::PresetOptions preset;
+  preset.base_url = "http://127.0.0.1:" + std::to_string(peer.port);
+  std::string policy(sp::config_defaults::descriptor_policy_json);
+  constexpr std::string_view origin = "https://generativelanguage.googleapis.com";
+  for (auto at = policy.find(origin); at != std::string::npos; at = policy.find(origin, at + preset.base_url.size()))
+    policy.replace(at, origin.size(), preset.base_url);
+  auto loaded = sp::descriptor::load_policy(policy, sp::config_defaults::codec_defaults_json);
+  require(std::holds_alternative<sp::descriptor::PolicySnapshot>(loaded), "loopback count policy rejected");
+  preset.policy = std::get<sp::descriptor::PolicySnapshot>(std::move(loaded));
+  sp::runtime::Client client(sp::descriptor::presets::google_generate(std::move(preset)), options());
+  const auto prompt = sp::tokens::GooglePrompt::simple(model, "Hello there");
+  const auto counted = client.start(client.prepare(prompt)).join();
+  const auto* result = std::get_if<sp::tokens::Result>(&counted);
+  require(result && result->input == 3 && result->cached == 1 && result->modalities.size() == 1 &&
+          result->modalities[0].first == "TEXT" && result->modalities[0].second == 3, "prompt count or breakdown lost");
+  const auto malformed = client.complete(prompt);
+  const auto* error = std::get_if<sp::Failure>(&malformed);
+  require(error && error->error.kind == sp::ErrorKind::ProtocolCorrupt, "invalid prompt count accepted");
+  peer.count(model, 2);
+}
 void images_and_cross_mode(Peer& peer) {
   for (bool sse : {false, true}) for (const auto* scene : {&vision_test::scene_a(), &vision_test::scene_b()}) {
     auto model = peer.arm(scene->weighted == 11 ? "scene-b" : "grouped"); sp::runtime::Client client(descriptor(peer, model), options());
@@ -229,6 +255,6 @@ int main(int argc, char** argv) {
   argc = arguments.argc(); argv = arguments.argv();
 #endif
   if (argc != 3) return 2;
-  try { Peer peer(argv[1], argv[2]); portable_controls_on_wire(peer); images_and_cross_mode(peer); terminals_and_ownership(peer); invalid_and_nullable(peer); std::cout << "Gemini native HTTP/SSE scenarios passed\n"; }
+  try { Peer peer(argv[1], argv[2]); count_prompt(peer); portable_controls_on_wire(peer); images_and_cross_mode(peer); terminals_and_ownership(peer); invalid_and_nullable(peer); std::cout << "Gemini native HTTP/SSE scenarios passed\n"; }
   catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

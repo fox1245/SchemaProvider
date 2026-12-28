@@ -32,6 +32,17 @@ The credential-free peer above is a tool-loop fixture, not a chat model: it answ
 
 `sp_quickstart` demonstrates the lightweight ergonomic layer (`sp::descriptor::presets`, `Request::simple`, `Client(descriptor, api_key)`, `sp::as_completion`, `joined_text()`, `output_total_value()`, and `cost_nano_usd_value()`) across all five protocol families. Pass a built-in preset name (`openai-chat`, `openai-responses`, `anthropic`, `gemini`, `interactions`, `openrouter-chat`, `openrouter-responses`, `openrouter-messages`) or an `http(s)://` base URL.
 
+### Count input tokens
+
+With the quickstart built above, set `DOTENV` to your private dotenv file. Each command sends only a count request to the named provider. It prints the input token total and any breakdown the provider reports.
+
+```sh
+examples/quickstart/build/sp_quickstart --count-tokens gemini gemini-2.5-flash "$DOTENV" GEMINI_API_KEY "What is the highest mountain in Africa?"
+examples/quickstart/build/sp_quickstart --count-tokens openai-responses gpt-5-nano "$DOTENV" OPENAI_API_KEY "What is the highest mountain in Africa?"
+```
+
+See [Count input tokens](../docs/USAGE.md#count-input-tokens) for the C++ API, multi-turn input and Google Cloud configuration.
+
 ## C++ standalone tool loop
 
 ```sh

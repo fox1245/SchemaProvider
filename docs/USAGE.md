@@ -1410,7 +1410,7 @@ auto found = openai.complete(sp::stores::Search{made.id, {"What is the return po
   - `batches::Results` downloads the results as JSONL, to a file or to memory: OpenAI's output file (with `errors`, its error file), Anthropic's results, Google's responses file. Google's inline results come with the batch: `batches::inline_lines`.
   - `batches::decode(family, original, line)` turns one line into the outcome `original` would have had, through the family codec, so the result is the same `Completion` a direct call returns. `batches::custom_id(line)` finds the request a line answers. A request the provider failed, cancelled or let expire is a `Failure` (`batches.line.failed`, `Cancelled`, `DeadlineExceeded`) with the provider's line in its raw events.
   - **OpenRouter.** The items go inline, one model and one family per batch: the client's family (Chat, Responses or Messages), sent under the batch `endpoint` the policy's `items.paths` names for it (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`). The batch's own members come first and `requests` last, as the gateway reads them. `Submit::extensions` takes what the fact's `options` admit: `callback_url` and `provider` with `only` and `allow_fallbacks` only, so `order`, `sort` and `zdr` are refused (`request.batches.options_invalid`). `callback_url` is an https URL without credentials (`request.batches.callback_invalid`). Before anything is sent the encoder refuses a request of another family (`item_family`), a second model (`model_mismatch`), a model variant the policy refuses (`:online`, the provider sorts `:nitro` and `:floor`, and `:batch` itself, since the batch path takes the base model: `item_variant`), a hosted tool the batch path does not run (`openrouter:web_search`, `openrouter:image_generation`, `image_generation`: `item_tool`), an item's own `provider` (`item_routing`: it does not route the batch), fallback `models` (`item_fallbacks`), a refused plugin (`web`, `item_plugin`), image or audio output (`modalities`, `audio`, `image_config`: `item_output`), and media the fact's `items.media` does not admit, in a Chat request's typed `messages` as in its `canonical_messages` (`item_media`: only image and document URLs; base64 images, inline files, audio and video are refused). There is no cancel (`request.batches.cancel_unsupported`); `Delete` removes a finished batch, and `batches::List{limit, after}` pages through the workspace's batches, newest first, without their results (`Page::next` is the cursor; a page that says more follow without a `last_id` fails, `batches.page.cursor_missing`). The account's settings can refuse a batch outright: a key under a guardrail with Sensitive Info or prompt-injection rules gets HTTP 403 ("Batch is not available under a guardrail ..."), which the submit returns as the provider's error (`Failure`, `http_status` 403), with nothing charged. The statuses are `validating` (Pending), `in_progress`, `finalizing`, `cancelling` (Running), `completed`, `failed`, `expired` and `cancelled`; any other is Unknown with the word in `raw_status`. `Batch::usage` holds the batch's counters and, in `provider_cost`, `usage.cost`, what OpenRouter charged for the whole batch (with BYOK, `is_byok` and the provider's estimate `cost_details.upstream_inference_cost` as `upstream_total`); its stage is `Final` once the batch ended and `Partial` before. The results come inline in the batch (`results_ready`), in no particular order: `batches::results(family, batch, items)` decodes each against the item of its custom id, and refuses a `family` other than the one the batch's `endpoint` names (`batches.results.family`) and a result of no item or of one item twice (`batches.results.custom_id`). A `callback_url` is a hint to poll: the SDK verifies no OpenRouter webhook, so fetch the batch with `Get` when one arrives.
-- **Token counting.** `tokens::Count{request}` returns the input tokens a chat request would use, without running it. It is free. Anthropic `/v1/messages/count_tokens` counts a Messages request, OpenAI `/v1/responses/input_tokens` a Responses request, and Google `models/{model}:countTokens` a Generate request. The request is encoded as the family sends it, and the fact's `keep` list holds the members the count takes, so generation controls such as `max_tokens` and `stream` are dropped. Google takes the whole generate request. `tokens::Result` has the count, and at Google the cached tokens and the count of each modality.
+- **[Token counting](#count-input-tokens).** Use `tokens::GooglePrompt` for Gemini contents or `tokens::Count{request}` for a Generate, Responses or Messages request. Both return the provider's input count without generating a reply.
 - **Generation statistics.** `generations::Get{id}` (OpenRouter `/api/v1/generation`) returns what OpenRouter recorded about a generation, by the id its answer carried: the model and provider that served it, the provider's own token counts and the cost in `usage`, OpenRouter's normalized counts, the latency and generation time, the finish reasons, and whether it streamed or was cancelled. The statistics appear some seconds after the generation; until then the get fails as `NotFound`, which a host retries later.
 - **Models.** The catalogue refresh already lists the models of every provider (see [refreshing the catalogue](#refreshing-the-catalogue-from-provider-listings)); there is no separate models call.
 - **Background interactions as jobs.** An Interactions request with `background` (and `store`) answers at once with a `StopKind::Pending` result and keeps its chat lifecycle. `<codecs/interaction_jobs.h>` reads that lifecycle in the job vocabulary:
@@ -1463,6 +1463,66 @@ auto found = openai.complete(sp::stores::Search{made.id, {"What is the return po
 - **Video.** OpenRouter's video models run as jobs (above). Veo is not ported: its preview models end on 2026-10-22. Use Gemini Omni through Interactions (`video_config`, background jobs).
 
 On 2026-10-19 OpenAI `gpt-image-2` (low quality) generated an image and then edited it from a data URL, and OpenRouter `google/gemini-3.1-flash-lite-image` did the same with a reference image and `aspect_ratio`, reporting its cost. The same day `gpt-6-luna` and OpenRouter `typesafe/jev-1.13` each answered a predicate, a choice and a score about a support ticket. OpenRouter served a dated snapshot of the model and reported the cost. Embeddings from `text-embedding-3-small` (OpenAI, and through OpenRouter) and `gemini-embedding-2` (with an image input) put two related sentences closest. OpenRouter `cohere/rerank-v3.5` ranked the relevant document first, and `omni-moderation-latest` flagged a threat and passed a harmless sentence. `gpt-4o-mini-tts` spoke a sentence that `gpt-4o-mini-transcribe` transcribed back word for word. Through OpenRouter, `mistralai/voxtral-mini-tts-2603` and `openai/whisper-large-v3` did the same. OpenRouter `x-ai/grok-imagine-video-1.5-lite` made a one-second 480p video for 2 cents. The job was pending for about half a minute. Its download went to a file with the SHA-256 the result reported, and the same output downloaded to memory matched it. A download past its limit and an output index the job does not have both failed and left no file. Each provider took a note from memory and a 300 KB slice of a local file, reported the slice's digest, and refused the slice when its stated SHA-256 was wrong. Gets, listings with a next page, and deletions answered, and each provider served a file it had made (an OpenAI batch output, an Anthropic spreadsheet, a Google video) while refusing the content of an upload. `claude-haiku-4-5` and `gemini-3.5-flash-lite` read the uploaded slice through `files::media` and answered with the code word in it. A 9 MiB file went up in two parts through OpenAI Uploads and through Google's resumable upload. Google reported the SHA-256 of the whole file, a query after the first chunk returned its offset, and a cancelled session at each provider reported itself cancelled. Two-item batches ran at each provider through the runtime: Anthropic (`claude-haiku-4-5`, inline, ended in about two minutes, results downloaded), Google (`gemini-3.5-flash-lite`, inline results, under a minute and a half) and OpenAI (`gpt-5-nano` from an uploaded JSONL file, twenty seconds, output file downloaded). Every result line decoded through its request's family codec to the expected answer; the ended batches were deleted where the provider allows it, and an Anthropic batch was cancelled. Token counts matched the input each provider then reported for the same request: 25 at Anthropic, 20 at OpenAI and 15 at Google. A background interaction (`gemini-3.5-flash-lite`) answered `in_progress`; polled by its job handle, it reached `completed` with its answer, and was deleted.
+
+### Count input tokens
+
+Use the client for the model you intend to call. The count goes to a separate POST endpoint and returns `sp::tokens::Outcome`. Each call supports `complete` and `start(client.prepare(...))`. The [quickstart](../examples/README.md#count-input-tokens) also accepts `--count-tokens`.
+
+| Client preset | Request | POST path |
+| --- | --- | --- |
+| `google_generate()` | `tokens::GooglePrompt` or `tokens::Count{gemini::Request}` | [`/v1beta/models/{model}:countTokens`](https://aistudio.google.com/api-reference/tokens/count-tokens) |
+| `openai_responses()` | `tokens::Count{responses::Request}` | [`/v1/responses/input_tokens`](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count) |
+| `anthropic_messages()` | `tokens::Count{messages::Request}` | [`/v1/messages/count_tokens`](https://platform.claude.com/docs/en/build-with-claude/token-counting) |
+
+```cpp
+#include <runtime/client.h>
+#include <iostream>
+
+void count_prompt(std::string api_key) {
+    sp::runtime::Client client(sp::descriptor::presets::google_generate(), std::move(api_key));
+    auto prompt = sp::tokens::GooglePrompt::simple("gemini-2.5-flash", "What is the highest mountain in Africa?");
+    auto outcome = client.complete(std::move(prompt));
+    if (const auto* failure = std::get_if<sp::Failure>(&outcome)) {
+        std::cerr << failure->error.safe_message << '\n';
+        return;
+    }
+    const auto& count = std::get<sp::tokens::Result>(outcome);
+    std::cout << count.input << " input tokens\n";
+    for (const auto& [modality, tokens] : count.modalities)
+        std::cout << modality << ' ' << tokens << '\n';
+}
+```
+
+`GooglePrompt` sends only `contents`. Supply `GooglePrompt{model, messages}` for a conversation or add `sp::Media` to a user message's `parts`. The same history and media checks apply as for Generate. To include system instructions, tools and generation settings, pass the original `gemini::Request` to `tokens::Count`. The Gemini API receives a single `generateContentRequest` containing that request and its model. Each provider's `tokens` policy selects the accepted members through `keep`.
+
+```cpp
+auto request = sp::gemini::Request::simple("gemini-2.5-flash", "Hello", 128, "Reply in French.");
+auto full = google_client.complete(sp::tokens::Count{request});
+auto openai = responses_client.complete(
+    sp::tokens::Count{sp::responses::Request::simple("gpt-5-nano", "Hello")});
+```
+
+`input` is the total. Google's `cached` and per-modality counts describe parts of that total. Google Cloud may also report `billable_characters` separately. Missing optional counters stay unset. [Google's multimodal counts](https://docs.cloud.google.com/gemini/platform/models/capabilities/get-token-count) are estimates that can differ from the usage reported after generation.
+
+#### Google Cloud publisher models
+
+For [express mode](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/express-mode/rest/v1/publishers.models/countTokens), set `PresetOptions::base_url` to `https://aiplatform.googleapis.com` and pass the options to `google_generate`. The built-in `vertex` token endpoint uses an express mode key and `/v1/publishers/google/models/{model}:countTokens`. It sends the accepted fields at the top level.
+
+For a [regional deployment](https://docs.cloud.google.com/gemini/platform/models/capabilities/get-token-count#gemini-get-token-count-samples-drest), add an entry like this to the `endpoints` array in your copy of the descriptor policy. Replace the project and location before loading the policy.
+
+```json
+{
+  "endpoint": "tokens",
+  "shape": "vertex",
+  "origins": ["https://us-central1-aiplatform.googleapis.com"],
+  "paths": {"count": "/v1/projects/example/locations/us-central1/publishers/google/models/{model}:countTokens"},
+  "auth": "bearer",
+  "billing": "none",
+  "keep": ["contents", "systemInstruction", "tools", "generationConfig"]
+}
+```
+
+Use the loaded snapshot as `PresetOptions::policy` and the same regional origin as `base_url`. Pass the current OAuth access token as the client credential without the `Bearer ` prefix. The host obtains and refreshes the token. These Cloud routes apply to counting only.
 
 ## Realtime sessions
 

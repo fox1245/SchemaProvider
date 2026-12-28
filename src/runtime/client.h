@@ -502,6 +502,8 @@ class Client {
   // Token counting (D7): the input tokens of a chat request of this client's family, without running it. Free.
   PreparedEndpoint<tokens::Outcome> prepare(tokens::Count, RunOptions = {});
   tokens::Outcome complete(tokens::Count, RunOptions = {});
+  PreparedEndpoint<tokens::Outcome> prepare(tokens::GooglePrompt, RunOptions = {});
+  tokens::Outcome complete(tokens::GooglePrompt, RunOptions = {});
   tokens::Outcome complete(PreparedEndpoint<tokens::Outcome>);
   EndpointCall<tokens::Outcome> start(PreparedEndpoint<tokens::Outcome>, std::function<void(tokens::Outcome)> on_outcome = {});
   // OpenRouter generation statistics, by generation id. A read: free, and retried as one.
